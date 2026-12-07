@@ -1,0 +1,38 @@
+canvas 320x180 @ 10fps
+
+fn pulse_size(t) {
+  return 28.0 + 14.0 * spring(t, 2.5, 0.45)
+}
+
+shot "camera_fx" (0.5s) {
+  camera {
+    zoom: 1.0 -> 1.08 over 0.0s..0.5s ease quad_out
+    rotate: -4.0 -> 4.0 over 0.0s..0.5s ease sine_inout
+    shake: (2.0, 14.0)
+  }
+
+  layer bg {
+    gradient_rect(0, 0, width, height,
+                  stops: (#0C1018 @ 0.0, #1B2C44 @ 0.55, #3A2538 @ 1.0),
+                  angle: 90)
+  }
+
+  layer shapes {
+    rounded_rect(35, 35, 95, 70, r: 14,
+                 fill: hsl(24, 0.85, 0.58),
+                 shadow: (6, 8, 12, #000000A0))
+
+    path(fill: #F2EEE5, fill_rule: evenodd, shadow: (3, 5, 8, #00000080)) {
+      move_to(170, 35) line_to(275, 35) line_to(275, 115) line_to(170, 115) close()
+      move_to(195, 55) line_to(250, 55) line_to(250, 95)  line_to(195, 95)  close()
+    }
+
+    line(40, 145, 280, 145, width: 8, color: #E6A132,
+         trim: (0.05, 0.95), cap: butt)
+    circle(160, 90, r: pulse_size(time), stroke: #FFFFFF88, width: 3)
+  }
+
+  layer label {
+    text("FX READY", 160, 152, size: 16, align: center, color: #F2EEE5, screen: true)
+  }
+}

@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MASL v0.6.1 — Language & Engine Documentation</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+          },
+          colors: {
+            bg: '#0B0D12',
+            surface: '#12151E',
+            panel: '#181C28',
+            border: '#262C3D',
+            accent: '#FF3E7F',
+            accentSoft: '#FF6B9D',
+            gold: '#F5C26B',
+            cyan: '#5CE1E6',
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    html { scroll-behavior: smooth; }
+    body { background: #0B0D12; color: #E6EAF2; font-family: 'Inter', system-ui, sans-serif; }
+    code, pre { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+    .kw { color: #FF6B9D; font-weight: 500; }
+    .fn { color: #5CE1E6; }
+    .str { color: #A6E3A1; }
+    .num { color: #F5C26B; }
+    .col { color: #C084FC; }
+    .cm { color: #6B7280; font-style: italic; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: #0B0D12; }
+    ::-webkit-scrollbar-thumb { background: #262C3D; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #3A435C; }
+    .nav-link.active { background: rgba(255, 62, 127, 0.14); color: #FF6B9D; border-left: 2px solid #FF3E7F; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col bg-bg text-slate-100 antialiased selection:bg-accent/30 selection:text-white">
+
+  <!-- Top Bar -->
+  <header class="sticky top-0 z-40 border-b border-border bg-bg/90 backdrop-blur-md">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3 min-w-0">
+        <button id="menuToggle" type="button" aria-label="Toggle navigation" class="lg:hidden p-2 rounded-lg border border-border bg-surface hover:bg-panel text-slate-200">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="flex items-center gap-2.5 truncate">
+          <span class="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-gradient-to-br from-accent to-purple-600 font-extrabold text-sm text-white shadow-lg shadow-accent/20">M</span>
+          <span class="font-extrabold tracking-tight text-lg text-white">MASL</span>
+          <span class="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-accent/15 text-accentSoft border border-accent/30">v0.6.1</span>
+        </div>
+      </div>
+
+      <div class="flex-1 max-w-md relative">
+        <input id="searchInput" type="search" placeholder="Search primitives, patterns, post-FX, C API… (press /)"
+          class="w-full bg-surface border border-border rounded-lg pl-9 pr-16 py-2 text-sm text-slate-100 placeholder-slate-400 focus:outline-none focus:border-accent transition" />
+        <svg class="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path stroke-linecap="round" d="m21 21-4.35-4.35"/></svg>
+        <span id="searchCount" class="hidden absolute right-3 top-2 text-xs font-mono text-slate-400"></span>
+      </div>
+
+      <div class="hidden sm:flex items-center gap-2 text-xs font-mono text-slate-400">
+        <span class="px-2 py-1 rounded bg-surface border border-border">C++17</span>
+        <span class="px-2 py-1 rounded bg-surface border border-border">OpenGL 3.3</span>
+        <span class="px-2 py-1 rounded bg-surface border border-border">60fps GPU</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Layout -->
+  <div class="max-w-7xl mx-auto w-full flex-1 flex relative">
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebarBackdrop" class="hidden fixed inset-0 bg-black/60 z-30 lg:hidden"></div>
+
+    <!-- Sidebar -->
+    <aside id="sidebar" class="fixed lg:sticky top-16 left-0 z-30 h-[calc(100vh-4rem)] w-64 shrink-0 overflow-y-auto border-r border-border bg-bg lg:bg-transparent px-3 py-5 -translate-x-full lg:translate-x-0 transition-transform duration-200">
+      <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-3 mb-2">Reference</div>
+      <nav id="sideNav" class="space-y-0.5 text-sm">
+        <a href="#overview" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Overview & CLI</a>
+        <a href="#basics" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Language & Colors</a>
+        <a href="#primitives" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Primitives & Paths</a>
+        <a href="#patterns" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Pattern Shaders</a>
+        <a href="#typography" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Typography & CJK</a>
+        <a href="#layers" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Layers, 3D & Clips</a>
+        <a href="#camera" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Shots & Camera</a>
+        <a href="#audio-data" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Audio, CSV & SRT</a>
+        <a href="#math" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Math & Easing Lab</a>
+        <a href="#postfx" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Post-FX & GLSL</a>
+        <a href="#c-api" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">C API & Embedding</a>
+      </nav>
+    </aside>
+
+    <!-- Main Content -->
+    <main id="docMain" class="flex-1 min-w-0 px-4 sm:px-8 py-8 space-y-14">
+
+      <!-- 1. Overview & CLI -->
+      <section id="overview" class="doc-section scroll-mt-20 space-y-5">
+        <div class="rounded-2xl border border-border bg-gradient-to-br from-surface via-surface to-accent/10 p-6 sm:p-8">
+          <div class="inline-flex items-center gap-2 text-xs font-mono text-accentSoft mb-3">
+            <span class="w-2 h-2 rounded-full bg-accent"></span>
+            Motion Animation Scripting Language · C++17 Bytecode VM + OpenGL 3.3 SDF Engine
+          </div>
+          <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-3">MASL v0.6.1 Documentation</h1>
+          <p class="text-slate-300 max-w-3xl leading-relaxed">
+            MASL is a deterministic motion-graphics scripting language designed for music videos, kinetic typography, and procedural 2D/2.5D animation. Scripts render through an OpenGL 3.3 SDF pipeline with crisp CJK font atlases, 3D layer perspective, inverted stencil clips, beat-synced audio/CSV/SRT hooks, and custom GLSL post-processing.
+          </p>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-6">
+            <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Primitives</div><div class="text-lg font-bold text-white mt-0.5">12 + 6 Patterns</div></div>
+            <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Post-FX Passes</div><div class="text-lg font-bold text-white mt-0.5">16 + Custom GLSL</div></div>
+            <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Font Slots</div><div class="text-lg font-bold text-white mt-0.5">8 Named SDF</div></div>
+            <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Easing Curves</div><div class="text-lg font-bold text-white mt-0.5">17 + Spring</div></div>
+          </div>
+        </div>
+
+        <div class="grid md:grid-cols-2 gap-4">
+          <div class="rounded-xl border border-border bg-surface p-5">
+            <div class="flex items-center justify-between mb-2">
+              <h3 class="font-semibold text-white">Build & Test</h3>
+              <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+            </div>
+            <pre class="text-xs overflow-x-auto text-slate-200 bg-bg p-3.5 rounded-lg border border-border"><code>cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure</code></pre>
+          </div>
+          <div class="rounded-xl border border-border bg-surface p-5">
+            <div class="flex items-center justify-between mb-2">
+              <h3 class="font-semibold text-white">CLI Tools (<code class="text-cyan">masl_player</code> & <code class="text-cyan">masl_export</code>)</h3>
+              <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+            </div>
+            <pre class="text-xs overflow-x-auto text-slate-200 bg-bg p-3.5 rounded-lg border border-border"><code>./build/masl_player scene.masl
+./build/masl_export --check --safe-margin 45 scene.masl
+./build/masl_export --contact-sheet grid.png scene.masl
+./build/masl_export scene.masl --out out.mp4 --fps 60</code></pre>
+          </div>
+        </div>
+        <div class="overflow-x-auto rounded-xl border border-border">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-panel text-slate-300 uppercase tracking-wider">
+              <tr><th class="px-4 py-3">CLI Flag / Shortcut</th><th class="px-4 py-3">Tool</th><th class="px-4 py-3">Description</th></tr>
+            </thead>
+            <tbody class="divide-y divide-border bg-surface text-slate-300">
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--out file.mp4</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Render timeline to MP4 (auto-muxes declared <code class="text-gold">audio</code> track via FFmpeg).</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--fps N / --width W / --height H</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Override canvas resolution or export framerate.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--check --safe-margin 45</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Validate compilation, runtime evaluation, and verify glyphs stay inside safe margins.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--contact-sheet grid.png</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Render a multi-frame visual contact sheet across the timeline.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--var key=value</td><td class="px-4 py-2 font-mono">export / player</td><td class="px-4 py-2">Override any top-level <code class="text-gold">var</code> parameter from the command line.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">Space / Left / Right / H / R</td><td class="px-4 py-2 font-mono">masl_player</td><td class="px-4 py-2">Play/Pause, step or scrub timeline, toggle HUD overlay, hot-reload script.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 2. Language Basics & Colors -->
+      <section id="basics" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Language Basics & First-Class Colors</h2>
+        <p class="text-slate-300 text-sm leading-relaxed">
+          Top-level declarations configure canvas dimensions, framerate, tempo (<code class="text-cyan">bpm</code>), palettes, assets, fonts, audio, imports, reusable <code class="text-cyan">rig</code> blocks, value-returning <code class="text-cyan">fn</code> functions, and timeline <code class="text-cyan">shot</code> blocks. Colors are first-class expressions—you can store them in <code class="text-cyan">let</code> variables and use ternaries directly inside any color attribute or gradient stop.
+        </p>
+
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Structure, First-Class Colors, Control Flow & Beat Units</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code><span class="kw">canvas</span> <span class="num">1920x1080</span> @ <span class="num">60fps</span>
+<span class="kw">bpm</span> <span class="num">178</span>
+<span class="kw">palette</span> { ink: <span class="col">#111010</span>, paper: <span class="col">#F3EFE6</span>, accent: <span class="col">#D61A3C</span> }
+<span class="kw">import</span> <span class="str">"rigs.masl"</span>
+
+<span class="kw">fn</span> <span class="fn">bounce</span>(x) { <span class="kw">return</span> <span class="fn">exp</span>(-x * <span class="num">8.0</span>) * <span class="fn">sin</span>(x * <span class="num">20.0</span>) }
+
+<span class="kw">shot</span> <span class="str">"intro"</span> (<span class="num">8bars</span>) {
+    <span class="kw">let</span> dark = <span class="fn">song_beat</span> >= <span class="num">16</span> ? <span class="num">1.0</span> : <span class="num">0.0</span>
+    <span class="kw">let</span> bg_c = dark > <span class="num">0.5</span> ? <span class="col">#111010</span> : <span class="col">#F3EFE6</span>      <span class="cm">// First-class color variable</span>
+    <span class="fn">clear</span>(bg_c)                                    <span class="cm">// Alias for fill() / background()</span>
+
+    <span class="kw">for</span> i <span class="kw">in</span> <span class="num">0</span>..<span class="num">6</span> {
+        <span class="fn">circle</span>(<span class="num">300</span> + i * <span class="num">260</span>, <span class="num">540</span>, r: <span class="num">40</span>, fill: dark > <span class="num">0.5</span> ? accent : ink)
+    }
+}</code></pre>
+        </div>
+
+        <div class="overflow-x-auto rounded-xl border border-border">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-panel text-slate-300 uppercase tracking-wider">
+              <tr><th class="px-4 py-3">Construct</th><th class="px-4 py-3">Syntax</th><th class="px-4 py-3">Notes</th></tr>
+            </thead>
+            <tbody class="divide-y divide-border bg-surface text-slate-300">
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">Time Units</td><td class="px-4 py-2.5 font-mono">1.5s, 2b, 4beats, 8bars</td><td class="px-4 py-2.5">Beat/bar literals resolve automatically against <code class="text-gold">bpm</code>.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">Built-in Clocks</td><td class="px-4 py-2.5 font-mono">time, global_time, frame, shot_dur, song_beat, song_bar, bpm</td><td class="px-4 py-2.5"><code class="text-gold">time</code> is shot-relative; <code class="text-gold">global_time</code> is timeline-global.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">Color Literals & Fns</td><td class="px-4 py-2.5 font-mono">#RGB, #RRGGBB, #RRGGBBAA, rgb(), rgba(), hsl(), hsla(), with_alpha(), mix_color()</td><td class="px-4 py-2.5">First-class in <code class="text-gold">let</code>, ternaries, and <code class="text-gold">rig</code> params.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">Arrays & Strings</td><td class="px-4 py-2.5 font-mono">let a = [1, 2]; let s = ["a", "b"]; len(a); a[i]</td><td class="px-4 py-2.5">Both float and string arrays can be passed dynamically to <code class="text-gold">fn</code>/<code class="text-gold">rig</code>.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">var &amp; assets</td><td class="px-4 py-2.5 font-mono">var title = "Demo" · assets { logo: "logo.png" }</td><td class="px-4 py-2.5">Top-level <code class="text-gold">var</code> can be overridden via <code class="text-gold">--var</code>; <code class="text-gold">assets</code> preloads images for <code class="text-gold">blit()</code>.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">caption &amp; trace</td><td class="px-4 py-2.5 font-mono">caption("Line", 1.0, 3.0) · trace("val", x)</td><td class="px-4 py-2.5">Timed subtitle overlay and frame-0 stdout value debugging.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3. Primitives & Vector Paths -->
+      <section id="primitives" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Primitives, Parametric Shapes & Vector Paths</h2>
+        <div class="overflow-x-auto rounded-xl border border-border">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-panel text-slate-300 uppercase tracking-wider">
+              <tr><th class="px-4 py-3">Primitive</th><th class="px-4 py-3">Signature & Key Attributes</th><th class="px-4 py-3">Highlights</th></tr>
+            </thead>
+            <tbody class="divide-y divide-border bg-surface text-slate-300">
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">rect / rounded_rect</td><td class="px-4 py-2.5 font-mono">rect(x, y, w, h, fill:, stroke:, stroke_width:, dash:, gap:, trim:, shadow:)</td><td class="px-4 py-2.5"><code class="text-gold">rounded_rect</code> adds <code class="text-gold">r:</code>; supports unified <code class="text-gold">dash:</code>/<code class="text-gold">trim:</code>.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">gradient_rect</td><td class="px-4 py-2.5 font-mono">gradient_rect(x, y, w, h, stops: (#A @ 0.0, #B @ 0.5, #C @ 1.0), angle:)</td><td class="px-4 py-2.5">Arbitrary multi-stop linear gradients at any angle.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">radial_gradient</td><td class="px-4 py-2.5 font-mono">radial_gradient(cx, cy, r, stops: (...), power:)</td><td class="px-4 py-2.5">Smooth multi-stop radial falloff disc.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">circle / line</td><td class="px-4 py-2.5 font-mono">circle(cx, cy, r:, fill:, stroke:, dash:, trim:) · line(x0, y0, x1, y1, width:, color:, cap:)</td><td class="px-4 py-2.5">Caps: <code class="text-gold">round</code>, <code class="text-gold">butt</code>, <code class="text-gold">square</code>.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">star / poly / arc</td><td class="px-4 py-2.5 font-mono">star(cx, cy, ro, ri, points:, rot:) · poly(cx, cy, r, sides:, rot:) · arc(cx, cy, r, a0, a1, stroke:, dash:)</td><td class="px-4 py-2.5">Parametric vector primitives with fill, stroke, dash, and shadow.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">path { ... }</td><td class="px-4 py-2.5 font-mono">move_to, line_to, quad_to, cubic_to, close (supports for/if/let inside!)</td><td class="px-4 py-2.5">Exact GPU quadratic Bezier SDF with <code class="text-gold">trim:</code>, <code class="text-gold">dash:</code>, <code class="text-gold">fill_rule: evenodd</code>.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">particles</td><td class="px-4 py-2.5 font-mono">particles(count, seed:, x:, y:, w:, h:, vx:, vy:, size:, shape:, color:, color_b:)</td><td class="px-4 py-2.5">Procedural particle field (<code class="text-gold">circle</code>, <code class="text-gold">diamond</code>, <code class="text-gold">confetti</code>, <code class="text-gold">petal</code>).</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">blit / mist</td><td class="px-4 py-2.5 font-mono">blit(asset, x, y, w, h, tint:, r:) · mist(x, y, w, h, scale:, color:)</td><td class="px-4 py-2.5">Image textures with rounded corners and animated FBM fog.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Procedural Vector Path with Loops, Beziers, Trim &amp; Dash</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code><span class="kw">path</span>(stroke: <span class="col">#FF3E7F</span>, stroke_width: <span class="num">4</span>, trim: (<span class="num">0.0</span>, <span class="fn">clamp</span>(time / <span class="num">1.2</span>, <span class="num">0</span>, <span class="num">1</span>)), dash: <span class="num">18</span>, gap: <span class="num">8</span>) {
+    <span class="fn">move_to</span>(<span class="num">200</span>, <span class="num">540</span>)
+    <span class="kw">for</span> i <span class="kw">in</span> <span class="num">1</span>..<span class="num">8</span> {
+        <span class="kw">let</span> x = <span class="num">200</span> + i * <span class="num">190</span>
+        <span class="kw">let</span> y = <span class="num">540</span> + <span class="fn">sin</span>(i * <span class="num">1.2</span> + time * <span class="num">3</span>) * <span class="num">120</span>
+        <span class="fn">quad_to</span>(x - <span class="num">95</span>, <span class="num">540</span> - <span class="fn">cos</span>(i) * <span class="num">140</span>, x, y)
+    }
+}</code></pre>
+        </div>
+      </section>
+
+      <!-- 4. Procedural Pattern Shaders -->
+      <section id="patterns" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">GPU-Native Procedural Pattern Shaders</h2>
+        <p class="text-slate-300 text-sm">Single-draw-call procedural fills with automatic anti-aliasing and full animation support.</p>
+        <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+          <div class="searchable rounded-xl border border-border bg-surface p-4 space-y-1.5">
+            <div class="font-mono font-semibold text-cyan">sunburst(x, y, w, h, …)</div>
+            <p class="text-slate-400">Radial alternating rays around <code class="text-slate-200">cx:, cy:</code> with <code class="text-slate-200">rays:, rot:, soft:, color_a:, color_b:</code>.</p>
+          </div>
+          <div class="searchable rounded-xl border border-border bg-surface p-4 space-y-1.5">
+            <div class="font-mono font-semibold text-cyan">stripes(x, y, w, h, …)</div>
+            <p class="text-slate-400">Angled animated stripes with <code class="text-slate-200">period:, angle:, duty:, phase:, color_a:, color_b:</code>.</p>
+          </div>
+          <div class="searchable rounded-xl border border-border bg-surface p-4 space-y-1.5">
+            <div class="font-mono font-semibold text-cyan">halftone(x, y, w, h, …)</div>
+            <p class="text-slate-400">Rotated dot-screen fill with <code class="text-slate-200">cell:, radius:, angle:, color:, bg:</code>.</p>
+          </div>
+          <div class="searchable rounded-xl border border-border bg-surface p-4 space-y-1.5">
+            <div class="font-mono font-semibold text-cyan">grid_pattern(x, y, w, h, …)</div>
+            <p class="text-slate-400">Infinite drafting grid with <code class="text-slate-200">cell:, line_w:, major_every:, color:, major_color:</code>.</p>
+          </div>
+          <div class="searchable rounded-xl border border-border bg-surface p-4 space-y-1.5">
+            <div class="font-mono font-semibold text-cyan">scanlines(x, y, w, h, …)</div>
+            <p class="text-slate-400">Horizontal CRT/cyber scanlines with <code class="text-slate-200">spacing:, thickness:, phase:, color:</code>.</p>
+          </div>
+          <div class="searchable rounded-xl border border-border bg-surface p-4 space-y-1.5">
+            <div class="font-mono font-semibold text-cyan">rings_pattern(x, y, w, h, …)</div>
+            <p class="text-slate-400">Expanding concentric ripples with <code class="text-slate-200">cx:, cy:, spacing:, line_w:, phase:, color:</code>.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Typography & CJK -->
+      <section id="typography" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Typography, Multi-Font Slots & Vertical CJK</h2>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Named Fonts, Gradient Fill, 3D Extrude, Double Outline, Vertical Alignment & Tategaki</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code><span class="kw">font</span> <span class="str">"/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"</span>
+<span class="kw">font</span> serif <span class="str">"/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc"</span>
+
+<span class="cm">// Glossy gradient + 3D extrude + double outline + vertical centering</span>
+<span class="fn">text</span>(<span class="str">"愛してるなら"</span>, <span class="num">960</span>, <span class="num">540</span>, size: <span class="num">128</span>, align: center, valign: middle,
+     color: <span class="col">#FFFFFF</span>, fill_end: <span class="col">#FF2E7A</span>,
+     stroke: <span class="col">#230514</span>, stroke_width: <span class="num">4</span>,
+     outer_stroke: <span class="col">#FFFFFF</span>, outer_stroke_width: <span class="num">5</span>,
+     extrude: (<span class="num">8</span>, <span class="num">10</span>, <span class="col">#12030C</span>))
+
+<span class="cm">// Vertical Japanese (tategaki): auto-substitutes 「」『』…（）【】 and rotates ー 90°</span>
+<span class="fn">text</span>(<span class="str">"「わかるよね？」"</span>, <span class="num">1720</span>, <span class="num">540</span>, size: <span class="num">56</span>, font: serif, vertical: true, align: center, color: <span class="col">#F3EFE6</span>)</code></pre>
+        </div>
+        <p class="text-xs text-slate-400">
+          Text helpers: <code class="text-cyan">measure_text(str, size[, font_slot])</code>, <code class="text-cyan">glyph_count(str)</code>, <code class="text-cyan">glyph_at(str, idx)</code>. String interpolation supports format specifiers: <code class="text-gold">"{val:.2f}"</code>, <code class="text-gold">"{idx:03d}"</code>.
+        </p>
+      </section>
+
+      <!-- 6. Layers, 3D Perspective & Clips -->
+      <section id="layers" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Transforms, 3D Perspective Layers & Inverted Clips</h2>
+        <div class="grid md:grid-cols-2 gap-4">
+          <div class="rounded-xl border border-border bg-surface p-5 space-y-2">
+            <h3 class="font-semibold text-white text-sm">3D Layer Perspective & Compositing</h3>
+            <pre class="text-xs overflow-x-auto bg-bg p-3.5 rounded-lg border border-border"><code><span class="kw">layer</span> floor(<span class="kw">persp_x</span>: <span class="num">62</span>, <span class="kw">persp_y</span>: <span class="num">0</span>, <span class="kw">fov</span>: <span class="num">1.3</span>,
+            <span class="kw">blend</span>: screen, <span class="kw">opacity</span>: <span class="num">0.6</span>, <span class="kw">blur</span>: <span class="num">0</span>,
+            <span class="kw">cache</span>: true) {
+    <span class="fn">grid_pattern</span>(<span class="num">0</span>, <span class="num">480</span>, <span class="num">1920</span>, <span class="num">600</span>, cell: <span class="num">80</span>)
+}</code></pre>
+            <p class="text-xs text-slate-400">Blend modes: <code class="text-gold">normal</code>, <code class="text-gold">multiply</code>, <code class="text-gold">screen</code>, <code class="text-gold">overlay</code>, <code class="text-gold">mask</code>, <code class="text-gold">cutout</code>, <code class="text-gold">add</code>. Transforms: <code class="text-cyan">translate(x,y)</code>, <code class="text-cyan">rotate(deg)</code>, <code class="text-cyan">scale(sx[,sy])</code>, <code class="text-cyan">skew(kx,ky)</code> inside <code class="text-cyan">group { … }</code>.</p>
+          </div>
+          <div class="rounded-xl border border-border bg-surface p-5 space-y-2">
+            <h3 class="font-semibold text-white text-sm">Stencil Punch-Outs & Text-as-Mask</h3>
+            <pre class="text-xs overflow-x-auto bg-bg p-3.5 rounded-lg border border-border"><code><span class="cm">// Punch giant kanji out of a solid black monolith</span>
+<span class="kw">clip</span>(invert: true) {
+    <span class="fn">text</span>(<span class="str">"愛"</span>, <span class="num">420</span>, <span class="num">540</span>, size: <span class="num">620</span>,
+         align: center, valign: middle, color: <span class="col">#FFF</span>)
+} {
+    <span class="fn">rect</span>(<span class="num">110</span>, <span class="num">64</span>, <span class="num">620</span>, <span class="num">952</span>, fill: <span class="col">#111010</span>)
+}</code></pre>
+            <p class="text-xs text-slate-400">Use <code class="text-cyan">clip { text(...) } { stripes(...) }</code> without <code class="text-gold">invert: true</code> to fill letter silhouettes with animated patterns or gradients.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. Shots & Camera -->
+      <section id="camera" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Shots, Transitions & Camera</h2>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Explicit Shot Anchors, Sync-Safe Padded Transitions & Camera</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border"><code><span class="kw">shot</span> <span class="str">"chorus"</span> (<span class="num">16bars</span>) <span class="kw">at</span> <span class="num">53.9326s</span> {
+    <span class="kw">camera</span> { zoom: <span class="num">1.04</span> + k * <span class="num">0.03</span>, pan: (<span class="num">0</span>, <span class="num">0</span>), rotate: <span class="fn">sin</span>(time) * <span class="num">2</span>, shake: (imp * <span class="num">12</span>, <span class="num">28</span>) }
+    <span class="cm">// ...</span>
+}
+<span class="kw">transition</span>(wipe, <span class="num">0.5s</span>, angle: <span class="num">25</span>, feather: <span class="num">0.04</span>, ease: cubic_out, pad: true)</code></pre>
+          <p class="text-xs text-slate-400 mt-2">Transition modes: <code class="text-gold">crossfade</code>, <code class="text-gold">dip</code>, <code class="text-gold">wipe</code>, <code class="text-gold">slide</code>. Set <code class="text-gold">pad: true</code> to keep music-synced shot start times locked without overlap drift.</p>
+        </div>
+      </section>
+
+      <!-- 8. Audio, CSV & SRT -->
+      <section id="audio-data" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Audio Reactivity, CSV/SRT & Event Timing</h2>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Data-Driven Beat Sync in 3 Lines</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border"><code><span class="kw">audio</span> <span class="str">"track.mp3"</span>
+<span class="kw">let</span> kicks  = <span class="fn">load_csv</span>(<span class="str">"data/kicks.csv"</span>, col: <span class="str">"t"</span>)
+<span class="kw">let</span> lyrics = <span class="fn">load_srt</span>(<span class="str">"subs.srt"</span>, col: <span class="str">"text"</span>)   <span class="cm">// col: "start" | "end" | "text"</span>
+
+<span class="cm">// Inside shot: O(log N) binary-search beat pulse & elapsed time since last hit</span>
+<span class="kw">let</span> k  = <span class="fn">pulse</span>(global_time, kicks, <span class="num">0.14</span>)
+<span class="kw">let</span> dt = <span class="fn">since_last</span>(global_time, kicks)</code></pre>
+          <p class="text-xs text-slate-400 mt-2">Real-time audio envelopes (from miniaudio/Vorbis/MP3/WAV): <code class="text-cyan">audio_level</code>, <code class="text-cyan">bass</code>, <code class="text-cyan">mid</code>, <code class="text-cyan">high</code>, <code class="text-cyan">beat</code>.</p>
+        </div>
+      </section>
+
+      <!-- 9. Math & Interactive Easing Lab -->
+      <section id="math" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Math Builtins & Interactive Easing / Spring Lab</h2>
+        <div class="grid lg:grid-cols-5 gap-4">
+          <div class="lg:col-span-3 rounded-xl border border-border bg-surface p-5 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <label for="curveSelect" class="text-xs font-medium text-slate-300">Curve:</label>
+                <select id="curveSelect" class="bg-bg border border-border rounded-lg px-2.5 py-1.5 text-xs font-mono text-cyan focus:outline-none focus:border-accent">
+                  <option value="linear">linear</option>
+                  <option value="sine_in_out">sine_in_out</option>
+                  <option value="quad_out">quad_out</option>
+                  <option value="cubic_out" selected>cubic_out</option>
+                  <option value="quint_out">quint_out</option>
+                  <option value="back_out">back_out</option>
+                  <option value="elastic_out">elastic_out</option>
+                  <option value="bounce_out">bounce_out</option>
+                  <option value="spring">spring(t, freq, zeta)</option>
+                </select>
+              </div>
+              <button id="replayEase" type="button" class="px-3 py-1.5 rounded-lg bg-accent hover:bg-accentSoft text-white text-xs font-semibold transition">Replay</button>
+            </div>
+            <div id="springControls" class="hidden grid grid-cols-2 gap-3 pt-1">
+              <label class="text-xs text-slate-400">freq: <span id="freqVal" class="font-mono text-gold">4.0</span>
+                <input id="springFreq" type="range" min="1" max="10" step="0.2" value="4.0" class="w-full accent-pink-500 mt-1" />
+              </label>
+              <label class="text-xs text-slate-400">zeta (damping): <span id="zetaVal" class="font-mono text-gold">0.45</span>
+                <input id="springZeta" type="range" min="0.1" max="1.2" step="0.05" value="0.45" class="w-full accent-pink-500 mt-1" />
+              </label>
+            </div>
+            <div class="relative h-56 w-full rounded-lg bg-bg border border-border overflow-hidden">
+              <canvas id="easeCanvas" class="w-full h-full block"></canvas>
+            </div>
+          </div>
+
+          <div class="lg:col-span-2 rounded-xl border border-border bg-surface p-5 space-y-3 text-xs">
+            <h3 class="font-semibold text-white text-sm">Built-in Math Functions</h3>
+            <div class="flex flex-wrap gap-1.5 font-mono">
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-cyan">sin / cos / tan</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-cyan">atan / atan2</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-cyan">abs / sqrt / pow / exp</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-cyan">min / max / clamp</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-cyan">lerp / smoothstep</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-gold">floor / ceil / round</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-gold">mod / fract / sign</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-accentSoft">pingpong / spring</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-accentSoft">pulse / since_last</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-purple-300">hash / noise(2D/3D) / rand</span>
+              <span class="searchable px-2 py-1 rounded bg-bg border border-border text-slate-300">deg / rad / keyframes()</span>
+            </div>
+            <p class="text-slate-400 leading-relaxed pt-1">
+              Tween syntax: <code class="text-slate-200">tween(0, 100, 0.0, 0.8, ease: back_out)</code> or <code class="text-slate-200">keyframes(0.0: 0, 0.5: 120 ease cubic_out, 1.0: 100)</code>.<br/><span class="text-slate-500">All 17 eases:</span> <code class="text-slate-300">linear, sine_in/out/in_out, quad_in/out/in_out, cubic_in/out/in_out, quint_in/out/in_out, back_out/in_out, elastic_out, bounce_out</code>.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 10. Post-Processing & Custom GLSL -->
+      <section id="postfx" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Post-Processing & Custom GLSL Shaders</h2>
+        <div class="overflow-x-auto rounded-xl border border-border">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-panel text-slate-300 uppercase tracking-wider">
+              <tr><th class="px-4 py-3">Pass</th><th class="px-4 py-3">Parameters</th><th class="px-4 py-3">Effect</th></tr>
+            </thead>
+            <tbody class="divide-y divide-border bg-surface text-slate-300">
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">bloom</td><td class="px-4 py-2 font-mono">threshold:, intensity:, radius:</td><td class="px-4 py-2">Dual-scale quarter-res Gaussian bright-pass glow.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">vignette / grain / contrast</td><td class="px-4 py-2 font-mono">strength:, exponent: · amount:, seed: · amount:</td><td class="px-4 py-2">Cinematic edge falloff, film grain, S-curve contrast.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">zoom_blur / glitch</td><td class="px-4 py-2 font-mono">strength:, cx:, cy: · amount:, seed:, slices:</td><td class="px-4 py-2">12-tap radial zoom blur; horizontal RGB glitch slices.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">grade / halftone_post</td><td class="px-4 py-2 font-mono">sat:, hue:, contrast:, lift: · cell:, strength:</td><td class="px-4 py-2">Live color grading; full-frame pop-art dot screen.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">trail</td><td class="px-4 py-2 font-mono">decay:, zoom:, dx:, dy:</td><td class="px-4 py-2">Persistent feedback motion trails & echo tunnels.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">refract</td><td class="px-4 py-2 font-mono">strength:, scale:, seed:, mode:</td><td class="px-4 py-2">Voronoi angular glass shards (<code class="text-gold">mode: 0</code>) or CRT barrel warp (<code class="text-gold">mode: 1</code>).</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">shader("fx.frag", …)</td><td class="px-4 py-2 font-mono">p0:, p1:, p2:, p3:</td><td class="px-4 py-2">Custom GLSL 330 fragment shader (<code class="text-gold">uTex, uResolution, uTime, uParams</code>).</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">chromatic_shift / blur / posterize / threshold / letterbox</td><td class="px-4 py-2 font-mono">x:, y: · radius: · levels: · cutoff: · aspect:, color:</td><td class="px-4 py-2">Core utility & stylization passes.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Custom GLSL Fragment Shader Template (<code class="text-cyan">post { shader("wave.frag", p0: 0.02, p1: 12.0) }</code>)</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code><span class="cm">// wave.frag — loaded relative to your .masl script</span>
+#version 330 core
+<span class="kw">uniform sampler2D</span> uTex;
+<span class="kw">uniform vec2</span>      uResolution;
+<span class="kw">uniform float</span>     uTime;
+<span class="kw">uniform vec4</span>      uParams; <span class="cm">// (p0, p1, p2, p3)</span>
+<span class="kw">in vec2</span> vUV;
+<span class="kw">out vec4</span> oColor;
+
+<span class="kw">void</span> <span class="fn">main</span>() {
+    <span class="kw">vec2</span> uv = vUV;
+    uv.x += <span class="fn">sin</span>(uv.y * uParams.y + uTime * <span class="num">4.0</span>) * uParams.x;
+    oColor = <span class="fn">texture</span>(uTex, <span class="fn">clamp</span>(uv, <span class="num">0.0</span>, <span class="num">1.0</span>));
+}</code></pre>
+        </div>
+      </section>
+
+      <!-- 11. C API -->
+      <section id="c-api" class="doc-section scroll-mt-20 space-y-4 pb-10">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">C API (<code class="text-cyan">include/masl.h</code>)</h2>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Minimal C++17 Host Integration</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code>masl_engine_t* eng = <span class="fn">masl_create</span>();
+<span class="fn">masl_compile_file</span>(eng, <span class="str">"scene.masl"</span>);
+masl_gl_t* gl = <span class="fn">masl_gl_create</span>(<span class="num">1920</span>, <span class="num">1080</span>);
+<span class="fn">masl_gl_sync_assets</span>(gl, eng);
+
+<span class="kw">const void</span>* pkt = <span class="fn">masl_eval_frame</span>(eng, time_sec);
+<span class="fn">masl_gl_render</span>(gl, pkt);
+<span class="fn">masl_gl_blit_to_screen</span>(gl, win_w, win_h);
+
+<span class="fn">masl_gl_destroy</span>(gl);
+<span class="fn">masl_destroy</span>(eng);</code></pre>
+        </div>
+        <div class="overflow-x-auto rounded-xl border border-border">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-panel text-slate-300 uppercase tracking-wider">
+              <tr><th class="px-4 py-3">Function</th><th class="px-4 py-3">Purpose</th></tr>
+            </thead>
+            <tbody class="divide-y divide-border bg-surface text-slate-300">
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_create / masl_destroy</td><td class="px-4 py-2">Create or destroy a MASL engine instance.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_set_var / masl_set_audio / masl_clear_audio</td><td class="px-4 py-2">Bind CLI variables or override audio file and offset before compiling.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_compile / masl_compile_file / masl_get_error</td><td class="px-4 py-2">Compile MASL source from memory or disk and inspect error diagnostics.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_eval_frame / masl_get_duration / masl_get_width / masl_get_height / masl_get_fps</td><td class="px-4 py-2">Evaluate a frame at <code class="text-gold">time_sec</code> and query scene metadata.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_gl_create / masl_gl_resize / masl_gl_sync_assets / masl_gl_render / masl_gl_blit_to_screen / masl_gl_readback_rgba</td><td class="px-4 py-2">OpenGL 3.3 renderer lifecycle, asset upload, rendering, and RGBA frame readback.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 px-4 py-2 rounded-lg bg-accent text-white text-xs font-semibold shadow-lg opacity-0 pointer-events-none transition-opacity duration-200">
+    Copied to clipboard
+  </div>
+
+  <script>
+    // Mobile sidebar toggle
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebarBackdrop');
+    const menuToggle = document.getElementById('menuToggle');
+    function setSidebar(open) {
+      sidebar.classList.toggle('-translate-x-full', !open);
+      backdrop.classList.toggle('hidden', !open);
+    }
+    menuToggle.addEventListener('click', () => setSidebar(sidebar.classList.contains('-translate-x-full')));
+    backdrop.addEventListener('click', () => setSidebar(false));
+    document.querySelectorAll('#sideNav a').forEach(a => a.addEventListener('click', () => setSidebar(false)));
+
+    // Copy buttons with execCommand fallback
+    const toast = document.getElementById('toast');
+    let toastTimer = null;
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.classList.remove('opacity-0');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.add('opacity-0'), 1400);
+    }
+    document.querySelectorAll('.copy-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const pre = btn.closest('div').parentElement.querySelector('pre');
+        const text = pre ? pre.innerText : '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => showToast('Copied!')).catch(() => fallbackCopy(text));
+        } else {
+          fallbackCopy(text);
+        }
+      });
+    });
+    function fallbackCopy(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); showToast('Copied!'); } catch (e) { showToast('Select & copy manually'); }
+      document.body.removeChild(ta);
+    }
+
+    // Live Search
+    const searchInput = document.getElementById('searchInput');
+    const searchCount = document.getElementById('searchCount');
+    const sections = Array.from(document.querySelectorAll('.doc-section'));
+    window.addEventListener('keydown', e => {
+      if (e.key === '/' && document.activeElement !== searchInput) {
+        e.preventDefault();
+        searchInput.focus();
+      }
+    });
+    searchInput.addEventListener('input', () => {
+      const q = searchInput.value.trim().toLowerCase();
+      if (!q) {
+        sections.forEach(s => s.classList.remove('hidden'));
+        document.querySelectorAll('.searchable').forEach(el => el.classList.remove('hidden'));
+        searchCount.classList.add('hidden');
+        return;
+      }
+      let matches = 0;
+      sections.forEach(sec => {
+        const items = Array.from(sec.querySelectorAll('.searchable'));
+        if (items.length) {
+          let secHits = 0;
+          items.forEach(it => {
+            const hit = it.textContent.toLowerCase().includes(q);
+            it.classList.toggle('hidden', !hit);
+            if (hit) secHits++;
+          });
+          const headHit = sec.querySelector('h2, h1')?.textContent.toLowerCase().includes(q);
+          sec.classList.toggle('hidden', secHits === 0 && !headHit);
+          matches += secHits || (headHit ? 1 : 0);
+        } else {
+          const hit = sec.textContent.toLowerCase().includes(q);
+          sec.classList.toggle('hidden', !hit);
+          if (hit) matches++;
+        }
+      });
+      searchCount.textContent = matches + ' found';
+      searchCount.classList.remove('hidden');
+    });
+
+    // Active nav highlight on scroll
+    const navLinks = Array.from(document.querySelectorAll('#sideNav a'));
+    const obs = new IntersectionObserver(entries => {
+      entries.forEach(en => {
+        if (en.isIntersecting) {
+          navLinks.forEach(l => l.classList.toggle('active', l.getAttribute('href') === '#' + en.target.id));
+        }
+      });
+    }, { rootMargin: '-20% 0px -70% 0px' });
+    sections.forEach(s => obs.observe(s));
+
+    // Interactive Easing & Spring Curve Lab
+    const canvas = document.getElementById('easeCanvas');
+    const ctx = canvas.getContext('2d');
+    const curveSelect = document.getElementById('curveSelect');
+    const springControls = document.getElementById('springControls');
+    const springFreq = document.getElementById('springFreq');
+    const springZeta = document.getElementById('springZeta');
+    const freqVal = document.getElementById('freqVal');
+    const zetaVal = document.getElementById('zetaVal');
+    const replayBtn = document.getElementById('replayEase');
+
+    let animT = 0, rafId = null;
+
+    function evalCurve(name, t) {
+      t = Math.max(0, Math.min(1, t));
+      if (name === 'linear') return t;
+      if (name === 'sine_in_out') return -(Math.cos(Math.PI * t) - 1) / 2;
+      if (name === 'quad_out') return 1 - (1 - t) * (1 - t);
+      if (name === 'cubic_out') return 1 - Math.pow(1 - t, 3);
+      if (name === 'quint_out') return 1 - Math.pow(1 - t, 5);
+      if (name === 'back_out') { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); }
+      if (name === 'elastic_out') {
+        if (t === 0 || t === 1) return t;
+        return Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * (2 * Math.PI) / 3) + 1;
+      }
+      if (name === 'bounce_out') {
+        const n1 = 7.5625, d1 = 2.75;
+        if (t < 1 / d1) return n1 * t * t;
+        if (t < 2 / d1) return n1 * (t -= 1.5 / d1) * t + 0.75;
+        if (t < 2.5 / d1) return n1 * (t -= 2.25 / d1) * t + 0.9375;
+        return n1 * (t -= 2.625 / d1) * t + 0.984375;
+      }
+      if (name === 'spring') {
+        const freq = parseFloat(springFreq.value);
+        const zeta = parseFloat(springZeta.value);
+        const w = 2 * Math.PI * freq;
+        if (t <= 0) return 0;
+        if (zeta < 0.999) {
+          const sq = Math.sqrt(1 - zeta * zeta);
+          const wd = w * sq;
+          return 1 - Math.exp(-zeta * w * t) * (Math.cos(wd * t) + (zeta / sq) * Math.sin(wd * t));
+        }
+        return 1 - Math.exp(-w * t) * (1 + w * t);
+      }
+      return t;
+    }
+
+    function drawCurve() {
+      const rect = canvas.parentElement.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(200, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(150, Math.floor(rect.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const W = rect.width, H = rect.height;
+      const padL = 32, padR = 54, padT = 26, padB = 26;
+      const gw = W - padL - padR, gh = H - padT - padB;
+
+      ctx.clearRect(0, 0, W, H);
+      // Grid lines
+      ctx.strokeStyle = '#262C3D';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) {
+        const y = padT + gh * (i / 4);
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + gw, y); ctx.stroke();
+      }
+      // Curve
+      const mode = curveSelect.value;
+      ctx.strokeStyle = '#5CE1E6';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      for (let i = 0; i <= 120; i++) {
+        const u = i / 120;
+        const v = evalCurve(mode, u);
+        const x = padL + u * gw;
+        const y = padT + gh - v * gh;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      // Animated tracer dot & right-side preview bar
+      const val = evalCurve(mode, animT);
+      const tx = padL + animT * gw;
+      const ty = padT + gh - val * gh;
+      ctx.fillStyle = '#FF3E7F';
+      ctx.beginPath(); ctx.arc(tx, ty, 5.5, 0, Math.PI * 2); ctx.fill();
+
+      // Vertical preview track on right
+      const bx = W - 26;
+      ctx.strokeStyle = '#262C3D';
+      ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(bx, padT); ctx.lineTo(bx, padT + gh); ctx.stroke();
+      ctx.fillStyle = '#F5C26B';
+      ctx.beginPath(); ctx.arc(bx, ty, 7, 0, Math.PI * 2); ctx.fill();
+    }
+
+    function startAnim() {
+      cancelAnimationFrame(rafId);
+      animT = 0;
+      const t0 = performance.now();
+      function step(now) {
+        animT = Math.min(1, (now - t0) / 1100);
+        drawCurve();
+        if (animT < 1) rafId = requestAnimationFrame(step);
+      }
+      rafId = requestAnimationFrame(step);
+    }
+
+    curveSelect.addEventListener('change', () => {
+      springControls.classList.toggle('hidden', curveSelect.value !== 'spring');
+      startAnim();
+    });
+    springFreq.addEventListener('input', () => { freqVal.textContent = parseFloat(springFreq.value).toFixed(1); drawCurve(); });
+    springZeta.addEventListener('input', () => { zetaVal.textContent = parseFloat(springZeta.value).toFixed(2); drawCurve(); });
+    replayBtn.addEventListener('click', startAnim);
+    window.addEventListener('resize', drawCurve);
+    window.addEventListener('load', startAnim);
+  </script>
+</body>
+</html>

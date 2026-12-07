@@ -1,0 +1,10 @@
+canvas 320x180 @ 10fps
+
+shot "cache_layer" (0.5s) {
+  layer sky(cache: true) {
+    gradient_rect(0, 0, width, height, top: #05070B, bottom: #1A2233, power: 1.5)
+  }
+  layer card(cache: true, offset_x: time * 40.0, blur: 1.2) {
+    rounded_rect(70, 40, 140, 100, r: 16, fill: #E6A132)
+  }
+}

@@ -1,0 +1,45 @@
+canvas 1920x1080 @ 60fps
+bpm 178
+
+let beats = [0.0, 0.337, 0.674, 1.011, 1.348, 1.685]
+
+shot "v04_showcase" (2.0s) {
+    let k = pulse(time, beats, 0.14)
+
+    layer bg(cache: true) {
+        gradient_rect(0, 0, 1920, 1080,
+            stops: (#160B24 @ 0.0, #2E1242 @ 0.55, #12081C @ 1.0), angle: 120)
+    }
+
+    layer patterns(opacity: 0.45) {
+        sunburst(0, 0, 1920, 1080, cx: 960, cy: 540, rays: 18, rot: time * 18,
+            color_a: #FF4D8830, color_b: #00000000)
+        grid_pattern(0, 0, 1920, 1080, cell: 64, line_w: 1.0, major_every: 4,
+            color: #FFFFFF14, major_color: #FFFFFF2C)
+        rings_pattern(0, 0, 1920, 1080, cx: 960, cy: 540, spacing: 110, line_w: 1.5,
+            phase: time * 70, color: #FF88BB30)
+    }
+
+    layer shapes {
+        star(300, 300, 70 + k * 14, 30, points: 6, rot: time * 40,
+            fill: #FFD166, stroke: #FFFFFF, stroke_width: 3)
+        poly(1620, 300, 64 + k * 12, sides: 6, rot: -time * 30,
+            fill: #4CC9F0, stroke: #FFFFFF, stroke_width: 3)
+        arc(960, 540, 260 + k * 16, -90, -90 + 360 * (time / 2.0),
+            stroke: #FF4D88, stroke_width: 6, dash: 18, gap: 10)
+    }
+
+    layer title {
+        translate(960, 520)
+        skew(-8, 0)
+        scale(1.0 + k * 0.06)
+        text("MASL v0.4", 0, -40, size: 112, color: #FFFFFF, align: center,
+            stroke: #FF2E7A, stroke_width: 6, shadow: (6, 8, #00000099))
+    }
+
+    post {
+        zoom_blur(strength: k * 0.04, cx: 0.5, cy: 0.5)
+        grade(sat: 1.12, contrast: 1.04)
+        vignette(strength: 0.38, exponent: 2.0)
+    }
+}
