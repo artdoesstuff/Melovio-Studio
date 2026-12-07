@@ -1,0 +1,94 @@
+canvas 1280x720 @ 60fps
+bpm 120
+
+let times  = load_csv("../data/labels.csv", col: "time")
+let words  = load_csv("../data/labels.csv", col: "word")
+let srt_t0 = load_srt("../data/sample.srt", col: "start")
+let srt_t1 = load_srt("../data/sample.srt", col: "end")
+let srt_tx = load_srt("../data/sample.srt", col: "text")
+let inline_words = ["愛", "し", "て", "る"]
+
+// Generic array-parameter fn (works on any numeric array!)
+fn latest_pulse(arr, gt, decay) {
+  let n = len(arr)
+  let best = 0.0
+  for i in 0..n {
+    let dt = gt - arr[i]
+    if dt >= 0.0 && dt < 0.5 {
+      best = max(best, exp(-dt * decay))
+    }
+  }
+  return best
+}
+
+// Reusable rig accepting a dynamic string parameter + ternary + dashed rounded_rect!
+rig LyricBadge(label, cx, cy, sz, active) {
+  let w = measure_text(label, sz) + 48.0
+  let bg = active ? #CC1F4B : #1B1024
+  rounded_rect(cx - w * 0.5, cy - sz * 0.75, w, sz * 1.5, r: 16,
+               fill: bg, stroke: #F7F3F9, width: 3.0, dash: (14, 8), dash_offset: global_time * 30.0)
+  text(label, cx, cy - sz * 0.5, size: sz, align: center, color: #F7F3F9,
+       stroke: #09050E, stroke_width: 2.5, shadow: (3, 5, #00000090))
+}
+
+// Shot 1: 2bars (= 4.0s at 120 BPM) with sync-safe padded transition (pad: true)!
+shot "01_bars_and_paths" (2bars) transition wipe(2beats, pad: true, ease: quint_inout) {
+  let p = latest_pulse(times, global_time, 6.0)
+  camera {
+    shake: (p > 0.2 ? p * 8.0 : 0.0, 20.0)
+  }
+  layer main {
+    fill(#120918)
+    // Procedural serrated polygon using `for` and `if` directly inside `path { ... }`!
+    path(fill: #F2EFF5, stroke: #CC1F4B, width: 3.0) {
+      move_to(200, 120)
+      for k in 0..10 {
+        let tx = 200 + k * 88
+        if k % 2 == 0 {
+          line_to(tx + 44, 100)
+        } else {
+          line_to(tx + 44, 130)
+        }
+        line_to(tx + 88, 120)
+      }
+      line_to(1080, 600)
+      line_to(200, 600)
+      close()
+    }
+    // Dashed rect
+    rect(80, 60, 1120, 600, stroke: #C7D2E0, width: 2.0, dash: (12, 8))
+
+    // Per-glyph karaoke loop using glyph_count() & glyph_at() on SRT line!
+    let line0 = srt_tx[0]
+    let n_g = glyph_count(line0)
+    for g in 0..n_g {
+      let gx = 420 + g * 68
+      let hi = (song_beat >= g * 0.5) ? #F03768 : #24112B
+      text(glyph_at(line0, g), gx, 260, size: 54, align: center, color: hi)
+    }
+
+    // String-parameter rig with string array element
+    LyricBadge(words[0], 640, 440, 48, p > 0.1)
+    LyricBadge(inline_words[0], 300, 440, 48, song_bar >= 0.5)
+
+    // Vertical text with automatic vertical punctuation substitution (「」…)
+    text(srt_tx[0], 1140, 160, size: 42, vertical: true, color: #F7F3F9)
+  }
+}
+
+// Shot 2: starts at exact bar 2 (4.000s) despite Shot 1's 2-beat transition because pad: true!
+// And Shot 3 uses explicit `at 4bars` anchor!
+shot "02_sync_safe" (2bars) {
+  layer main {
+    fill(#09050E)
+    text(srt_tx[1], 640, 320, size: 64, align: center, color: #F7F3F9,
+         stroke: #CC1F4B, stroke_width: 3.0)
+  }
+}
+
+shot "03_anchored" at 4bars (1bar) {
+  layer main {
+    fill(#1B1024)
+    text("完了", 640, 320, size: 72, align: center, color: #F7F3F9)
+  }
+}

@@ -1,0 +1,11 @@
+canvas 320x180 @ 10fps
+
+shot "trim_dash" (1.0s) {
+  layer bg {
+    fill(#0F1117)
+    circle(80, 90, r: 44, stroke: #E24A33, width: 8, trim: 0.0 -> 0.85 over 0.0s..0.8s)
+    bezier((150, 140), (210, 20), (290, 140), width: 6, color: #E6A132,
+           trim: 0.0 -> 1.0 over 0.0s..0.8s, dash: (14, 8), dash_offset: time * 40.0)
+    line(40, 160, 280, 160, width: 4, color: #F2EEE5, trim: (0.1, 0.9), dash: (10, 6))
+  }
+}

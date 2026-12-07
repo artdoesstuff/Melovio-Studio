@@ -1,0 +1,453 @@
+// Astral Clockwork — 4-Act Motion Graphics Short
+// Preview: ./build/masl_player examples/astral_clockwork.masl
+// Check:   ./build/masl_export --check examples/astral_clockwork.masl
+// Export:  ./build/masl_export examples/astral_clockwork.masl --mp4 astral_clockwork.mp4
+
+canvas 1920x1080 @ 60fps
+
+var title    = "ASTRAL CLOCKWORK"
+var subtitle = "PROCEDURAL MOTION IN MASL"
+
+palette {
+  void_bg:   #05070E
+  indigo:    #101B33
+  dusk:      #271B3A
+  ember:     #E25838
+  gold:      #E6A83A
+  ivory:     #F3EFE6
+  slate_dk:  #0C111A
+  slate_md:  #182234
+  cyan_glow: #4CD4E0
+}
+
+// ---- Reusable Value-Returning Math Functions ----
+
+fn orbit_x(cx, radius, ang_rad) {
+  return cx + cos(ang_rad) * radius
+}
+
+fn orbit_y(cy, radius, ang_rad) {
+  return cy + sin(ang_rad) * radius
+}
+
+fn pulse_env(t, t0, t1) {
+  return smoothstep(t0, t0 + 0.35, t) * (1.0 - smoothstep(t1 - 0.45, t1, t))
+}
+
+// ---- Reusable Procedural Rigs ----
+
+rig Starfield(cam_x, cam_y, count, opacity_mul, U) {
+  for i in 0..count {
+    let rx = hash(i, 101) * width - cam_x * (0.04 + 0.08 * hash(i, 102))
+    let ry = hash(i, 103) * height - cam_y * (0.04 + 0.08 * hash(i, 102))
+    let sx = rx - floor(rx / width) * width
+    let sy = ry - floor(ry / height) * height
+    let tw = 0.55 + 0.45 * sin(time * (1.2 + 2.4 * hash(i, 104)) + hash(i, 105) * 6.283)
+    let sr = (1.1 + 1.8 * pow(hash(i, 106), 2.5)) * U
+    let col = with_alpha(ivory, clamp(tw * opacity_mul * 0.85, 0.0, 1.0))
+    circle(sx, sy, r: sr, fill: col, falloff: sr * 0.45)
+  }
+}
+
+rig OrreryRing(cx, cy, radius, rot_deg, stroke_w, trim_end, col, tick_col, tick_count) {
+  translate(cx, cy)
+  rotate(rot_deg)
+  circle(0, 0, r: radius, stroke: col, width: stroke_w, trim: (0.0, trim_end), cap: butt)
+  circle(0, 0, r: radius * 0.92, stroke: with_alpha(col, 0.38), width: max(1.5, stroke_w * 0.45),
+         dash: (10, 14), dash_offset: time * 18.0)
+
+  for k in 0..tick_count {
+    let frac = k / tick_count
+    if frac <= trim_end {
+      let a = frac * 2.0 * pi
+      let r0 = radius * 0.96
+      let r1 = radius * 1.04
+      line(cos(a) * r0, sin(a) * r0, cos(a) * r1, sin(a) * r1,
+           width: max(1.5, stroke_w * 0.55), color: tick_col, cap: butt)
+    }
+  }
+}
+
+rig PlanetNode(px, py, rad, hue_deg, glow_scale) {
+  let col = hsl(hue_deg, 0.82, 0.60)
+  circle(px, py, r: rad * 3.4 * glow_scale, fill: with_alpha(col, 0.35), falloff: rad * 1.1)
+  circle(px, py, r: rad, fill: col, stroke: ivory, width: max(1.5, rad * 0.16),
+         shadow: (3, 5, 10, #00000090))
+}
+
+rig CrestEmblem(cx, cy, s, rot_deg) {
+  translate(cx, cy)
+  rotate(rot_deg)
+  scale(s)
+  // Single-path concentric diamond cutout via evenodd fill rule
+  path(fill: ivory, fill_rule: evenodd, shadow: (0, 10, 18, #000000A0)) {
+    move_to(0, -64) line_to(64, 0) line_to(0, 64) line_to(-64, 0) close()
+    move_to(0, -34) line_to(34, 0) line_to(0, 34) line_to(-34, 0) close()
+  }
+  circle(0, 0, r: 12, fill: gold)
+}
+
+// ============================================================================
+// ACT I — CELESTIAL ALIGNMENT (5.0s)
+// ============================================================================
+shot "01_awakening" (5.0s) transition crossfade(0.9s, ease: sine_inout) {
+  let U = height / 1080.0
+  let cx = width * 0.5
+  let cy = height * 0.48
+
+  camera {
+    zoom: 0.92 -> 1.06 over 0.0s..5.0s ease cubic_out
+    pan:  (0, 28) -> (0, -12) over 0.0s..5.0s ease sine_inout
+  }
+
+  layer sky(cache: true) {
+    gradient_rect(0, 0, width, height,
+                  stops: (void_bg @ 0.0, indigo @ 0.52, dusk @ 1.0),
+                  angle: 90)
+  }
+
+  layer atmos(blend: add) {
+    mist(0, 0, width, height, scale: 88.0 * U, offset: time * 14.0 * U,
+         top_weight: 0.25, bottom_weight: 0.95, color: with_alpha(cyan_glow, 0.08))
+    Starfield(time * 24.0, time * 8.0, 90, smoothstep(0.0, 1.2, time), U)
+  }
+
+  layer orrery {
+    let draw_t = ease(clamp(time / 2.2, 0.0, 1.0), cubic_out)
+    let ring_s = lerp(0.84, 1.0, spring(time - 0.15, 1.4, 0.55))
+
+    group {
+      translate(cx, cy)
+      scale(ring_s)
+      radial_gradient(0, 0, r: 340 * U,
+                      stops: (with_alpha(ember, 0.22) @ 0.0,
+                              with_alpha(dusk, 0.12)  @ 0.55,
+                              #00000000               @ 1.0))
+      OrreryRing(0, 0, 310 * U, time * 9.0,  3.5 * U, draw_t, with_alpha(ivory, 0.65), gold, 36)
+      OrreryRing(0, 0, 225 * U, -time * 15.0, 4.5 * U, draw_t, gold, ivory, 24)
+      OrreryRing(0, 0, 138 * U, time * 24.0, 3.0 * U, draw_t, cyan_glow, ivory, 12)
+    }
+
+    let a1 = time * 0.75 + 0.4
+    let a2 = -time * 1.15 + 2.1
+    let p_pop = spring(time - 0.55, 2.2, 0.48)
+    if p_pop > 0.01 {
+      PlanetNode(orbit_x(cx, 310 * U * ring_s, a1), orbit_y(cy, 310 * U * ring_s, a1),
+                 14 * U * p_pop, 192.0 + time * 18.0, 1.0 + 0.25 * beat)
+      PlanetNode(orbit_x(cx, 225 * U * ring_s, a2), orbit_y(cy, 225 * U * ring_s, a2),
+                 11 * U * p_pop, 28.0, 1.0 + 0.20 * bass)
+    }
+  }
+
+  layer titles {
+    let t_in = smoothstep(0.6, 1.5, time)
+    let trk  = 26.0 -> 9.0 over 0.6s..2.6s ease quint_out
+    let div_t = 0.0 -> 1.0 over 0.8s..2.0s ease cubic_out
+    let y_off = (1.0 - ease(t_in, quint_out)) * 32.0 * U
+
+    text(title, cx, height * 0.42 + y_off, size: 78 * U, align: center,
+         tracking: trk * U, color: with_alpha(ivory, t_in))
+    line(cx - 260 * U, height * 0.515, cx + 260 * U, height * 0.515,
+         width: 3.0 * U, color: with_alpha(gold, t_in),
+         trim: (0.5 - 0.5 * div_t, 0.5 + 0.5 * div_t), cap: butt)
+    text(subtitle, cx, height * 0.54 + y_off * 0.6, size: 22 * U, align: center,
+         tracking: 8.0 * U, color: with_alpha(ivory, t_in * 0.82))
+  }
+
+  post {
+    bloom(0.68, 0.58)
+    vignette(0.45, 2.2)
+    contrast(0.16)
+    grain(0.025, seed: frame)
+  }
+
+  caption "ACT I — CELESTIAL ALIGNMENT" (0.6s..4.3s)
+}
+
+// ============================================================================
+// ACT II — THE OBSERVATORY VALLEY (6.0s)
+// ============================================================================
+shot "02_observatory" (6.0s) transition wipe(1.0s, angle: 22, feather: 0.08, ease: cubic_inout) {
+  let U = height / 1080.0
+  let pan_x = -80.0 -> 80.0 over 0.0s..6.0s ease sine_inout
+
+  camera {
+    zoom: 1.02 -> 1.12 over 0.0s..6.0s ease sine_inout
+    pan:  (-45, 10) -> (45, -18) over 0.0s..6.0s ease sine_inout
+    rotate: -1.6 -> 1.6 over 0.0s..6.0s ease sine_inout
+  }
+
+  layer sky(cache: true) {
+    gradient_rect(0, 0, width, height,
+                  stops: (#080D1B @ 0.0, #162442 @ 0.48, #6B2D48 @ 0.78, ember @ 1.0),
+                  angle: 90)
+  }
+
+  layer stars(blend: add) {
+    Starfield(pan_x, 0.0, 75, 0.75, U)
+  }
+
+  // Solar eclipse clipped corona + dark moon disc
+  layer eclipse {
+    let ex = width * 0.66 - pan_x * 0.14
+    let ey = height * 0.30
+    let er = 115 * U
+    radial_gradient(ex, ey, r: er * 3.6,
+                    stops: (with_alpha(gold, 0.78) @ 0.0,
+                            with_alpha(ember, 0.32) @ 0.42,
+                            #00000000 @ 1.0))
+    clip {
+      circle(ex, ey, r: er * 1.45, fill: #FFFFFF)
+    } {
+      circle(ex + 18 * U, ey - 10 * U, r: er * 1.08, fill: with_alpha(ivory, 0.28), falloff: er * 0.3)
+    }
+    circle(ex, ey, r: er, fill: #090C15, stroke: with_alpha(gold, 0.90), width: 3.5 * U,
+           shadow: (0, 0, 24, with_alpha(ember, 0.65)))
+  }
+
+  // Far ridge + observatory monoliths
+  layer far_ridge(offset_x: -pan_x * 0.35) {
+    polygon(
+      (-200, height), (-200, height * 0.68), (width * 0.16, height * 0.56),
+      (width * 0.36, height * 0.64), (width * 0.58, height * 0.50),
+      (width * 0.80, height * 0.63), (width + 200, height * 0.54), (width + 200, height),
+      fill: #172136
+    )
+    // Observatory dome silhouette
+    let dx = width * 0.58
+    let dy = height * 0.50
+    circle(dx, dy - 18 * U, r: 44 * U, fill: #1D2A45)
+    rect(dx - 52 * U, dy - 18 * U, 104 * U, 44 * U, fill: #1D2A45)
+    line(dx + 10 * U, dy - 38 * U, dx + 56 * U, dy - 78 * U, width: 8 * U, color: #1D2A45, cap: butt)
+  }
+
+  // Sweeping light trails across the valley
+  layer trails(blend: add) {
+    let t_prog = keyframes(0.2s: 0.0, 3.2s: 1.0 ease cubic_inout, 5.8s: 1.0)
+    bezier((width * 0.05, height * 0.72), (width * 0.45, height * 0.38), (width * 0.92, height * 0.64),
+           width: 5.0 * U, color: with_alpha(cyan_glow, 0.78),
+           trim: (max(0.0, t_prog - 0.35), t_prog), dash: (28, 12), dash_offset: -time * 90.0, cap: round)
+    bezier((width * 0.90, height * 0.42), (width * 0.42, height * 0.74), (width * 0.08, height * 0.48),
+           width: 4.0 * U, color: with_alpha(gold, 0.72),
+           trim: (max(0.0, t_prog - 0.40), t_prog), cap: round)
+  }
+
+  // Near ridge + mist
+  layer near_ridge(offset_x: -pan_x * 0.80) {
+    mist(0, height * 0.58, width, height * 0.42, scale: 60.0 * U, offset: time * 28.0 * U,
+         top_weight: 0.0, bottom_weight: 0.7, color: with_alpha(ember, 0.14))
+    polygon(
+      (-260, height), (-260, height * 0.80), (width * 0.22, height * 0.72),
+      (width * 0.48, height * 0.78), (width * 0.74, height * 0.69),
+      (width + 260, height * 0.77), (width + 260, height),
+      fill: #070B13
+    )
+  }
+
+  // Hovering probe craft
+  layer probe {
+    let px = 260 * U -> 1520 * U over 0.4s..5.5s ease sine_inout
+    let py = height * 0.46 + (pingpong(time * 0.9, 1.0) - 0.5) * 48.0 * U
+    group {
+      translate(px, py)
+      rotate(sin(time * 2.2) * 5.0)
+      circle(0, 0, r: 44 * U, fill: with_alpha(cyan_glow, 0.30), falloff: 14 * U)
+      rounded_rect(-28 * U, -10 * U, 56 * U, 20 * U, r: 9 * U,
+                   fill: ivory, stroke: slate_dk, width: 2.5 * U,
+                   shadow: (4, 8, 12, #00000095))
+      circle(10 * U, 0, r: 5.5 * U, fill: cyan_glow)
+    }
+  }
+
+  post {
+    bloom(0.65, 0.55)
+    vignette(0.48, 2.2)
+    contrast(0.18)
+    grain(0.024, seed: frame)
+  }
+
+  caption "ACT II — THE OBSERVATORY" (0.7s..5.2s)
+}
+
+// ============================================================================
+// ACT III — HARMONIC LOCK / TELEMETRY HUD (6.0s)
+// ============================================================================
+shot "03_telemetry" (6.0s) transition slide(0.9s, angle: 0, ease: quint_inout) {
+  let U = height / 1080.0
+  let shake_amp = pulse_env(time, 2.6, 3.5) * (9.0 + 6.0 * beat) * U
+
+  camera {
+    zoom: 1.0 -> 1.04 over 0.0s..6.0s ease sine_inout
+    shake: (shake_amp, 18.0)
+  }
+
+  layer bg(cache: true) {
+    gradient_rect(0, 0, width, height,
+                  stops: (slate_dk @ 0.0, slate_md @ 0.6, #1E1A2E @ 1.0),
+                  angle: 120)
+  }
+
+  layer grid {
+    for gx in 0..13 {
+      let x = (gx * 160.0) * U
+      line(x, 0, x, height, width: 1.0, color: #FFFFFF10)
+    }
+    for gy in 0..8 {
+      let y = (gy * 160.0) * U
+      line(0, y, width, y, width: 1.0, color: #FFFFFF10)
+    }
+  }
+
+  layer harmonic_core {
+    let cx = width * 0.34
+    let cy = height * 0.50
+    let lock_s = lerp(0.5, 1.0, spring(time - 0.1, 2.0, 0.45))
+
+    group {
+      translate(cx, cy)
+      scale(lock_s)
+      rotate(time * 22.0)
+      OrreryRing(0, 0, 260 * U, 0.0, 6.0 * U, 0.85, cyan_glow, ivory, 32)
+      OrreryRing(0, 0, 185 * U, -time * 40.0, 5.0 * U, 0.78, gold, ember, 18)
+
+      // Evenodd concentric octagon cutout
+      path(fill: with_alpha(ivory, 0.92), fill_rule: evenodd,
+           shadow: (0, 8, 16, #00000090)) {
+        move_to(0, -110 * U) line_to(95 * U, -55 * U) line_to(95 * U, 55 * U)
+        line_to(0, 110 * U) line_to(-95 * U, 55 * U) line_to(-95 * U, -55 * U) close()
+        move_to(0, -72 * U) line_to(62 * U, -36 * U) line_to(62 * U, 36 * U)
+        line_to(0, 72 * U)  line_to(-62 * U, 36 * U) line_to(-62 * U, -36 * U) close()
+      }
+    }
+
+    // Orbiting HSL spectrum nodes
+    for k in 0..6 {
+      let a = time * 1.4 + k * (pi / 3.0)
+      let r_orb = (260.0 + 18.0 * sin(time * 3.0 + k)) * U * lock_s
+      PlanetNode(orbit_x(cx, r_orb, a), orbit_y(cy, r_orb, a),
+                 10 * U, k * 52.0 + time * 30.0, 1.0 + 0.25 * beat)
+    }
+  }
+
+  layer telemetry_panel {
+    let px = width * 0.58
+    let py = height * 0.22
+    let pw = 660 * U
+    let ph = 590 * U
+    let card_pop = spring(time - 0.25, 2.2, 0.55)
+
+    group {
+      translate(px + pw * 0.5, py + ph * 0.5)
+      scale(lerp(0.88, 1.0, card_pop))
+      translate(-pw * 0.5, -ph * 0.5)
+
+      rounded_rect(0, 0, pw, ph, r: 22 * U,
+                   fill: #0B101AD8, stroke: with_alpha(cyan_glow, 0.45), width: 2.5 * U,
+                   shadow: (10, 18, 28, #000000B0))
+
+      let az = (time * 72.0) % 360.0
+      let lock_pct = clamp(time / 3.0, 0.0, 1.0) * 100.0
+      text("ORBITAL TELEMETRY", 36 * U, 32 * U, size: 28 * U, tracking: 4 * U, color: gold)
+      text("AZIMUTH: {az:05.1f} DEG", 36 * U, 84 * U, size: 38 * U, color: ivory)
+      text("HARMONIC LOCK: {lock_pct:.0f}%", 36 * U, 140 * U, size: 24 * U, color: cyan_glow)
+
+      // Progress bar with butt cap
+      line(36 * U, 198 * U, pw - 36 * U, 198 * U, width: 10 * U, color: #FFFFFF22, cap: butt)
+      line(36 * U, 198 * U, pw - 36 * U, 198 * U, width: 10 * U, color: ember,
+           trim: (0.0, clamp(time / 3.0, 0.0, 1.0)), cap: butt)
+
+      // 24-bar procedural + audio-reactive spectrum
+      for b in 0..24 {
+        let bx = (36 + b * 24.5) * U
+        let wave = 0.5 + 0.5 * noise(b * 0.28, time * 3.5)
+        let react = clamp(wave * (0.65 + 0.35 * sin(time * 6.0 + b * 0.4)) + 0.30 * beat + 0.25 * bass, 0.08, 1.0)
+        let bh = react * 190.0 * U
+        let bcol = hsl(185.0 + b * 4.5, 0.85, 0.58)
+        rounded_rect(bx, 430 * U - bh, 16 * U, bh, r: 5 * U, fill: bcol)
+      }
+
+      text("SYSTEM STATUS: NOMINAL\nRESONANCE STABILIZED ACROSS ALL ORBITAL RINGS.",
+           36 * U, 468 * U, size: 20 * U, line_height: 1.45, max_width: pw - 72 * U,
+           color: with_alpha(ivory, 0.80))
+    }
+  }
+
+  post {
+    bloom(0.70, 0.50)
+    chromatic_shift(pulse_env(time, 2.6, 3.4) * 5.0, 0.0)
+    vignette(0.45, 2.2)
+    contrast(0.15)
+    grain(0.022, seed: frame)
+  }
+
+  caption "ACT III — HARMONIC LOCK" (0.7s..5.2s)
+}
+
+// ============================================================================
+// ACT IV — CONVERGENCE & FINALE (5.5s)
+// ============================================================================
+shot "04_convergence" (5.5s) {
+  let U = height / 1080.0
+  let cx = width * 0.5
+  let cy = height * 0.44
+
+  camera {
+    zoom: 1.12 -> 0.96 over 0.0s..5.0s ease cubic_out
+  }
+
+  layer sky(cache: true) {
+    gradient_rect(0, 0, width, height,
+                  stops: (void_bg @ 0.0, #131B36 @ 0.55, #090C15 @ 1.0),
+                  angle: 90)
+  }
+
+  layer stars(blend: add) {
+    Starfield(0.0, -time * 18.0, 95, 1.0 - smoothstep(4.2, 5.4, time), U)
+  }
+
+  layer mandala {
+    let converge = ease(clamp(time / 2.2, 0.0, 1.0), quint_out)
+    let crest_s  = spring(time - 0.35, 1.9, 0.48) * 1.15 * U
+
+    // Radial convergence rays
+    for i in 0..16 {
+      let a = (i / 16.0) * 2.0 * pi + time * 0.12
+      let r0 = 135 * U
+      let r1 = lerp(420 * U, 240 * U, converge)
+      line(cx + cos(a) * r0, cy + sin(a) * r0,
+           cx + cos(a) * r1, cy + sin(a) * r1,
+           width: 2.5 * U, color: with_alpha(gold, 0.45),
+           trim: (0.0, converge), cap: round)
+    }
+
+    OrreryRing(cx, cy, 240 * U, time * 12.0,  3.5 * U, 1.0, with_alpha(cyan_glow, 0.8), ivory, 24)
+    OrreryRing(cx, cy, 175 * U, -time * 18.0, 4.0 * U, 1.0, gold, ivory, 16)
+    if crest_s > 0.01 {
+      CrestEmblem(cx, cy, crest_s, (1.0 - converge) * 45.0)
+    }
+  }
+
+  layer closing_copy {
+    let fade = smoothstep(0.8, 1.7, time)
+    text("CONVERGENCE COMPLETE\nCRAFTED WITH MELOVIO MASL",
+         cx, height * 0.72, size: 32 * U, align: center,
+         tracking: 5.0 * U, line_height: 1.5, max_width: 900 * U,
+         color: with_alpha(ivory, fade))
+  }
+
+  layer fade_to_black {
+    let out_a = smoothstep(4.2, 5.4, time)
+    if out_a > 0.001 {
+      rect(0, 0, width, height, fill: with_alpha(void_bg, out_a))
+    }
+  }
+
+  post {
+    bloom(0.68, 0.60)
+    vignette(0.50, 2.2)
+    contrast(0.16)
+    grain(0.025, seed: frame)
+  }
+
+  caption "FINALE — CONVERGENCE" (0.9s..4.1s)
+}

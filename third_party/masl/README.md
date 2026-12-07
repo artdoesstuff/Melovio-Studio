@@ -1,0 +1,135 @@
+# MASL
+
+**Motion Animation Scripting Language** — a deterministic C++17 bytecode VM and OpenGL 3.3 SDF motion-graphics engine for music videos, kinetic typography, and procedural 2D/2.5D animation.
+
+Write human-readable `.masl` scripts with beat/bar timing, reusable rigs, procedural pattern shaders, CJK vertical typography, 3D layer perspective, inverted stencil clips, and custom GLSL post-processing—then preview live with hot-reload in `masl_player` or render straight to MP4 with `masl_export`.
+
+---
+
+## Features
+
+- **Deterministic Scripting Language:** Variables, first-class colour expressions, ternaries, `if`/`for`/`while`, reusable `rig` blocks, value-returning `fn` functions, arrays, string arrays, and `import` modules.
+- **Music & Data Sync:** `bpm` tempo clock with `b`/`beats`/`bars` time literals, real-time audio envelopes (`audio_level`, `bass`, `mid`, `high`, `beat` via miniaudio), `load_csv()`, `load_srt()`, and $O(\log N)$ `pulse()` / `since_last()` event-timing helpers.
+- **GPU SDF Vector & Pattern Pipeline:** Anti-aliased `rect`, `rounded_rect`, `gradient_rect`, `radial_gradient`, `circle`, `line`, `star`, `poly`, `arc`, procedural `path {}` Beziers with `trim:`/`dash:`, native `particles()`, and single-draw-call pattern shaders (`sunburst`, `stripes`, `halftone`, `grid_pattern`, `scanlines`, `rings_pattern`).
+- **Typography & Vertical CJK:** Multi-slot named SDF fonts (up to 8 slots), vertical `tategaki` layout with automatic punctuation substitution, `valign: middle`, vertical gradient fills (`fill_end:`), single-pass SDF strokes, double outlines (`outer_stroke:`), 3D `extrude:`, and drop shadows.
+- **Compositing & 2.5D:** Layers with blend modes (`normal`, `multiply`, `screen`, `overlay`, `mask`, `cutout`, `add`), Gaussian blur, static layer caching (`cache: true`), 3D perspective projection (`persp_x`, `persp_y`, `fov`), `skew()`, `clip` / `clip(invert: true)` stencil masks, and shot transitions (`crossfade`, `dip`, `wipe`, `slide`).
+- **Post-Processing & Custom GLSL:** Built-in `bloom`, `vignette`, `grain`, `contrast`, `zoom_blur`, `glitch`, `grade`, `halftone_post`, persistent feedback `trail`, Voronoi glass-shard / barrel `refract`, and custom GLSL 330 fragment shaders via `post { shader("fx.frag", ...) }`.
+- **Embeddable C API:** Clean `include/masl.h` header for integrating the VM and OpenGL renderer into custom hosts or DAWs.
+
+---
+
+## Quick Example
+
+```masl
+canvas 1920x1080 @ 60fps
+bpm 178
+
+shot "opener" (4bars) {
+    let k = sin(song_beat * 3.14159) * 0.5 + 0.5
+    clear(#111010)
+
+    clip(invert: true) {
+        text("MASL", 960, 540, size: 220, align: center, valign: middle, color: #FFFFFF)
+    } {
+        rect(240, 260, 1440, 560, fill: #F3EFE6)
+    }
+
+    arc(960, 540, 380 + k * 24, -90, 210, stroke: #FF3E7F, stroke_width: 6, dash: 18, gap: 10)
+
+    post {
+        vignette(strength: 0.35, exponent: 2.0)
+        grain(amount: 0.03, seed: floor(time * 24))
+    }
+}
+```
+
+---
+
+## Building
+
+### Requirements
+- C++17 compiler (GCC, Clang, or MSVC)
+- CMake 3.16+
+- OpenGL 3.3+
+- `ffmpeg` on `PATH` (optional, for MP4 video/audio export in `masl_export`)
+
+Dependencies (`stb`, `miniaudio`, and `glfw` if not installed on the system) are fetched automatically via CMake `FetchContent`.
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+### CMake Options
+| Option | Default | Description |
+| :--- | :---: | :--- |
+| `MASL_BUILD_PLAYER` | `ON` | Build the GLFW live-reload player (`masl_player`) |
+| `MASL_BUILD_TOOLS` | `ON` | Build the headless CLI exporter (`masl_export`) |
+| `MASL_BUILD_TESTS` | `ON` | Build VM unit tests and golden-frame tests |
+
+---
+
+## CLI Usage
+
+### Live-Reload Player (`masl_player`)
+```bash
+./build/masl_player examples/tokyo_kinetic.masl
+```
+Controls: `Space` (play/pause), `Left`/`Right` (scrub), `R` (reload), `H` (toggle HUD).
+
+### Headless Exporter & Validator (`masl_export`)
+```bash
+# Export to 60fps MP4 (auto-muxes declared audio track)
+./build/masl_export scene.masl --out output.mp4 --fps 60
+
+# Validate compilation and check safe margins across the timeline
+./build/masl_export --check --safe-margin 45 scene.masl
+
+# Render a visual contact sheet
+./build/masl_export --contact-sheet preview.png scene.masl
+
+# Override top-level `var` declarations
+./build/masl_export scene.masl --var title="Episode 01" --out ep01.mp4
+```
+
+---
+
+## Embedding via C API
+
+Link against the `melovio` static library and include `include/masl.h`:
+
+```cpp
+#include "masl.h"
+
+masl_engine_t* eng = masl_create();
+masl_compile_file(eng, "scene.masl");
+
+masl_gl_t* gl = masl_gl_create(1920, 1080);
+masl_gl_sync_assets(gl, eng);
+
+const void* pkt = masl_eval_frame(eng, time_sec);
+masl_gl_render(gl, pkt);
+masl_gl_blit_to_screen(gl, win_w, win_h);
+
+masl_gl_destroy(gl);
+masl_destroy(eng);
+```
+
+---
+
+## Project Layout
+
+```text
+├── include/masl.h          # Public C API
+├── src/
+│   ├── compiler/           # Lexer, parser & bytecode compiler
+│   ├── vm/                 # Stack VM, opcodes & CPU layer cache
+│   ├── ir/                 # FramePacket, DrawCmd & PostPass IR
+│   ├── backends/gl/        # OpenGL 3.3 SDF & post-processing renderer
+│   ├── font/               # 4x-supersampled EDT SDF font atlas builder
+│   └── audio/              # miniaudio + Vorbis envelope analyzer
+├── examples/               # masl_player, host_demo & sample .masl scripts
+├── tools/                  # masl_export headless CLI renderer
+└── tests/                  # VM regression tests & golden-frame suite
+```

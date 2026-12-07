@@ -1,0 +1,12 @@
+canvas 320x180 @ 10fps
+
+shot "grad_clip" (0.5s) {
+  layer bg {
+    gradient_rect(0, 0, width, height, top: #102030, bottom: #304050, angle: 45, power: 1.2)
+    clip {
+      rounded_rect(60, 30, 200, 120, r: 24, fill: #FFFFFF)
+    } {
+      radial_gradient(160, 90, r: 120, inner: #E24A33, outer: #2B5B84, power: 1.5)
+    }
+  }
+}

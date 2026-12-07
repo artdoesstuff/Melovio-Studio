@@ -1,0 +1,18 @@
+canvas 320x180 @ 10fps
+
+var title = "Q1"
+let csv_vals = load_csv("../data/metrics.csv", col: "value")
+let json_vals = load_json("../data/series.json", key: "values")
+
+shot "data_vars" (0.5s) {
+  layer chart {
+    fill(#12151C)
+    text("Report: {title}", 20, 16, size: 22, color: #F2EEE5)
+    for i in 0..len(csv_vals) {
+      let h = csv_vals[i] * 1.1
+      rect(30 + i * 68, 160 - h, 24, h, fill: #E24A33)
+      let jh = json_vals[i] * 1.1
+      rect(58 + i * 68, 160 - jh, 20, jh, fill: #2B5B84)
+    }
+  }
+}

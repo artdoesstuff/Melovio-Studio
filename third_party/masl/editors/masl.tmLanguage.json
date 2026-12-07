@@ -1,0 +1,88 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "MASL",
+  "scopeName": "source.masl",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#colors" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#builtins" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.masl", "match": "//.*$" },
+        { "name": "comment.block.masl", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.masl",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.masl", "match": "\\\\." },
+        {
+          "name": "meta.interpolation.masl",
+          "begin": "\\{(?!\\{)",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.masl" } },
+          "endCaptures": { "0": { "name": "punctuation.section.embedded.end.masl" } },
+          "patterns": [
+            { "include": "#numbers" },
+            { "include": "#builtins" },
+            { "include": "#functions" },
+            { "include": "#operators" }
+          ]
+        }
+      ]
+    },
+    "colors": {
+      "name": "constant.other.color.rgb-value.masl",
+      "match": "#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\\b"
+    },
+    "numbers": {
+      "name": "constant.numeric.masl",
+      "match": "\\b[0-9]+(\\.[0-9]+)?(ms|fps|s)?\\b"
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.declaration.masl",
+          "match": "\\b(canvas|palette|assets|import|audio|font|var|rig|fn|shot|transition|camera|layer|clip|post|caption|path|group|let)\\b"
+        },
+        {
+          "name": "keyword.control.masl",
+          "match": "\\b(if|else|while|for|in|break|continue|return|over|ease|keyframes)\\b"
+        },
+        {
+          "name": "constant.language.masl",
+          "match": "\\b(true|false|transparent|nonzero|evenodd|round|butt|square|normal|multiply|screen|overlay|mask|cutout|add|additive|none|tree_rim|hill_rim|left|center|right|linear|sine_in|sine_out|sine_inout|quad_in|quad_out|quad_inout|cubic_in|cubic_out|cubic_inout|quint_in|quint_out|quint_inout|back_out|back_inout|elastic_out|bounce_out|crossfade|dip_to_black|dip|wipe|slide)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "name": "variable.language.masl",
+      "match": "\\b(time|global_time|duration|frame|width|height|audio_level|bass|audio_mid|audio_high|beat|pi)\\b"
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "support.function.drawing.masl",
+          "match": "\\b(fill|translate|rotate|scale|rect|rounded_rect|gradient_rect|radial_gradient|circle|line|polygon|bezier|text|blit|mist|move_to|line_to|quad_to|cubic_to|close|trace|grain|posterize|threshold|chromatic_shift|blur|letterbox|bloom|vignette|contrast)\\b"
+        },
+        {
+          "name": "support.function.math.masl",
+          "match": "\\b(abs|sin|cos|tan|atan|atan2|deg|rad|lerp|pingpong|spring|ease|sqrt|pow|exp|floor|min|max|clamp|smoothstep|hash|noise|rand|rgb|rgba|hsl|hsla|with_alpha|mix_color|load_csv|load_json|len|asset_width|asset_height)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "name": "keyword.operator.masl",
+      "match": "(->|\\.\\.|&&|\\|\\||==|!=|<=|>=|[!+\\-*/%=<>:])"
+    }
+  }
+}

@@ -1,0 +1,147 @@
+#include "Theme.hpp"
+
+#include <imgui.h>
+
+#include <filesystem>
+#include <vector>
+
+namespace melovio::app {
+
+void loadStudioFonts(float dpi_scale) {
+    ImGuiIO& io = ImGui::GetIO();
+    const float scale = (dpi_scale > 0.5f) ? dpi_scale : 1.0f;
+    const float base_px = 16.0f * scale;
+
+    namespace fs = std::filesystem;
+
+    // 1. Probe clean Latin UI sans-serif font
+    const std::vector<const char*> latin_candidates = {
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/ubuntu/Ubuntu-R.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "C:/Windows/Fonts/segoeui.ttf"
+    };
+
+    // 2. Probe Japanese / CJK font for Kana & Kanji lyrics in Vocal Synth
+    const std::vector<const char*> jp_candidates = {
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
+        "/usr/share/fonts/truetype/vlgothic/VL-PGothic-Regular.ttf",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "C:/Windows/Fonts/YuGothM.ttc",
+        "C:/Windows/Fonts/meiryo.ttc"
+    };
+
+    ImFont* base_font = nullptr;
+    for (const char* p : latin_candidates) {
+        if (fs::exists(p)) {
+            ImFontConfig cfg;
+            cfg.OversampleH = 2;
+            cfg.OversampleV = 2;
+            cfg.PixelSnapH = true;
+            base_font = io.Fonts->AddFontFromFileTTF(p, base_px, &cfg);
+            if (base_font) break;
+        }
+    }
+
+    if (!base_font) {
+        ImFontConfig cfg;
+        cfg.SizePixels = base_px;
+        base_font = io.Fonts->AddFontDefault(&cfg);
+    }
+
+    for (const char* p : jp_candidates) {
+        if (fs::exists(p)) {
+            ImFontConfig cfg;
+            cfg.MergeMode = true;
+            cfg.OversampleH = 1;
+            cfg.OversampleV = 1;
+            cfg.PixelSnapH = true;
+            if (io.Fonts->AddFontFromFileTTF(p, base_px, &cfg, io.Fonts->GetGlyphRangesJapanese())) {
+                break;
+            }
+        }
+    }
+
+    if (scale > 1.0f) {
+        io.FontGlobalScale = 1.0f / scale;
+    }
+}
+
+void applyDawDarkTheme(float dpi_scale) {
+    ImGui::StyleColorsDark();
+    ImGuiStyle& s = ImGui::GetStyle();
+
+    s.WindowRounding = 7.0f;
+    s.ChildRounding = 6.0f;
+    s.FrameRounding = 5.0f;
+    s.PopupRounding = 7.0f;
+    s.ScrollbarRounding = 7.0f;
+    s.GrabRounding = 4.0f;
+    s.TabRounding = 6.0f;
+    s.WindowBorderSize = 1.0f;
+    s.ChildBorderSize = 1.0f;
+    s.FrameBorderSize = 1.0f;
+    s.PopupBorderSize = 1.0f;
+    s.WindowPadding = ImVec2(10.0f, 8.0f);
+    s.FramePadding = ImVec2(9.0f, 5.0f);
+    s.ItemSpacing = ImVec2(8.0f, 6.0f);
+    s.IndentSpacing = 16.0f;
+    s.ScrollbarSize = 11.0f;
+    s.GrabMinSize = 10.0f;
+
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text]                 = ImVec4(0.93f, 0.95f, 0.98f, 1.00f);
+    c[ImGuiCol_TextDisabled]         = ImVec4(0.50f, 0.55f, 0.64f, 1.00f);
+    c[ImGuiCol_WindowBg]             = ImVec4(0.075f, 0.082f, 0.105f, 1.00f);
+    c[ImGuiCol_ChildBg]              = ImVec4(0.098f, 0.108f, 0.138f, 1.00f);
+    c[ImGuiCol_PopupBg]              = ImVec4(0.110f, 0.122f, 0.160f, 0.98f);
+    c[ImGuiCol_Border]               = ImVec4(0.20f, 0.23f, 0.31f, 0.80f);
+    c[ImGuiCol_BorderShadow]         = ImVec4(0.00f, 0.00f, 0.00f, 0.25f);
+    c[ImGuiCol_FrameBg]              = ImVec4(0.135f, 0.150f, 0.195f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.185f, 0.215f, 0.285f, 1.00f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(0.22f, 0.28f, 0.39f, 1.00f);
+    c[ImGuiCol_TitleBg]              = ImVec4(0.062f, 0.068f, 0.088f, 1.00f);
+    c[ImGuiCol_TitleBgActive]        = ImVec4(0.105f, 0.120f, 0.160f, 1.00f);
+    c[ImGuiCol_MenuBarBg]            = ImVec4(0.068f, 0.075f, 0.098f, 1.00f);
+    c[ImGuiCol_ScrollbarBg]          = ImVec4(0.065f, 0.072f, 0.092f, 0.85f);
+    c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.22f, 0.25f, 0.34f, 1.00f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.30f, 0.36f, 0.48f, 1.00f);
+    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(0.32f, 0.72f, 0.78f, 1.00f);
+    c[ImGuiCol_Header]               = ImVec4(0.16f, 0.19f, 0.26f, 1.00f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(0.22f, 0.32f, 0.48f, 1.00f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(0.26f, 0.44f, 0.66f, 1.00f);
+    c[ImGuiCol_Button]               = ImVec4(0.155f, 0.180f, 0.240f, 1.00f);
+    c[ImGuiCol_ButtonHovered]        = ImVec4(0.225f, 0.285f, 0.405f, 1.00f);
+    c[ImGuiCol_ButtonActive]         = ImVec4(0.26f, 0.46f, 0.70f, 1.00f);
+    c[ImGuiCol_Tab]                  = ImVec4(0.095f, 0.110f, 0.148f, 1.00f);
+    c[ImGuiCol_TabHovered]           = ImVec4(0.22f, 0.36f, 0.56f, 1.00f);
+    c[ImGuiCol_TabSelected]          = ImVec4(0.19f, 0.32f, 0.52f, 1.00f);
+    c[ImGuiCol_CheckMark]            = ImVec4(0.32f, 0.86f, 0.78f, 1.00f);
+    c[ImGuiCol_SliderGrab]           = ImVec4(0.32f, 0.80f, 0.84f, 1.00f);
+    c[ImGuiCol_SliderGrabActive]     = ImVec4(0.48f, 0.92f, 0.95f, 1.00f);
+    c[ImGuiCol_Separator]            = ImVec4(0.20f, 0.23f, 0.31f, 0.75f);
+    c[ImGuiCol_DockingPreview]       = ImVec4(0.30f, 0.72f, 0.86f, 0.72f);
+    c[ImGuiCol_DockingEmptyBg]       = ImVec4(0.055f, 0.062f, 0.082f, 1.00f);
+
+    if (dpi_scale > 1.0f) {
+        s.ScaleAllSizes(dpi_scale);
+    }
+}
+
+} // namespace melovio::app

@@ -1,0 +1,14 @@
+canvas 320x180 @ 10fps
+
+shot "noise_rand" (0.5s) {
+  layer main {
+    fill(#090B10)
+    for i in 0..40 {
+      let x = rand(i + 1) * width
+      let y = rand(i + 101) * height
+      let nx = noise(x * 0.02, y * 0.02, time * 2.0) * 18.0
+      let ny = noise(x * 0.02 + 11.3, y * 0.02, time * 2.0) * 18.0
+      circle(x + nx, y + ny, r: 4.0 + 3.0 * rand(i + 201), fill: #E6A132)
+    }
+  }
+}
