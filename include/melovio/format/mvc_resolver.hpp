@@ -4,6 +4,12 @@
 
 #include "mvc_schema.hpp"
 
+#include <cmath>
+#include <math.h>
+#ifdef SING
+#undef SING
+#endif
+
 #include <wauvio/vocal/v3.hpp>
 
 #include <algorithm>
