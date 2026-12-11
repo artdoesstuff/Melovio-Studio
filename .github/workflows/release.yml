@@ -53,6 +53,11 @@ jobs:
           mkdir -p dist/melovio-studio-linux-x86_64
           cp build/melovio_studio dist/melovio-studio-linux-x86_64/
           cp README.md dist/melovio-studio-linux-x86_64/
+          cp VOICEBANK_EULA.md dist/melovio-studio-linux-x86_64/
+          mkdir -p dist/melovio-studio-linux-x86_64/wauvio/vocal/yune-v2/voicebanks
+          mkdir -p dist/melovio-studio-linux-x86_64/wauvio/vocal/yune-v3/voicebanks
+          cp third_party/wauvio/wauvio/vocal/yune-v2/voicebanks/* dist/melovio-studio-linux-x86_64/wauvio/vocal/yune-v2/voicebanks/
+          cp third_party/wauvio/wauvio/vocal/yune-v3/voicebanks/* dist/melovio-studio-linux-x86_64/wauvio/vocal/yune-v3/voicebanks/
           cp third_party/wauvio/LICENSE dist/melovio-studio-linux-x86_64/LICENSE_WAUVIO
           cp third_party/masl/LICENSE dist/melovio-studio-linux-x86_64/LICENSE_MASL
           chmod +x dist/melovio-studio-linux-x86_64/melovio_studio
@@ -96,6 +101,11 @@ jobs:
             Copy-Item $_.FullName "$pkg/" -Force
           }
           Copy-Item "README.md" "$pkg/"
+          Copy-Item "VOICEBANK_EULA.md" "$pkg/"
+          New-Item -ItemType Directory -Force -Path "$pkg/wauvio/vocal/yune-v2/voicebanks" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$pkg/wauvio/vocal/yune-v3/voicebanks" | Out-Null
+          Copy-Item "third_party/wauvio/wauvio/vocal/yune-v2/voicebanks/*" "$pkg/wauvio/vocal/yune-v2/voicebanks/"
+          Copy-Item "third_party/wauvio/wauvio/vocal/yune-v3/voicebanks/*" "$pkg/wauvio/vocal/yune-v3/voicebanks/"
           Copy-Item "third_party/wauvio/LICENSE" "$pkg/LICENSE_WAUVIO.txt"
           Copy-Item "third_party/masl/LICENSE" "$pkg/LICENSE_MASL.txt"
           Compress-Archive -Path "$pkg" -DestinationPath "melovio-studio-windows-x86_64.zip" -Force

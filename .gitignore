@@ -20,6 +20,7 @@ imgui.ini
 *.mvp
 *.mvc
 *.wvc
+*.wvb
 *.wav
 *.flac
 *.mp3
@@ -37,4 +38,3 @@ compile_commands.json
 Thumbs.db
 __pycache__/
 *.pyc
-*.wvb

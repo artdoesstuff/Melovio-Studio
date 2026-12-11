@@ -196,14 +196,16 @@ inline MvcVoice makeMvcFromBase(const std::string& base_id) {
 inline bool importWvcToMvc(const std::string& wvc_path,
                            MvcVoice& out,
                            std::string* err = nullptr) {
-    std::ifstream ifs(wvc_path, std::ios::binary);
+    std::ifstream ifs(wvc_path);
     if (!ifs) {
         if (err) *err = "Cannot open .wvc file: " + wvc_path;
         return false;
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    const std::string text = oss.str();
+    std::string text = oss.str();
+    // Normalize CRLF -> LF so Windows-saved .wvc files parse cleanly on all platforms.
+    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
 
     wauvio::vocal::v3::VoiceProfile prof;
     std::string parse_err;
