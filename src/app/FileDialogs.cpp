@@ -21,7 +21,8 @@ static const SDL_DialogFileFilter kProjectFilters[] = {
     {"All Files", "*"}
 };
 static const SDL_DialogFileFilter kVoicebankFilters[] = {
-    {"Voicebanks (.mvc; .wvc)", "mvc;wvc"},
+    {"Voicebanks (.wvb; .mvc; .wvc)", "wvb;mvc;wvc"},
+    {"Wauvio Yune V4 Bank (.wvb)", "wvb"},
     {"Melovio Voice (.mvc)", "mvc"},
     {"Wauvio Voice (.wvc)", "wvc"},
     {"All Files", "*"}
@@ -91,7 +92,12 @@ void FileDialogManager::showSaveProjectDialog(SDL_Window* window) {
 
 void FileDialogManager::showOpenVoicebankDialog(SDL_Window* window) {
     auto* req = new PendingRequest{state_, FileDialogKind::OpenVoicebank};
-    SDL_ShowOpenFileDialog(&FileDialogManager::onDialogComplete, req, window, kVoicebankFilters, 4, nullptr, false);
+    SDL_ShowOpenFileDialog(&FileDialogManager::onDialogComplete, req, window, kVoicebankFilters, 5, nullptr, false);
+}
+
+void FileDialogManager::showImportWvcToMvcDialog(SDL_Window* window) {
+    auto* req = new PendingRequest{state_, FileDialogKind::ImportWvcToMvc};
+    SDL_ShowOpenFileDialog(&FileDialogManager::onDialogComplete, req, window, kWvcFilters, 2, nullptr, false);
 }
 
 void FileDialogManager::showSaveMvcVoiceDialog(SDL_Window* window) {

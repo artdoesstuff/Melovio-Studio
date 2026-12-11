@@ -25,7 +25,7 @@ public:
 
     VocalEditorActions render();
 
-    /// Assigns an external .mvc or .wvc voicebank path to the currently active VocalSynth track.
+    /// Assigns an external .wvb, .mvc, or .wvc voicebank path to the currently active VocalSynth track.
     void assignExternalVoicebank(const std::string& path);
 
     /// Loads a .txt / .lrc lyric file into the Bulk Lyric Assigner modal.
@@ -83,6 +83,10 @@ private:
     double drag_orig_note_dur_ = 0.5;
     int drag_orig_midi_ = 69;
     float drag_start_mouse_y_ = 0.0f;
+
+    // Voicebank EULA modal state
+    bool open_eula_modal_ = false;
+    std::string cached_eula_text_;
 };
 
 } // namespace melovio::ui

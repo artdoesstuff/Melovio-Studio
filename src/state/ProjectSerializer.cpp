@@ -365,7 +365,7 @@ bool loadProjectMvp(Project& project, const std::string& path, std::uint32_t sam
         }
 
         // Restore Vocal track state
-        t.vocal.vocal_generation = (mt.vocal.vocal_generation >= 1 && mt.vocal.vocal_generation <= 3)
+        t.vocal.vocal_generation = (mt.vocal.vocal_generation >= 1 && mt.vocal.vocal_generation <= 4)
             ? mt.vocal.vocal_generation : 3;
         t.vocal.voice_id = mt.vocal.voice_id;
         t.vocal.external_voicebank_path = mt.vocal.external_voicebank_path;

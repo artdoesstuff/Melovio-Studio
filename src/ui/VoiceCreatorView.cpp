@@ -1,4 +1,5 @@
 #include "VoiceCreatorView.hpp"
+#include "VoicebankEulaModal.hpp"
 
 #include <melovio/format/mvc_resolver.hpp>
 #include <wauvio/vocal/v3.hpp>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace melovio::ui {
 
@@ -35,7 +37,29 @@ void VoiceCreatorView::syncBuffersFromVoice() {
     copyStr(notes_buf_, sizeof(notes_buf_), voice_.notes);
 }
 
+void VoiceCreatorView::createCleanVoice() {
+    voice_ = melovio::format::makeCleanMvc();
+    syncBuffersFromVoice();
+    status_msg_ = "Created clean .mvc (scratch-built, no style parameters)";
+}
+
+bool VoiceCreatorView::convertWvcFromFile(const std::string& wvc_path) {
+    melovio::format::MvcVoice converted;
+    std::string err;
+    if (!melovio::format::importWvcToMvc(wvc_path, converted, &err)) {
+        status_msg_ = "Convert .wvc failed: " + err;
+        return false;
+    }
+    voice_ = std::move(converted);
+    syncBuffersFromVoice();
+    status_msg_ = "Converted .wvc -> .mvc: " + std::filesystem::path(wvc_path).filename().string();
+    return true;
+}
+
 bool VoiceCreatorView::loadFromFile(const std::string& path) {
+    if (melovio::format::isWvcPath(path)) {
+        return convertWvcFromFile(path);
+    }
     auto r = melovio::format::loadMvc(path);
     if (!r.ok()) {
         status_msg_ = "Load .mvc failed: " + r.error();
@@ -74,14 +98,28 @@ VoiceCreatorActions VoiceCreatorView::render() {
     }
 
     // ---- Top Action Bar ----
-    const auto& builtins = wauvio::vocal::v3::builtin_voices();
-    ImGui::SetNextItemWidth(130.0f);
-    if (ImGui::BeginCombo("Derive From", voice_.base_voice_id.c_str())) {
-        for (const auto& kv : builtins) {
-            if (ImGui::Selectable(kv.first.c_str(), voice_.base_voice_id == kv.first)) {
-                voice_ = melovio::format::makeMvcFromBase(kv.first);
+    if (ImGui::Button("New Clean .mvc")) {
+        createCleanVoice();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Create a blank scratch-built .mvc voice with zero style parameters");
+    }
+
+    ImGui::SameLine();
+    const auto v3_ids = melovio::format::availableV3VoiceIds();
+    const char* derive_preview = !voice_.base_voice_id.empty()
+        ? voice_.base_voice_id.c_str()
+        : (!voice_.embedded_base_wvc.empty() ? "(from .wvc)" : "(clean)");
+    ImGui::SetNextItemWidth(120.0f);
+    if (ImGui::BeginCombo("Derive From", derive_preview)) {
+        if (ImGui::Selectable("(Clean / No Base)", voice_.base_voice_id.empty() && voice_.embedded_base_wvc.empty())) {
+            createCleanVoice();
+        }
+        for (const auto& vid : v3_ids) {
+            if (ImGui::Selectable(vid.c_str(), voice_.base_voice_id == vid)) {
+                voice_ = melovio::format::makeMvcFromBase(vid);
                 syncBuffersFromVoice();
-                status_msg_ = "Derived from " + kv.first;
+                status_msg_ = "Derived from " + vid;
             }
         }
         ImGui::EndCombo();
@@ -90,14 +128,20 @@ VoiceCreatorActions VoiceCreatorView::render() {
     ImGui::SameLine();
     if (ImGui::Button("Save .mvc...")) actions.request_save_mvc = true;
     ImGui::SameLine();
-    if (ImGui::Button("Load .mvc...")) actions.request_load_mvc = true;
+    if (ImGui::Button("Load .mvc/.wvc...")) actions.request_load_mvc = true;
+    ImGui::SameLine();
+    if (ImGui::Button("Convert .wvc -> .mvc...")) actions.request_convert_wvc_to_mvc = true;
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Import a Wauvio .wvc file, convert it to .mvc, and save as .mvc");
+    }
     ImGui::SameLine();
     if (ImGui::Button("Export .wvc...")) actions.request_export_wvc = true;
     ImGui::SameLine();
     if (ImGui::Button("Apply to Vocal Track")) actions.apply_to_active_vocal_track = true;
+    ImGui::SameLine();
+    if (ImGui::Button("Voicebank EULA")) open_eula_modal_ = true;
 
     if (!status_msg_.empty()) {
-        ImGui::SameLine(0.0f, 12.0f);
         const bool is_err = (status_msg_.find("failed") != std::string::npos);
         const ImVec4 col = is_err ? ImVec4(0.95f, 0.38f, 0.38f, 1.0f) : ImVec4(0.45f, 0.86f, 0.72f, 1.0f);
         ImGui::TextColored(col, "%s", status_msg_.c_str());
@@ -120,6 +164,19 @@ VoiceCreatorActions VoiceCreatorView::render() {
         status_msg_ = "Rendering preview...";
     }
     ImGui::EndDisabled();
+    ImGui::SameLine(0.0f, 12.0f);
+    if (voice_.base_voice_id.empty() && voice_.embedded_base_wvc.empty()) {
+        ImGui::TextColored(ImVec4(0.48f, 0.85f, 0.65f, 1.0f),
+                           "Mode: Scratch-Built Clean .mvc (%zu style overrides)",
+                           voice_.style_overrides.size());
+    } else if (!voice_.embedded_base_wvc.empty()) {
+        ImGui::TextColored(ImVec4(0.55f, 0.78f, 0.96f, 1.0f),
+                           "Mode: Converted from .wvc (%zu style overrides)",
+                           voice_.style_overrides.size());
+    } else {
+        ImGui::TextDisabled("Mode: Derived from '%s' (governed by VOICEBANK_EULA.md)",
+                            voice_.base_voice_id.c_str());
+    }
 
     ImGui::Separator();
 
@@ -192,6 +249,12 @@ VoiceCreatorActions VoiceCreatorView::render() {
         ImGui::Dummy(plot_sz);
 
         if (ImGui::CollapsingHeader("4. Default Style Overrides", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (!voice_.style_overrides.empty()) {
+                if (ImGui::SmallButton("Clear All Style Overrides")) {
+                    voice_.style_overrides.clear();
+                    status_msg_ = "Cleared all style overrides";
+                }
+            }
             auto styleSlider = [&](const char* label, const char* key, float lo, float hi, float def_val) {
                 float v = voice_.style_overrides.count(key) ? voice_.style_overrides[key] : def_val;
                 if (ImGui::SliderFloat(label, &v, lo, hi, "%.2f")) {
@@ -212,7 +275,7 @@ VoiceCreatorActions VoiceCreatorView::render() {
         }
 
         if (ImGui::CollapsingHeader("5. Default Post Stage (Mic + Vocal FX)")) {
-            int fx_i = 1;
+            int fx_i = 0;
             for (int i = 0; i < 5; ++i) {
                 if (voice_.post.vocal_fx_preset == kFxNames[i]) fx_i = i;
             }
@@ -227,6 +290,8 @@ VoiceCreatorActions VoiceCreatorView::render() {
 
         ImGui::EndTable();
     }
+
+    renderVoicebankEulaModal("Voicebank EULA (Voice Creator)", open_eula_modal_, cached_eula_text_);
 
     ImGui::End();
     return actions;

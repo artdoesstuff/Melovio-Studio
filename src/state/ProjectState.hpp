@@ -85,9 +85,9 @@ struct VocalNoteData {
 struct VocalTrackData {
     static constexpr std::size_t kNumExprChannels = 13u; // Matches wauvio::vocal::v3::Ch::N
 
-    int vocal_generation = 3;            ///< 1 = Yune V1, 2 = Yune V2, 3 = Yune V3
+    int vocal_generation = 3;            ///< 1 = Yune V1, 2 = Yune V2, 3 = Yune V3, 4 = Yune V4 (.wvb)
     std::string voice_id = "yune";
-    std::string external_voicebank_path; ///< Optional .mvc or .wvc path (overrides voice_id when non-empty)
+    std::string external_voicebank_path; ///< Optional .wvb, .mvc, or .wvc path (overrides voice_id when non-empty)
     std::string persona_name = "Normal";
     float persona_amount = 1.0f;
     float natural_amount = 0.6f;

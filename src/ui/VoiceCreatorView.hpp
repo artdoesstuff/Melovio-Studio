@@ -12,6 +12,7 @@ namespace melovio::ui {
 struct VoiceCreatorActions {
     bool request_save_mvc = false;
     bool request_load_mvc = false;
+    bool request_convert_wvc_to_mvc = false;
     bool request_export_wvc = false;
     bool apply_to_active_vocal_track = false;
 };
@@ -24,7 +25,9 @@ public:
     VoiceCreatorActions render();
 
     const melovio::format::MvcVoice& currentVoice() const noexcept { return voice_; }
+    void createCleanVoice();
     bool loadFromFile(const std::string& path);
+    bool convertWvcFromFile(const std::string& wvc_path);
     bool saveMvcToFile(const std::string& path);
     bool exportWvcToFile(const std::string& path);
 
@@ -41,6 +44,9 @@ private:
     char notes_buf_[256] = {};
     char test_lyric_buf_[256] = "さ く ら さ く ら や よ い の そ ら は";
     std::string status_msg_;
+
+    bool open_eula_modal_ = false;
+    std::string cached_eula_text_;
 };
 
 } // namespace melovio::ui

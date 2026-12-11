@@ -579,8 +579,84 @@ int main() {
         MELOVIO_CHECK(std::isfinite(la_nan.phaseCorrelation()));
     }
 
+    // ---- PHASE 9: Yune V4 (.wvb) Synthesis, Clean .mvc Creation & Direct .wvc -> .mvc Conversion ----
+    {
+        // 9a. Clean scratch-built .mvc has zero style overrides and resolves/synthesizes cleanly
+        melovio::format::MvcVoice clean = melovio::format::makeCleanMvc();
+        MELOVIO_CHECK(clean.base_voice_id.empty());
+        MELOVIO_CHECK(clean.embedded_base_wvc.empty());
+        MELOVIO_CHECK(clean.style_overrides.empty());
+        MELOVIO_CHECK(clean.custom_personas.empty());
+        const fs::path clean_mvc_path = tmp_dir / "clean_scratch.mvc";
+        MELOVIO_CHECK(melovio::format::saveMvc(clean_mvc_path, clean).ok());
+        auto clean_reloaded = melovio::format::loadMvc(clean_mvc_path);
+        MELOVIO_CHECK(clean_reloaded.ok());
+        MELOVIO_CHECK(clean_reloaded.value().base_voice_id.empty());
+        MELOVIO_CHECK(clean_reloaded.value().style_overrides.empty());
+        auto clean_prev = melovio::engine::VocalRenderWorker::renderPreviewSync(
+            clean_reloaded.value(), "あ い う", 120.0, 44100u);
+        MELOVIO_CHECK(clean_prev.error.empty());
+        MELOVIO_CHECK(clean_prev.asset && clean_prev.asset->numFrames() > 1000u);
+
+        // 9b. Direct .wvc -> .mvc conversion round-trip
+        const fs::path conv_mvc_path = tmp_dir / "converted_from_wvc.mvc";
+        std::string conv_err;
+        MELOVIO_CHECK(melovio::format::convertWvcFileToMvcFile(wvc_path.string(), conv_mvc_path.string(), &conv_err));
+        auto conv_loaded = melovio::format::loadMvc(conv_mvc_path);
+        MELOVIO_CHECK(conv_loaded.ok());
+        MELOVIO_CHECK(conv_loaded.value().display_name == "Yune Bright");
+        MELOVIO_CHECK(!conv_loaded.value().embedded_base_wvc.empty());
+        MELOVIO_CHECK(conv_loaded.value().base_voice_id.empty());
+
+        // 9c. Yune V4 (.wvb) synthesis (uses MELOVIO_TEST_WVB_PATH if provided, otherwise tests V4 fallback)
+        melovio::state::Project p_v4;
+        p_v4.name = "Yune V4 Test";
+        p_v4.bpm = 128.0;
+        p_v4.sample_rate = 44100u;
+        melovio::state::Track tv4;
+        tv4.id = p_v4.allocateId();
+        tv4.name = "Yune V4 Lead";
+        tv4.type = melovio::state::TrackType::VocalSynth;
+        tv4.vocal.vocal_generation = 4;
+        tv4.vocal.voice_id = "yune";
+        if (const char* env_wvb = std::getenv("MELOVIO_TEST_WVB_PATH"); env_wvb && env_wvb[0] != '\0') {
+            tv4.vocal.external_voicebank_path = env_wvb;
+        }
+        const char* v4_lyr[3] = {"さ", "く", "ら"};
+        const int v4_midi[3] = {64, 67, 69};
+        for (int k = 0; k < 3; ++k) {
+            melovio::state::VocalNoteData vn;
+            vn.id = p_v4.allocateId();
+            vn.start_sec = k * 0.45;
+            vn.duration_sec = 0.40;
+            vn.midi_note = v4_midi[k];
+            vn.lyric = v4_lyr[k];
+            tv4.vocal.notes.push_back(vn);
+        }
+        p_v4.tracks.push_back(tv4);
+
+        auto v4_res = melovio::engine::VocalRenderWorker::renderTrackSync(
+            tv4.id, tv4.vocal, p_v4.bpm, p_v4.sample_rate);
+        MELOVIO_CHECK(v4_res.error.empty());
+        MELOVIO_CHECK(v4_res.asset && v4_res.asset->numFrames() > 10000u);
+        if (!tv4.vocal.external_voicebank_path.empty()) {
+            MELOVIO_CHECK(v4_res.asset->display_name.find("(V4)") != std::string::npos);
+        }
+
+        // 9d. .mvp v3 save/load round-trip preserves vocal_generation == 4
+        const fs::path v4_mvp = tmp_dir / "v4_project.mvp";
+        std::string v4_err;
+        MELOVIO_CHECK(melovio::state::saveProjectMvp(p_v4, v4_mvp.string(), &v4_err));
+        melovio::state::Project p_v4_rel;
+        MELOVIO_CHECK(melovio::state::loadProjectMvp(p_v4_rel, v4_mvp.string(), 44100u, &v4_err));
+        MELOVIO_CHECK(p_v4_rel.tracks.size() == 1u);
+        MELOVIO_CHECK(p_v4_rel.tracks[0].vocal.vocal_generation == 4);
+        MELOVIO_CHECK(p_v4_rel.tracks[0].vocal.voice_id == "yune");
+        MELOVIO_CHECK(p_v4_rel.tracks[0].vocal.external_voicebank_path == tv4.vocal.external_voicebank_path);
+    }
+
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
-    std::printf("ALL V11 FULL SUITE & AUDIT EDGE-CASE TESTS PASSED!\n");
+    std::printf("ALL V17 FULL SUITE (INCLUDING YUNE V4, CLEAN .MVC & .WVC->.MVC) PASSED!\n");
     return 0;
 }

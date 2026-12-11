@@ -18,6 +18,7 @@ enum class FileDialogKind {
     OpenProject,
     SaveProject,
     OpenVoicebank,
+    ImportWvcToMvc,
     SaveMvcVoice,
     ExportWvcVoice,
     OpenSoundFont,
@@ -46,6 +47,7 @@ public:
     void showOpenProjectDialog(SDL_Window* window);
     void showSaveProjectDialog(SDL_Window* window);
     void showOpenVoicebankDialog(SDL_Window* window);
+    void showImportWvcToMvcDialog(SDL_Window* window);
     void showSaveMvcVoiceDialog(SDL_Window* window);
     void showExportWvcVoiceDialog(SDL_Window* window);
     void showOpenSoundFontDialog(SDL_Window* window);

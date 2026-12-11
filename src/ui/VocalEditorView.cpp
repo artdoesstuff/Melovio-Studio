@@ -1,4 +1,5 @@
 #include "VocalEditorView.hpp"
+#include "VoicebankEulaModal.hpp"
 
 #include "../engine/LyricTokenizer.hpp"
 #include "../state/ProjectCommands.hpp"
@@ -31,10 +32,14 @@ constexpr const char* kOrnamentNames[9] = {
 constexpr const char* kVocalFxNames[5] = {"none", "natural", "pop", "intimate", "hall"};
 constexpr const char* kSpeechKinds[5] = {"statement", "question", "flat", "trail", "emphatic"};
 constexpr const char* kSnapNames[4] = {"1/4", "1/8", "1/16", "Off"};
-constexpr const char* kGenNames[3] = {
+constexpr const char* kGenNames[4] = {
     "Yune V1 (Classic)",
     "Yune V2 (5 Voices)",
-    "Yune V3 (7 Voices + .mvc)"
+    "Yune V3 (7 Voices + .mvc)",
+    "Yune V4 (Spectral HNM .wvb)"
+};
+constexpr const char* kV4Voices[6] = {
+    "yune", "akari", "itsuki", "koharu", "mio", "reiha"
 };
 
 bool isBlackKey(int midi) noexcept {
@@ -50,11 +55,43 @@ std::string midiName(int midi) {
     return std::string(kNotes[midi % 12]) + std::to_string(oct);
 }
 
-wauvio::vocal::v2::VoiceProfile findV2Builtin(const std::string& id) {
-    for (const auto& kv : wauvio::vocal::v2::builtin_voices()) {
-        if (kv.first == id) return kv.second();
+void ensureV2VoicebankDirUi() {
+    namespace fs = std::filesystem;
+    if (!wauvio::vocal::v2::voicebank_dir_override().empty()) return;
+    const fs::path candidates[] = {
+        fs::path("wauvio") / "vocal" / "yune-v2" / "voicebanks",
+        fs::path("third_party") / "wauvio" / "wauvio" / "vocal" / "yune-v2" / "voicebanks",
+        fs::path("voicebanks") / "yune-v2",
+        fs::path("..") / "third_party" / "wauvio" / "wauvio" / "vocal" / "yune-v2" / "voicebanks"
+    };
+    for (const auto& d : candidates) {
+        std::error_code ec;
+        if (!fs::is_directory(d, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(d, ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".wvc") {
+                wauvio::vocal::v2::set_voicebank_dir(d.string());
+                return;
+            }
+        }
     }
-    return wauvio::vocal::v2::voice_yune();
+}
+
+std::vector<std::string> availableV2VoiceIds() {
+    ensureV2VoicebankDirUi();
+    auto ids = wauvio::vocal::v2::voice_ids();
+    if (ids.empty()) ids.push_back("neutral");
+    return ids;
+}
+
+wauvio::vocal::v2::VoiceProfile findV2Builtin(const std::string& id) {
+    ensureV2VoicebankDirUi();
+    if (!id.empty() && id != "neutral") {
+        wauvio::vocal::v2::VoiceProfile prof;
+        if (wauvio::vocal::v2::make_voice(id, prof)) return prof;
+    }
+    wauvio::vocal::v2::VoiceProfile yune;
+    if (id != "neutral" && wauvio::vocal::v2::make_voice("yune", yune)) return yune;
+    return wauvio::vocal::v2::default_profile();
 }
 
 /// Strips optional LRC timestamps like [01:23.45] from loaded lyric files.
@@ -127,6 +164,11 @@ void VocalEditorView::assignExternalVoicebank(const std::string& path) {
     auto before = tr->vocal;
     auto after = tr->vocal;
     after.external_voicebank_path = path;
+    if (melovio::format::isWvbPath(path)) {
+        after.vocal_generation = 4;
+    } else if (after.vocal_generation < 2) {
+        after.vocal_generation = 3;
+    }
     undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
         project_, tr->id, std::move(before), std::move(after), "Load Voicebank"));
 }
@@ -974,8 +1016,8 @@ void VocalEditorView::renderInspectorPanel(melovio::state::Track& track,
         return;
     }
 
-    int gen_idx = std::clamp(track.vocal.vocal_generation, 1, 3) - 1;
-    if (ImGui::Combo("Generation", &gen_idx, kGenNames, 3)) {
+    int gen_idx = std::clamp(track.vocal.vocal_generation, 1, 4) - 1;
+    if (ImGui::Combo("Generation", &gen_idx, kGenNames, 4)) {
         auto before = track.vocal;
         auto after = track.vocal;
         after.vocal_generation = gen_idx + 1;
@@ -984,33 +1026,39 @@ void VocalEditorView::renderInspectorPanel(melovio::state::Track& track,
             after.voice_id = "yune";
             after.external_voicebank_path.clear();
         } else if (after.vocal_generation == 2) {
-            const auto& v2b = wauvio::vocal::v2::builtin_voices();
-            const bool found = std::any_of(v2b.begin(), v2b.end(),
-                                           [&](const auto& kv) { return kv.first == after.voice_id; });
-            if (!found) after.voice_id = "yune";
+            const auto v2b = availableV2VoiceIds();
+            const bool found = std::find(v2b.begin(), v2b.end(), after.voice_id) != v2b.end();
+            if (!found) after.voice_id = v2b.empty() ? "yune" : v2b.front();
+            if (melovio::format::isWvbPath(after.external_voicebank_path)) after.external_voicebank_path.clear();
+        } else if (after.vocal_generation == 3) {
+            const auto v3b = melovio::format::availableV3VoiceIds();
+            const bool found = std::find(v3b.begin(), v3b.end(), after.voice_id) != v3b.end();
+            if (!found) after.voice_id = v3b.empty() ? "yune" : v3b.front();
+            if (melovio::format::isWvbPath(after.external_voicebank_path)) after.external_voicebank_path.clear();
         } else {
-            const auto& v3b = wauvio::vocal::v3::builtin_voices();
-            const bool found = std::any_of(v3b.begin(), v3b.end(),
-                                           [&](const auto& kv) { return kv.first == after.voice_id; });
+            bool found = false;
+            for (const char* vid : kV4Voices) {
+                if (after.voice_id == vid) { found = true; break; }
+            }
             if (!found) after.voice_id = "yune";
         }
         undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
             project_, track.id, std::move(before), std::move(after), "Switch Yune Generation"));
     }
 
-    const int gen = std::clamp(track.vocal.vocal_generation, 1, 3);
+    const int gen = std::clamp(track.vocal.vocal_generation, 1, 4);
 
     if (gen == 1) {
         ImGui::TextDisabled("Voice: Classic Yune V1 (Single Formant Voice)");
     } else if (gen == 2) {
-        const auto& builtins = wauvio::vocal::v2::builtin_voices();
-        if (ImGui::BeginCombo("Built-in Voice (V2)", track.vocal.voice_id.c_str())) {
-            for (const auto& kv : builtins) {
-                const bool sel = (track.vocal.voice_id == kv.first && track.vocal.external_voicebank_path.empty());
-                if (ImGui::Selectable(kv.first.c_str(), sel)) {
+        const auto v2_ids = availableV2VoiceIds();
+        if (ImGui::BeginCombo("Voicebank (V2)", track.vocal.voice_id.c_str())) {
+            for (const auto& vid : v2_ids) {
+                const bool sel = (track.vocal.voice_id == vid && track.vocal.external_voicebank_path.empty());
+                if (ImGui::Selectable(vid.c_str(), sel)) {
                     auto before = track.vocal;
                     auto after = track.vocal;
-                    after.voice_id = kv.first;
+                    after.voice_id = vid;
                     after.external_voicebank_path.clear();
                     undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
                         project_, track.id, std::move(before), std::move(after), "Switch V2 Voice"));
@@ -1018,15 +1066,15 @@ void VocalEditorView::renderInspectorPanel(melovio::state::Track& track,
             }
             ImGui::EndCombo();
         }
-    } else {
-        const auto& builtins = wauvio::vocal::v3::builtin_voices();
-        if (ImGui::BeginCombo("Built-in Voice (V3)", track.vocal.voice_id.c_str())) {
-            for (const auto& kv : builtins) {
-                const bool sel = (track.vocal.voice_id == kv.first && track.vocal.external_voicebank_path.empty());
-                if (ImGui::Selectable(kv.first.c_str(), sel)) {
+    } else if (gen == 3) {
+        const auto v3_ids = melovio::format::availableV3VoiceIds();
+        if (ImGui::BeginCombo("Voicebank (V3)", track.vocal.voice_id.c_str())) {
+            for (const auto& vid : v3_ids) {
+                const bool sel = (track.vocal.voice_id == vid && track.vocal.external_voicebank_path.empty());
+                if (ImGui::Selectable(vid.c_str(), sel)) {
                     auto before = track.vocal;
                     auto after = track.vocal;
-                    after.voice_id = kv.first;
+                    after.voice_id = vid;
                     after.external_voicebank_path.clear();
                     undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
                         project_, track.id, std::move(before), std::move(after), "Switch V3 Voice"));
@@ -1034,11 +1082,40 @@ void VocalEditorView::renderInspectorPanel(melovio::state::Track& track,
             }
             ImGui::EndCombo();
         }
+    } else {
+        if (ImGui::BeginCombo("Yune V4 Voice (.wvb)", track.vocal.voice_id.c_str())) {
+            for (const char* vid : kV4Voices) {
+                const bool sel = (track.vocal.voice_id == vid && track.vocal.external_voicebank_path.empty());
+                if (ImGui::Selectable(vid, sel)) {
+                    auto before = track.vocal;
+                    auto after = track.vocal;
+                    after.voice_id = vid;
+                    after.external_voicebank_path.clear();
+                    undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
+                        project_, track.id, std::move(before), std::move(after), "Switch V4 Voice"));
+                }
+            }
+            ImGui::EndCombo();
+        }
+        const std::string resolved_wvb =
+            melovio::format::resolveV4VoicebankPath(track.vocal.voice_id, track.vocal.external_voicebank_path);
+        if (!resolved_wvb.empty()) {
+            ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.62f, 1.0f), "WVB2 Ready: %s",
+                               std::filesystem::path(resolved_wvb).filename().string().c_str());
+        } else {
+            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.30f, 1.0f),
+                               "Missing %s.wvb (place in voicebanks/ or Load .wvb)",
+                               track.vocal.voice_id.c_str());
+        }
     }
 
     if (gen >= 2) {
-        if (ImGui::Button("Load .mvc / .wvc Voicebank...")) {
+        if (ImGui::Button("Load .wvb / .mvc / .wvc...")) {
             actions.request_load_voicebank = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Voicebank EULA")) {
+            open_eula_modal_ = true;
         }
         if (!track.vocal.external_voicebank_path.empty()) {
             ImGui::TextWrapped("Bank: %s", track.vocal.external_voicebank_path.c_str());
@@ -1103,9 +1180,9 @@ void VocalEditorView::renderInspectorPanel(melovio::state::Track& track,
         if (ImGui::SliderFloat("Mouth Noise", &track.vocal.mic_mouth_noise, 0.0f, 1.0f)) ++track.vocal.content_version;
     }
 
-    if (gen == 3) {
+    if (gen >= 3) {
         ImGui::Separator();
-        ImGui::TextUnformatted("Ensemble (V3)");
+        ImGui::TextUnformatted(gen == 4 ? "Ensemble (V4)" : "Ensemble (V3)");
         if (ImGui::SliderInt("Doubles", &track.vocal.ensemble_doubles, 0, 2)) ++track.vocal.content_version;
         if (ImGui::SliderInt("Harmony (st)", &track.vocal.ensemble_harmony_semitones, -12, 12)) ++track.vocal.content_version;
         if (track.vocal.ensemble_harmony_semitones != 0) {
@@ -1121,6 +1198,8 @@ void VocalEditorView::renderInspectorPanel(melovio::state::Track& track,
             ImGui::BulletText("%s", d.c_str());
         }
     }
+
+    renderVoicebankEulaModal("Voicebank EULA (Vocal Editor)", open_eula_modal_, cached_eula_text_);
 
     ImGui::End();
 }

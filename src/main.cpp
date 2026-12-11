@@ -273,6 +273,15 @@ int main(int argc, char* argv[]) {
                     }
                 } else if (ext == ".txt" || ext == ".lrc") {
                     vocal_view.loadLyricsFromFile(dropped);
+                } else if (ext == ".wvb" || ext == ".mvc" || ext == ".wvc" ||
+                           ext == ".WVB" || ext == ".MVC" || ext == ".WVC") {
+                    if (dockspace.activePreset() == melovio::app::WorkspacePreset::VoiceCreator &&
+                        (ext == ".mvc" || ext == ".wvc" || ext == ".MVC" || ext == ".WVC")) {
+                        voice_creator.loadFromFile(dropped);
+                    } else {
+                        vocal_view.assignExternalVoicebank(dropped);
+                        dockspace.requestPreset(melovio::app::WorkspacePreset::VocalSynth);
+                    }
                 } else if (ext == ".masl") {
                     masl_view.openScriptFromFile(dropped);
                     dockspace.requestPreset(melovio::app::WorkspacePreset::AnimationMasl);
@@ -377,6 +386,11 @@ int main(int argc, char* argv[]) {
                 case K::OpenVoicebank:
                     if (voice_dialog_for_creator) voice_creator.loadFromFile(p0);
                     else vocal_view.assignExternalVoicebank(p0);
+                    break;
+                case K::ImportWvcToMvc:
+                    if (voice_creator.convertWvcFromFile(p0)) {
+                        file_dialogs.showSaveMvcVoiceDialog(window);
+                    }
                     break;
                 case K::SaveMvcVoice: {
                     std::string out_path = p0;
@@ -663,6 +677,7 @@ int main(int argc, char* argv[]) {
                     voice_dialog_for_creator = true;
                     file_dialogs.showOpenVoicebankDialog(window);
                 }
+                if (ca.request_convert_wvc_to_mvc) file_dialogs.showImportWvcToMvcDialog(window);
                 if (ca.request_export_wvc) file_dialogs.showExportWvcVoiceDialog(window);
                 if (ca.apply_to_active_vocal_track) {
                     const auto tmp = std::filesystem::temp_directory_path() / "melovio_active_custom.mvc";
