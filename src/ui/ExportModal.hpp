@@ -1,36 +1,26 @@
 #pragma once
 
+#include "../app/Studio.hpp"
 #include "../engine/OfflineExporter.hpp"
-#include "../state/ProjectState.hpp"
-
-#include <wauvio/fx/mastering/master.hpp>
 
 #include <string>
 
 namespace melovio::ui {
 
-struct ExportModalActions {
-    bool request_browse_output = false;
-};
-
 class ExportModal {
 public:
-    ExportModal(melovio::state::Project& project,
-                melovio::engine::OfflineExporter& exporter);
+    ExportModal(melovio::app::Studio& studio, melovio::engine::OfflineExporter& exporter) : studio_(studio), exporter_(exporter) {}
 
-    void open(const wauvio::fx::MasterSettings& master_settings);
-    void setOutputPath(const std::string& path);
-    ExportModalActions render();
+    void open() { should_open_ = true; }
+    void render();
 
 private:
-    melovio::state::Project& project_;
+    melovio::app::Studio& studio_;
     melovio::engine::OfflineExporter& exporter_;
     bool should_open_ = false;
-    char path_buf_[512] = "melovio_mixdown.wav";
+    std::string path_;
     int bit_depth_idx_ = 1; // 0=16, 1=24, 2=32f
     bool export_stems_ = false;
-    bool apply_master_ = false;
-    wauvio::fx::MasterSettings master_settings_{};
 };
 
 } // namespace melovio::ui

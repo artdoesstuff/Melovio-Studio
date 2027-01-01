@@ -1,0 +1,62 @@
+name "Splash"
+id splash
+emoji 💦 🏊 🤽
+category nature
+behavior one-shot
+description "Someone jumping into a pool."
+tags emoji, nature
+duration 1.5
+room size=22 t60=0.9 mix=0.22 damp=0.4
+
+layer slap {
+    source noise color=white
+    lp exp(9000,1400)
+    env ar(0.02,1,0.001)
+    len 0.12
+    gain 0.75
+    place 0 0.4
+}
+
+layer plunge {
+    source osc wave=sine pitch=keys(0:52, 0.3:41:exp, 0.7:47:smooth, 1:55:smooth)
+    env keys(0:0.05, 0.05:1, 0.35:0.5:exp, 1:0.001:exp)
+    len 0.42
+    gain 0.7
+}
+
+layer sheet {
+    source noise color=pink
+    bp keys(0:900, 0.12:2600:exp, 1:1500:exp) q=0.5
+    flutter 13 5
+    env keys(0:0.05, 0.1:1:smooth, 0.4:0.35:exp, 1:0.002:exp)
+    len 0.95
+    gain 0.5
+    place 0 0.8
+}
+
+layer spray {
+    source crackle density=keys(0:300, 0.1:3200, 0.45:900, 1:25:exp) lo=1600 hi=8500
+    events 0.8 4 1.8 0
+    env keys(0:0.1, 0.12:1, 0.5:0.45:exp, 1:0.05:exp)
+    gain 0.6
+    place 0 1
+}
+
+layer rise {
+    source bubbles density=keys(0:0, 0.12:70, 0.5:45, 1:6) lo=180 hi=1500
+    events 22 90 1.8 0.4
+    rise 0.5
+    at 0.08
+    gain 0.5
+    place 0 0.7
+}
+
+layer drops {
+    source bubbles density=keys(0:0, 0.25:45, 1:10) lo=900 hi=4500
+    events 8 30 1.6 0
+    rise 0.6
+    at 0.2
+    len 1.25
+    gain 0.3
+    place 0 1
+}

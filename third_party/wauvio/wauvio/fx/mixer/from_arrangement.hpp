@@ -16,26 +16,7 @@ namespace wauvio {
             const size_t n = arr.track_count();
             std::vector<StereoBuffer> rendered(n);
             const unsigned workers = render_detail::resolve_worker_count(opts.worker_threads);
-            if (workers <= 1 || n <= 1) {
-                for (size_t i = 0; i < n; ++i) rendered[i] = arr.track_at(i).render(sr);
-            } else {
-                std::atomic<size_t> next{0};
-                std::mutex err_mtx;
-                std::exception_ptr err;
-                std::vector<std::thread> pool;
-                for (unsigned w = 0; w < workers; ++w)
-                    pool.emplace_back([&]() {
-                        try {
-                            size_t i;
-                            while ((i = next.fetch_add(1)) < n) rendered[i] = arr.track_at(i).render(sr);
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lk(err_mtx);
-                            if (!err) err = std::current_exception();
-                        }
-                    });
-                for (auto& t : pool) t.join();
-                if (err) std::rethrow_exception(err);
-            }
+            render_detail::parallel_for(n, workers, opts.interpolation, [&](size_t i) { rendered[i] = arr.track_at(i).render(sr); });
             Mixer mix(sr);
             for (size_t i = 0; i < n; ++i) {
                 Source s; s.name = "Track " + std::to_string(i); s.audio = std::move(rendered[i]);
@@ -51,7 +32,8 @@ namespace wauvio {
             StereoBuffer b = in;
             RenderOptions o = opts; o.normalize = false; o.render_tail_sec = 0.0; o.loop_count = 1;
             apply_render_options(b, o);
-            render_detail::write_wav_custom(b, path, o.sample_rate, o.bit_depth, o.dither, o.seed, o.deterministic_seed_enabled);
+            const int sr = o.sample_rate > 0 ? o.sample_rate : global_config().sample_rate;
+            render_detail::write_watermarked_wav(std::move(b), path, sr, o);
         }
     }
 }

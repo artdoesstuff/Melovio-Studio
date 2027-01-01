@@ -22,6 +22,9 @@ struct ExportOptions {
         wauvio::fx::MasterSettings::for_preset(wauvio::fx::MasterPreset::Clean);
 };
 
+/// The mastering settings of a project in Wauvio's terms.
+wauvio::fx::MasterSettings masterSettings(const melovio::state::MasterData& mastering);
+
 /// Offline mixdown & stem bounce engine with thread-safe status & atomic progress reporting.
 class OfflineExporter {
 public:
@@ -33,6 +36,10 @@ public:
     float progress() const noexcept { return progress_.load(std::memory_order_relaxed); }
     bool finishedOk() const noexcept { return ok_.load(std::memory_order_relaxed); }
     std::string statusText() const;
+
+    /// The whole song as audio, exactly as it is exported. Writes the stems next to `output_path` when they are wanted.
+    static wauvio::StereoBuffer mixDown(const melovio::state::Project& project, const ExportOptions& opts,
+                                        std::atomic<float>* progress_out = nullptr);
 
     static bool exportSync(const melovio::state::Project& project,
                            const ExportOptions& opts,

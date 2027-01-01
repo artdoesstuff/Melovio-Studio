@@ -1,12 +1,12 @@
 #pragma once
 
-#include "../engine/EngineBridge.hpp"
+#include "../app/Studio.hpp"
+#include "../engine/InstrumentFactory.hpp"
 #include "../engine/MidiRenderWorker.hpp"
-#include "../state/ProjectState.hpp"
-#include "../state/UndoStack.hpp"
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace melovio::ui {
 
@@ -17,24 +17,36 @@ struct MidiEditorActions {
     double dropped_sfx_sec = 0.0;
 };
 
+/// The Notes tab: the piano roll, and next to it the sound of the track and the settings of the chosen note.
 class MidiEditorView {
 public:
-    MidiEditorView(melovio::state::Project& project,
-                   melovio::state::UndoStack& undo_stack,
-                   melovio::engine::EngineBridge& engine,
-                   melovio::engine::MidiRenderWorker& midi_worker);
+    MidiEditorView(melovio::app::Studio& studio, melovio::engine::MidiRenderWorker& midi_worker);
 
     MidiEditorActions render();
+    void renderInspector();
     void deleteSelectedNote();
     void setActiveTrack(std::uint64_t track_id) noexcept { active_track_id_ = track_id; }
 
 private:
+    using MidiData = melovio::state::MidiTrackData;
     melovio::state::Track* resolveActiveMidiTrack();
+    void soundSettings(melovio::state::Track& t);
+    void samplerSettings(melovio::state::Track& t);
+    void genreSettings(melovio::state::Track& t);
+    void noteSettings(melovio::state::Track& t);
+    /// A control for one value of the track: live while it is held, one undo step when it is let go.
+    template <typename T, typename Draw>
+    void knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw);
 
+    melovio::app::Studio& studio_;
     melovio::state::Project& project_;
     melovio::state::UndoStack& undo_stack_;
     melovio::engine::EngineBridge& engine_;
     melovio::engine::MidiRenderWorker& midi_worker_;
+
+    MidiData held_;                                              ///< the track before the control that is being held
+    std::string sf2_listed_;
+    std::vector<melovio::engine::SoundFontPreset> sf2_presets_;
 
     std::uint64_t active_track_id_ = 0;
     std::uint64_t selected_note_id_ = 0;

@@ -62,7 +62,8 @@ namespace wauvio {
             int         channels         = 0;        ///< 0 = keep source channel count (1=mono, 2=stereo)
             int         bit_depth        = 0;        ///< 0 = format default (for WAV/FLAC/AIFF: 16, 24, or 32)
             bool        overwrite        = true;     ///< Overwrite destination if it already exists
-            bool        delete_source    = false;    ///< Remove source WAV after successful conversion
+            bool        delete_source    = false;
+            bool        inject_wauvio_metadata = true; ///< Propagate/inject encoder & WAUVIO_SIG tags    ///< Remove source WAV after successful conversion
             std::string ffmpeg_path      = "ffmpeg"; ///< Executable name or explicit path to ffmpeg
             Metadata    metadata;
             std::vector<std::string> extra_args;     ///< Extra ffmpeg output arguments (appended before output path)
@@ -182,8 +183,8 @@ namespace wauvio {
         /// Infer Format from a file path or extension (case-insensitive). Returns Format::Auto if unknown.
         inline Format format_from_extension(const std::string& path_or_ext) {
             std::string ext = std::filesystem::path(path_or_ext).extension().string();
-            if (ext.empty() && !path_or_ext.empty() && path_or_ext[0] != '.')
-                ext = "." + path_or_ext;
+            if (ext.empty() && !path_or_ext.empty())   // a bare "mp3" or ".mp3"
+                ext = (path_or_ext[0] == '.') ? path_or_ext : "." + path_or_ext;
             ext = detail::to_lower_ascii(std::move(ext));
 
             if (ext == ".wav"  || ext == ".wave") return Format::Wav;

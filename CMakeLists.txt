@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MelovioStudio VERSION 1.0.0 LANGUAGES C CXX)
+project(MelovioStudio VERSION 1.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,37 +44,38 @@ add_library(cask_cask INTERFACE)
 add_library(cask::cask ALIAS cask_cask)
 target_include_directories(cask_cask SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cask")
 target_compile_definitions(cask_cask INTERFACE
-    CASK_MAX_FILE_BYTES=268435456u
+    CASK_MAX_FILE_BYTES=536870912u
     CASK_MAX_COLLECTION_ELEMENTS=67108864u
 )
 
-# 3. Shared Melovio Format Headers (.mvp / .mvc)
-add_library(melovio_formats INTERFACE)
-target_include_directories(melovio_formats INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(melovio_formats INTERFACE cask::cask wauvio::wauvio)
-
-# 4. Core Engine Library (Headless, RT-safe audio core + importers + DSP + workers + Cask serializer)
+# 3. Core Engine Library (Headless, RT-safe audio core + importers + DSP + workers + Cask serializer)
 add_library(melovio_engine STATIC
     src/engine/EngineBridge.cpp
+    src/engine/MixGraph.cpp
     src/engine/AudioImporter.cpp
     src/engine/VocalRenderWorker.cpp
+    src/engine/InstrumentFactory.cpp
     src/engine/MidiRenderWorker.cpp
     src/engine/MidiFileIO.cpp
     src/engine/OfflineExporter.cpp
+    src/engine/ScoreBridge.cpp
     src/dsp/PeakCacheWorker.cpp
     src/dsp/StftWorker.cpp
     src/dsp/LiveAnalyzers.cpp
     src/state/ProjectSerializer.cpp
 )
 target_include_directories(melovio_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(melovio_engine PUBLIC wauvio::wauvio cask::cask melovio_formats Threads::Threads)
+target_link_libraries(melovio_engine PUBLIC wauvio::wauvio cask::cask Threads::Threads)
 if(MSVC)
-    target_compile_options(melovio_engine PRIVATE /W4)
+    target_compile_options(melovio_engine PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform/WindowsFirst.hpp>")
+endif()
+if(MSVC)
+    target_compile_options(melovio_engine PRIVATE /W4 /Z7)
 else()
     target_compile_options(melovio_engine PRIVATE -Wall -Wextra)
 endif()
 
-# 5. Melovio Studio Application (SDL3 + Dear ImGui docking + OpenGL 3.3 + MASL animation engine)
+# 4. Melovio Studio Application (SDL3 + Dear ImGui docking + OpenGL 3.3 + MASL animation engine)
 if(MELOVIO_BUILD_APP)
     find_package(OpenGL REQUIRED)
 
@@ -132,7 +133,10 @@ if(MELOVIO_BUILD_APP)
         src/ui/VoiceCreatorView.cpp
         src/ui/SpectralEditorView.cpp
         src/ui/MixerView.cpp
-        src/ui/SoundDesignViews.cpp
+        src/ui/SoundViews.cpp
+        src/ui/ScoreView.cpp
+        src/ui/ComposeViews.cpp
+        src/ui/MasterViews.cpp
         src/ui/MaslStudioView.cpp
         src/ui/ExportModal.cpp
     )
@@ -151,17 +155,22 @@ if(MELOVIO_BUILD_APP)
     endif()
 endif()
 
-# 6. Headless Unit Tests
+# 5. Headless Unit Tests
 if(MELOVIO_BUILD_TESTS)
     enable_testing()
-    foreach(t phase1_engine_test phase2_timeline_test full_suite_test)
+    foreach(t phase1_engine_test phase2_timeline_test full_suite_test project_format_test mixing_test writing_test)
         add_executable(melovio_${t} tests/${t}.cpp)
         target_link_libraries(melovio_${t} PRIVATE melovio_engine)
         if(MSVC)
             target_compile_options(melovio_${t} PRIVATE /W4)
+            target_sources(melovio_${t} PRIVATE tests/crash_trace.cpp)
+            target_compile_options(melovio_${t} PRIVATE /Z7)
+            target_link_options(melovio_${t} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+            target_link_libraries(melovio_${t} PRIVATE dbghelp)
         else()
             target_compile_options(melovio_${t} PRIVATE -Wall -Wextra)
         endif()
-        add_test(NAME ${t} COMMAND melovio_${t})
+        add_test(NAME ${t} COMMAND melovio_${t} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
+    target_compile_definitions(melovio_writing_test PRIVATE MELOVIO_WAUVIO_DIR="${WAUVIO_INCLUDE_DIR}")
 endif()

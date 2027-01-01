@@ -1,28 +1,21 @@
 #pragma once
 
-#include "../engine/EngineBridge.hpp"
+#include "../app/Studio.hpp"
 #include "../engine/VocalRenderWorker.hpp"
-#include "../state/ProjectState.hpp"
-#include <melovio/format/mvc_schema.hpp>
+#include <wauvio/melovio/mvc_schema.hpp>
 
+#include <functional>
 #include <string>
 
 namespace melovio::ui {
 
-struct VoiceCreatorActions {
-    bool request_save_mvc = false;
-    bool request_load_mvc = false;
-    bool request_convert_wvc_to_mvc = false;
-    bool request_export_wvc = false;
-    bool apply_to_active_vocal_track = false;
-};
-
 class VoiceCreatorView {
 public:
-    VoiceCreatorView(melovio::engine::EngineBridge& engine,
-                     melovio::engine::VocalRenderWorker& vocal_worker);
+    /// `apply` gives a finished .mvc file to the vocal track that is open.
+    VoiceCreatorView(melovio::app::Studio& studio, melovio::engine::VocalRenderWorker& vocal_worker,
+                     std::function<void(const std::string&)> apply);
 
-    VoiceCreatorActions render();
+    void render();
 
     const melovio::format::MvcVoice& currentVoice() const noexcept { return voice_; }
     void createCleanVoice();
@@ -33,9 +26,11 @@ public:
 
 private:
     void syncBuffersFromVoice();
+    void applyToTrack();
 
-    melovio::engine::EngineBridge& engine_;
+    melovio::app::Studio& studio_;
     melovio::engine::VocalRenderWorker& vocal_worker_;
+    std::function<void(const std::string&)> apply_;
     melovio::format::MvcVoice voice_;
 
     char id_buf_[64] = {};

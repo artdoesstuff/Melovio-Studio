@@ -98,6 +98,10 @@ ImportResult importAudioFile(const std::string& path, std::uint32_t target_sampl
         asset->sample_rate = static_cast<std::uint32_t>(dst_sr);
         asset->left = std::move(left);
         asset->right = std::move(right);
+        asset->provenance = data.provenance;
+        asset->watermarked = data.watermarked;
+        asset->sub_flags = data.sub_flags;
+        asset->singers = data.singers;
         res.asset = std::move(asset);
         return res;
     } catch (const std::exception& e) {

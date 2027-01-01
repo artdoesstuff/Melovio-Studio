@@ -2,192 +2,218 @@
 
 #include <imgui_internal.h>
 
-#include <string>
-
 namespace melovio::app {
 
-const char* workspacePresetName(WorkspacePreset preset) noexcept {
-    switch (preset) {
-        case WorkspacePreset::Arrange:           return "Arrange";
-        case WorkspacePreset::MidiPianoRoll:     return "MIDI / Piano Roll";
-        case WorkspacePreset::Mix:               return "Mix";
-        case WorkspacePreset::VocalSynth:        return "Vocal Synth";
-        case WorkspacePreset::VoiceCreator:      return "Voice Creator (.mvc)";
-        case WorkspacePreset::SpectralMastering: return "Spectral / Mastering";
-        case WorkspacePreset::SoundDesign:       return "Sound Design";
-        case WorkspacePreset::AnimationMasl:     return "Animation (MASL)";
+namespace {
+constexpr const char* kTabHints[kTabs] = {
+    "Tracks and clips on the timeline",
+    "Write a score, let the composer write one, or hum a tune",
+    "The piano roll and the sound of a MIDI track",
+    "Lyrics, melody and expression for Yune, and the voice creator",
+    "Design sound effects and build scenes",
+    "Levels, effects, ducking and the vocoder",
+    "Edit audio, master the song, measure it, check for a watermark",
+    "MASL animation in time with the music",
+};
+} // namespace
+
+void Dockspace::beginFrame() {
+    if (next_ == tab_) return;
+    if (!build_) {
+        auto& left = layouts_[static_cast<std::size_t>(tab_)];
+        std::size_t size = 0u;
+        const char* ini = ImGui::SaveIniSettingsToMemory(&size);
+        left.ini.assign(ini, size);
+        left.front.clear();
+        for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows)
+            if (w->DockIsActive && w->DockTabIsVisible && w->DockNode && w->DockNode->Windows.Size > 1) left.front.push_back(w->Name);
     }
-    return "Arrange";
+    tab_ = next_;
+    const auto& kept = layouts_[static_cast<std::size_t>(tab_)];
+    build_ = kept.ini.empty();
+    if (build_) return;
+    ImGui::LoadIniSettingsFromMemory(kept.ini.data(), kept.ini.size());
+    front_ = kept.front;
+    raise_ = 2;
 }
 
-void DockspaceManager::requestPreset(WorkspacePreset preset) noexcept {
-    active_preset_ = preset;
-    layout_dirty_ = true;
-}
-
-DockspaceActions DockspaceManager::render(const melovio::state::UndoStack& undo_stack,
-                                          const std::string& save_status,
-                                          bool has_unsaved_changes) {
-    DockspaceActions actions{};
-
+Command Dockspace::renderBars(const std::string& file, bool unsaved) {
+    Command cmd = Command::None;
+    const auto item = [&](const char* label, const char* key, Command c, bool enabled = true) {
+        if (ImGui::MenuItem(label, key, false, enabled)) cmd = c;
+    };
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("New Project (.mvp)", "Ctrl+N")) actions.new_project = true;
-            if (ImGui::MenuItem("Open Project (.mvp)...", "Ctrl+O")) actions.open_project = true;
-            if (ImGui::MenuItem("Save Project (.mvp)", "Ctrl+S")) actions.save_project = true;
-            if (ImGui::MenuItem("Save Project As (.mvp)...", "Ctrl+Shift+S")) actions.save_project_as = true;
+            item("New project", "Ctrl+N", Command::New);
+            item("Open project...", "Ctrl+O", Command::Open);
+            item("Save", "Ctrl+S", Command::Save);
+            item("Save as...", "Ctrl+Shift+S", Command::SaveAs);
             ImGui::Separator();
-            if (ImGui::MenuItem("Import Audio...", "Ctrl+I")) actions.import_audio = true;
-            if (ImGui::MenuItem("Import MIDI (.mid)...", "Ctrl+M")) actions.import_midi = true;
-            if (ImGui::MenuItem("Export MIDI (.mid)...")) actions.export_midi = true;
-            if (ImGui::MenuItem("Export Mixdown / Stems...", "Ctrl+E")) actions.export_audio = true;
+            item("Add audio...", "Ctrl+I", Command::ImportAudio);
+            item("Add MIDI (.mid)...", "Ctrl+M", Command::ImportMidi);
+            item("Open a score (.wscore)...", nullptr, Command::OpenScore);
             ImGui::Separator();
-            if (ImGui::MenuItem("Quit", "Alt+F4")) actions.request_quit = true;
+            item("Export audio...", "Ctrl+E", Command::ExportAudio);
+            item("Export MIDI (.mid)...", nullptr, Command::ExportMidi);
+            item("Export score (.wscore)...", nullptr, Command::ExportScore);
+            item("Export for Wauvio (.mvp)...", nullptr, Command::ExportWauvio);
+            ImGui::Separator();
+            item("Quit", "Alt+F4", Command::Quit);
             ImGui::EndMenu();
         }
-
         if (ImGui::BeginMenu("Edit")) {
-            const std::string undo_txt = undo_stack.canUndo() ? ("Undo " + undo_stack.undoLabel()) : "Undo";
-            if (ImGui::MenuItem(undo_txt.c_str(), "Ctrl+Z", false, undo_stack.canUndo())) actions.undo = true;
-            const std::string redo_txt = undo_stack.canRedo() ? ("Redo " + undo_stack.redoLabel()) : "Redo";
-            if (ImGui::MenuItem(redo_txt.c_str(), "Ctrl+Y", false, undo_stack.canRedo())) actions.redo = true;
-            ImGui::EndMenu();
-        }
-
-        if (ImGui::BeginMenu("Workspace")) {
-            constexpr WorkspacePreset presets[] = {
-                WorkspacePreset::Arrange,
-                WorkspacePreset::MidiPianoRoll,
-                WorkspacePreset::Mix,
-                WorkspacePreset::VocalSynth,
-                WorkspacePreset::VoiceCreator,
-                WorkspacePreset::SpectralMastering,
-                WorkspacePreset::SoundDesign,
-                WorkspacePreset::AnimationMasl
-            };
-            for (WorkspacePreset p : presets) {
-                if (ImGui::MenuItem(workspacePresetName(p), nullptr, active_preset_ == p)) requestPreset(p);
-            }
+            const auto& u = studio_.undo;
+            item(("Undo " + u.undoLabel()).c_str(), "Ctrl+Z", Command::Undo, u.canUndo());
+            item(("Redo " + u.redoLabel()).c_str(), "Ctrl+Y", Command::Redo, u.canRedo());
             ImGui::Separator();
-            if (ImGui::MenuItem("Reset Current Layout")) layout_dirty_ = true;
+            item("Write the tracks as a score", nullptr, Command::SongToScore);
             ImGui::EndMenu();
         }
-
+        if (ImGui::BeginMenu("View")) {
+            for (int i = 0; i < kTabs; ++i)
+                if (ImGui::MenuItem(kTabNames[i], ("Ctrl+" + std::to_string(i + 1)).c_str(), static_cast<int>(tab_) == i)) go(static_cast<Tab>(i));
+            ImGui::Separator();
+            if (ImGui::MenuItem("Reset the layout of this tab")) build_ = true;
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("Audio")) {
-            if (ImGui::MenuItem("Audio Device Settings...")) actions.open_audio_settings = true;
+            item("Audio devices...", nullptr, Command::AudioSettings);
             ImGui::EndMenu();
         }
-
-        ImGui::Separator();
-        constexpr WorkspacePreset quick_presets[] = {
-            WorkspacePreset::Arrange,
-            WorkspacePreset::MidiPianoRoll,
-            WorkspacePreset::Mix,
-            WorkspacePreset::VocalSynth,
-            WorkspacePreset::VoiceCreator,
-            WorkspacePreset::SpectralMastering,
-            WorkspacePreset::SoundDesign,
-            WorkspacePreset::AnimationMasl
-        };
-        for (WorkspacePreset p : quick_presets) {
-            const bool active = (active_preset_ == p);
-            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.45f, 0.68f, 1.0f));
-            if (ImGui::SmallButton(workspacePresetName(p))) requestPreset(p);
-            if (active) ImGui::PopStyleColor();
+        const std::string name = file + (unsaved ? " (unsaved)" : "");
+        const float width = ImGui::CalcTextSize(name.c_str()).x + ImGui::GetStyle().ItemSpacing.x * 2.0f;
+        if (ImGui::GetContentRegionAvail().x > width) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - width);
+            ImGui::TextColored(unsaved ? ImVec4(0.95f, 0.76f, 0.32f, 1.0f) : ImVec4(0.50f, 0.55f, 0.64f, 1.0f), "%s", name.c_str());
         }
-
-        if (!save_status.empty()) {
-            const float txt_w = ImGui::CalcTextSize(save_status.c_str()).x;
-            const float avail_x = ImGui::GetContentRegionAvail().x;
-            if (avail_x > txt_w + 16.0f) {
-                ImGui::SameLine(ImGui::GetCursorPosX() + avail_x - txt_w - 8.0f);
-                if (has_unsaved_changes) {
-                    ImGui::TextColored(ImVec4(0.95f, 0.76f, 0.32f, 1.0f), "%s", save_status.c_str());
-                } else {
-                    ImGui::TextColored(ImVec4(0.42f, 0.84f, 0.68f, 1.0f), "%s", save_status.c_str());
-                }
-            }
-        }
-
         ImGui::EndMainMenuBar();
     }
-
-    const ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(
-        0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
-
-    if (layout_dirty_) {
-        buildLayout(dockspace_id, active_preset_);
-        layout_dirty_ = false;
-    }
-
-    return actions;
+    renderTabs();
+    return cmd;
 }
 
-void DockspaceManager::buildLayout(ImGuiID dockspace_id, WorkspacePreset preset) {
-    ImGui::DockBuilderRemoveNode(dockspace_id);
-    ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
-    ImGui::DockBuilderSetNodeSize(dockspace_id, ImGui::GetMainViewport()->WorkSize);
+void Dockspace::renderTabs() {
+    const auto& style = ImGui::GetStyle();
+    const float height = ImGui::GetFrameHeight() + style.WindowPadding.y * 2.0f;
+    constexpr auto kBar = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings;
+    if (ImGui::BeginViewportSideBar("##Tabs", ImGui::GetMainViewport(), ImGuiDir_Up, height, kBar)) {
+        for (int i = 0; i < kTabs; ++i) {
+            if (i) ImGui::SameLine(0.0f, 4.0f);
+            const bool active = static_cast<int>(tab_) == i;
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_TabSelected));
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            }
+            if (ImGui::Button(kTabNames[i])) go(static_cast<Tab>(i));
+            ImGui::PopStyleColor(active ? 1 : 2);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) ImGui::SetTooltip("%s (Ctrl+%d)", kTabHints[i], i + 1);
+        }
 
-    ImGuiID dock_main = dockspace_id;
-    ImGuiID dock_top = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Up, 0.09f, nullptr, &dock_main);
-    ImGui::DockBuilderDockWindow("Transport", dock_top);
-
-    switch (preset) {
-        case WorkspacePreset::Arrange: {
-            ImGuiID dock_left = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Left, 0.20f, nullptr, &dock_main);
-            ImGuiID dock_bottom = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Down, 0.25f, nullptr, &dock_main);
-            ImGui::DockBuilderDockWindow("Browser (Instruments & SFX)", dock_left);
-            ImGui::DockBuilderDockWindow("Timeline / Arrangement", dock_main);
-            ImGui::DockBuilderDockWindow("Mixer", dock_bottom);
-            break;
+        // To the right: what is running, or what was just said.
+        const bool previewing = studio_.engine.telemetry().preview_playing.load(std::memory_order_relaxed);
+        std::string text = studio_.message();
+        ImVec4 color = studio_.messageIsError() ? ImVec4(0.96f, 0.42f, 0.40f, 1.0f) : ImVec4(0.42f, 0.86f, 0.68f, 1.0f);
+        if (text.empty() && !studio_.jobs.idle()) {
+            static constexpr const char* kDots[4] = {"", ".", "..", "..."};
+            text = studio_.jobs.summary() + kDots[static_cast<int>(ImGui::GetTime() * 2.5) % 4];
+            color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
         }
-        case WorkspacePreset::MidiPianoRoll: {
-            ImGuiID dock_left = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Left, 0.22f, nullptr, &dock_main);
-            ImGui::DockBuilderDockWindow("Browser (Instruments & SFX)", dock_left);
-            ImGui::DockBuilderDockWindow("MIDI Piano Roll", dock_main);
-            break;
+        ImGui::SameLine(0.0f, 16.0f);
+        const float stop = previewing ? ImGui::CalcTextSize("Stop listening").x + style.FramePadding.x * 2.0f + style.ItemSpacing.x : 0.0f;
+        const float left = ImGui::GetCursorPosX();
+        const float room = ImGui::GetContentRegionAvail().x - stop;
+        if (!text.empty() && room > 40.0f) {
+            const float width = std::min(ImGui::CalcTextSize(text.c_str()).x, room);
+            ImGui::SetCursorPosX(left + room - width);
+            ImGui::AlignTextToFramePadding();
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            ImGui::PushStyleColor(ImGuiCol_Text, color);
+            const float y = at.y + style.FramePadding.y;
+            ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), ImVec2(at.x, y), ImVec2(at.x + width + 1.0f, y + ImGui::GetFontSize()),
+                                      at.x + width + 1.0f, text.c_str(), nullptr, nullptr);
+            ImGui::PopStyleColor();
+            ImGui::Dummy(ImVec2(width, ImGui::GetFrameHeight()));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", text.c_str());
         }
-        case WorkspacePreset::Mix: {
-            ImGuiID dock_right = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Right, 0.28f, nullptr, &dock_main);
-            ImGui::DockBuilderDockWindow("Mixer", dock_main);
-            ImGui::DockBuilderDockWindow("Insert FX Rack", dock_right);
-            break;
-        }
-        case WorkspacePreset::VocalSynth: {
-            ImGuiID dock_right = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Right, 0.24f, nullptr, &dock_main);
-            ImGuiID dock_bottom = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Down, 0.28f, nullptr, &dock_main);
-            ImGui::DockBuilderDockWindow("Vocal Synth Editor (Yune)", dock_main);
-            ImGui::DockBuilderDockWindow("Vocal Expression Lanes", dock_bottom);
-            ImGui::DockBuilderDockWindow("Voicebank & Persona Inspector", dock_right);
-            break;
-        }
-        case WorkspacePreset::VoiceCreator: {
-            ImGui::DockBuilderDockWindow("Melovio Voice Creator (.mvc)", dock_main);
-            break;
-        }
-        case WorkspacePreset::SpectralMastering: {
-            ImGuiID dock_bottom = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Down, 0.34f, nullptr, &dock_main);
-            ImGuiID dock_right = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Right, 0.28f, nullptr, &dock_main);
-            ImGui::DockBuilderDockWindow("Spectrogram & Waveform Editor", dock_main);
-            ImGui::DockBuilderDockWindow("Real-Time Analyzers", dock_bottom);
-            ImGui::DockBuilderDockWindow("Mastering Console", dock_right);
-            break;
-        }
-        case WorkspacePreset::SoundDesign: {
-            ImGuiID dock_right = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Right, 0.45f, nullptr, &dock_main);
-            ImGui::DockBuilderDockWindow("SFX Designer Studio", dock_main);
-            ImGui::DockBuilderDockWindow("Procedural Composer & Genre Studio", dock_right);
-            break;
-        }
-        case WorkspacePreset::AnimationMasl: {
-            ImGuiID dock_left = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Left, 0.42f, nullptr, &dock_main);
-            ImGui::DockBuilderDockWindow("MASL Script Editor", dock_left);
-            ImGui::DockBuilderDockWindow("MASL Live Viewport", dock_main);
-            break;
+        if (previewing) {
+            if (!text.empty() && room > 40.0f) ImGui::SameLine();
+            else ImGui::SetCursorPosX(left + room);
+            if (ImGui::Button("Stop listening")) studio_.engine.stopPreview();
+            if (ImGui::IsItemHovered() && !studio_.previewing().empty()) ImGui::SetTooltip("%s", studio_.previewing().c_str());
         }
     }
+    ImGui::End();
+}
 
-    ImGui::DockBuilderFinish(dockspace_id);
+void Dockspace::renderSpace() {
+    const ImGuiID space = ImGui::DockSpaceOverViewport(ImHashStr("Studio"), ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
+    if (build_) buildLayout(space, tab_);
+    build_ = false;
+    // Screens come to the front as they appear, so the ones that belong there wait until all have appeared.
+    if (raise_ > 0 && --raise_ == 0)
+        for (const auto& w : front_) ImGui::SetWindowFocus(w.c_str());
+}
+
+void Dockspace::buildLayout(ImGuiID space, Tab tab) {
+    using namespace ImGui;
+    front_.clear();
+    raise_ = 2;
+    DockBuilderRemoveNode(space);
+    DockBuilderAddNode(space, ImGuiDockNodeFlags_DockSpace);
+    DockBuilderSetNodeSize(space, GetMainViewport()->WorkSize);
+
+    ImGuiID main = space;
+    const auto split = [&](ImGuiDir side, float share) { return DockBuilderSplitNode(main, side, share, nullptr, &main); };
+    // Several screens in one place; the first is in front.
+    const auto stack = [&](ImGuiID node, std::initializer_list<const char*> windows) {
+        for (const char* w : windows) DockBuilderDockWindow(w, node);
+        front_.emplace_back(*windows.begin());
+    };
+    switch (tab) {
+        case Tab::Arrange:
+            DockBuilderDockWindow("Browser", split(ImGuiDir_Left, 0.19f));
+            DockBuilderDockWindow("Mixer", split(ImGuiDir_Down, 0.36f));
+            DockBuilderDockWindow("Timeline / Arrangement", main);
+            break;
+        case Tab::Write:
+            stack(main, {"Score", "Composer", "Hum"});
+            break;
+        case Tab::Notes:
+            DockBuilderDockWindow("Browser", split(ImGuiDir_Left, 0.19f));
+            DockBuilderDockWindow("Sound & Note", split(ImGuiDir_Right, 0.30f));
+            DockBuilderDockWindow("MIDI Piano Roll", main);
+            break;
+        case Tab::Voice: {
+            DockBuilderDockWindow("Voice Settings", split(ImGuiDir_Right, 0.27f));
+            const ImGuiID lanes = split(ImGuiDir_Down, 0.27f);
+            DockBuilderDockWindow("Vocal Expression Lanes", lanes);
+            stack(main, {"Vocal Synth Editor (Yune)", "Melovio Voice Creator (.mvc)"});
+            break;
+        }
+        case Tab::Sound:
+            stack(main, {"Sound Designer", "Scenes"});
+            break;
+        case Tab::Mix: {
+            const ImGuiID right = split(ImGuiDir_Right, 0.38f);
+            stack(right, {"Effects", "Between Tracks"});
+            DockBuilderDockWindow("Mixer", main);
+            break;
+        }
+        case Tab::Master: {
+            const ImGuiID right = split(ImGuiDir_Right, 0.30f);
+            stack(right, {"Mastering", "Analysis", "Watermark"});
+            DockBuilderDockWindow("Real-Time Analyzers", split(ImGuiDir_Down, 0.29f));
+            DockBuilderDockWindow("Spectrogram & Waveform Editor", main);
+            break;
+        }
+        case Tab::Animate:
+            DockBuilderDockWindow("MASL Script Editor", split(ImGuiDir_Left, 0.42f));
+            DockBuilderDockWindow("MASL Live Viewport", main);
+            break;
+    }
+    DockBuilderFinish(space);
 }
 
 } // namespace melovio::app

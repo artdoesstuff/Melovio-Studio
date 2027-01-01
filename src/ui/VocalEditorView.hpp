@@ -1,9 +1,7 @@
 #pragma once
 
-#include "../engine/EngineBridge.hpp"
+#include "../app/Studio.hpp"
 #include "../engine/VocalRenderWorker.hpp"
-#include "../state/ProjectState.hpp"
-#include "../state/UndoStack.hpp"
 
 #include <cstdint>
 #include <string>
@@ -18,10 +16,7 @@ struct VocalEditorActions {
 
 class VocalEditorView {
 public:
-    VocalEditorView(melovio::state::Project& project,
-                    melovio::state::UndoStack& undo_stack,
-                    melovio::engine::EngineBridge& engine,
-                    melovio::engine::VocalRenderWorker& vocal_worker);
+    VocalEditorView(melovio::app::Studio& studio, melovio::engine::VocalRenderWorker& vocal_worker);
 
     VocalEditorActions render();
 
@@ -36,12 +31,32 @@ public:
     std::uint64_t activeVocalTrackId() const noexcept { return active_track_id_; }
 
 private:
+    using VocalData = melovio::state::VocalTrackData;
     melovio::state::Track* resolveActiveVocalTrack();
     void renderPianoRollPanel(melovio::state::Track& track, VocalEditorActions& actions);
     void renderBulkLyricModal(melovio::state::Track& track, VocalEditorActions& actions);
     void renderExpressionLanesPanel(melovio::state::Track& track);
     void renderInspectorPanel(melovio::state::Track& track, VocalEditorActions& actions);
+    void voiceChoice(melovio::state::Track& t, VocalEditorActions& actions);
+    void personaSettings(melovio::state::Track& t);
+    void voiceControls(melovio::state::Track& t);
+    void soundSettings(melovio::state::Track& t);
+    void ensembleSettings(melovio::state::Track& t);
+    void noteSettings(melovio::state::Track& t);
+    void styleFields(melovio::state::Track& t, std::vector<std::pair<std::string, float>>& fields, const char* id);
+    std::vector<std::string> personas(const VocalData& v) const;
+    /// A control for one value of the track: live while it is held, one undo step when it is let go.
+    template <typename T, typename Draw>
+    void knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw);
+    void slider(melovio::state::Track& t, const char* label, float& value, float lo = 0.0f, float hi = 1.0f, const char* format = "%.2f");
+    void check(melovio::state::Track& t, const char* label, bool VocalData::*field);
 
+    void startDrawing(const melovio::state::Track& t);
+    void finishDrawing(melovio::state::Track& t, const char* what);
+
+    bool drawing_ = false;
+    VocalData held_;                   ///< the track before the control that is being held
+    melovio::app::Studio& studio_;
     melovio::state::Project& project_;
     melovio::state::UndoStack& undo_stack_;
     melovio::engine::EngineBridge& engine_;
@@ -53,7 +68,7 @@ private:
     enum class Tool { SelectDraw = 0, PitchPencil, PitchEraser };
     Tool tool_ = Tool::SelectDraw;
     int snap_idx_ = 1; // 0=1/4, 1=1/8, 2=1/16, 3=Off
-    int active_expr_channel_ = 0; // 0..12 (Yune V3 Ch)
+    int active_expr_channel_ = 0; // index into kExprLaneNames
 
     double pixels_per_sec_ = 180.0;
     double scroll_sec_ = 0.0;

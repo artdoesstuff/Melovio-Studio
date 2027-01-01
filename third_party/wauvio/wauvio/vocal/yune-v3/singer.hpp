@@ -38,8 +38,8 @@ namespace wauvio {
                 Style&   style()                       { return n_.style; }
 
                 // V2: expression and automation. Names: volume, brightness, breathiness, tension, formant,
-                // mouth, growl, tremor, fry, air, register, plus "pitch" (semitones). Curve time = seconds
-                // from the note start.
+                // mouth, growl, tremor, fry, air, register, vib_depth, vib_rate (0 = unchanged, 1 = doubled, -1 = none), plus "pitch"
+                // (semitones). Curve time = seconds from the note start.
                 NoteRef& lane(const std::string& name, const Curve& c) {
                     if (name == "pitch") { n_.bend = curve_add(n_.bend, c); return *this; }
                     Ch ch; if (channel_from_name(name, ch)) n_.lanes.push_back({ ch, c });
@@ -68,6 +68,14 @@ namespace wauvio {
                     Curve c = make_ornament(name, n_.dur, depth);
                     if (!c.empty()) n_.bend = curve_add(n_.bend, c);
                     return *this;
+                }
+                // V3.7 expressive Japanese phrasing shortcuts
+                NoteRef& shakuri(float depth = 0.75f)       { apply_note_phrasing_preset(n_, "shakuri", depth); return *this; }
+                NoteRef& breathy_onset(float amount = 0.7f) { apply_note_phrasing_preset(n_, "breathy_onset", amount); return *this; }
+                NoteRef& glottal_catch(float amount = 0.75f){ apply_note_phrasing_preset(n_, "glottal_catch", amount); return *this; }
+                NoteRef& fall_off(float depth = 0.8f)       { apply_note_phrasing_preset(n_, "fall_off", depth); return *this; }
+                NoteRef& phrase_preset(const std::string& name, float amount = 1.f) {
+                    apply_note_phrasing_preset(n_, name, amount); return *this;
                 }
             private:
                 SynthNote& n_;
@@ -131,6 +139,31 @@ namespace wauvio {
                     // At default a=0.3: +-5.4 ms timing, +-2.7 cents pitch, +-1.5% length; at a=0.6: +-10.8 ms, +-5.4 cents, +-3%.
                     human_.on = true; human_.timing = 0.018 * a; human_.pitch = 0.09 * a; human_.length = 0.05 * a; human_.bias = 0.004 * a;
                     human_.entry = 0.15 * a; human_.tone = 0.6 * a; human_.pressure = 0.7 * a; human_.seed = take; seed_ = 0xA17E5u + take * 7919u; return *this;
+                }
+                // V3.6: native Japanese vocal elision (0 = V3.5 mora-by-mora, 0.55 = default singing, 0.85..1.0 = ultra-fluid).
+                Singer& elision(float amount = 0.55f) { style_.elision = clamp01(amount); return *this; }
+                // V3.7: phrase shaping, fast-passage clarity, fricative polish, vocal-body warmth, and phrasing presets.
+                Singer& phrase_shaping(float amount = 0.60f)   { style_.phrase_shaping   = clamp01(amount); return *this; }
+                Singer& fast_clarity(float amount = 0.65f)     { style_.fast_clarity     = clamp01(amount); return *this; }
+                Singer& fricative_polish(float amount = 0.65f) { style_.fricative_polish = clamp01(amount); return *this; }
+                Singer& body_warmth(float amount = 0.55f)      { style_.body_warmth      = clamp01(amount); return *this; }
+                // V3.8: lower-register character lock, seamless token bridging & glottal/formant micro-realism (each 0 = V3.7).
+                Singer& low_reg_identity(float amount = 0.65f) { style_.low_reg_identity = clamp01(amount); return *this; }
+                Singer& transition_glue(float amount = 0.60f)  { style_.transition_glue  = clamp01(amount); return *this; }
+                Singer& glottal_realism(float amount = 0.60f)  { style_.glottal_realism  = clamp01(amount); return *this; }
+                // V3.9: open-tract de-stuffing, glottal source realism, coarticulated bursts, head-mix bloom & micro-prosody (each 0 = V3.8).
+                Singer& open_tract(float amount = 0.65f)       { style_.open_tract       = clamp01(amount); return *this; }
+                Singer& source_realism(float amount = 0.60f)   { style_.source_realism   = clamp01(amount); return *this; }
+                Singer& coart_bursts(float amount = 0.65f)     { style_.coart_bursts     = clamp01(amount); return *this; }
+                Singer& head_bloom(float amount = 0.65f)       { style_.head_bloom       = clamp01(amount); return *this; }
+                Singer& micro_prosody(float amount = 0.60f)    { style_.micro_prosody    = clamp01(amount); return *this; }
+                // V3.10: takes the buzz off held notes by turning part of the sound above ~2.5 kHz into breath noise (0 = off, the default).
+                Singer& noise_blend(float amount = 0.70f)       { style_.noise_blend      = clamp01(amount); return *this; }
+                // Yune 3.11: breaths, softer phrase endings and a livelier voice, see realism.hpp. realism(Realism{}) turns it off again.
+                // It applies to every note of this Singer; set_profile() and set_voice() reset it.
+                Singer& realism(const Realism& r = Realism::tuned()) { voice_.realism = r; return *this; }
+                Singer& phrasing_preset(const std::string& name, float amount = 1.f) {
+                    apply_singer_phrasing_preset(style_, name, amount); return *this;
                 }
                 // V2: rule-based expression (vibrato shape, phrase-end, dynamics). Only fills fields left at defaults.
                 Singer& auto_expression(bool on = true, double phrase_gap = 0.30) { auto_.on = on; auto_.phrase_gap = phrase_gap; return *this; }
@@ -204,14 +237,27 @@ namespace wauvio {
                     n.start = start_sec; n.dur = seconds; n.midi = midi; n.vel = velocity; n.style = style_;
                     if (is_event_tag(lyric)) n.event = lyric;           // expanded at render time (see events.hpp)
                     else {
+                        const LyricShortcuts sc = extract_lyric_shortcuts(lyric);
                         ParseOptions po = popt_; std::vector<std::string> kn;
                         po.kanji_dictionary = &kanji_; po.kanji_notes = &kn;
-                        n.morae = parse_lyric(lyric, po);
+                        n.morae = parse_lyric(sc.clean, po);
                         for (const std::string& m : kn) kanji_issues_.push_back("note " + std::to_string(notes_.size() + 1) + " @" + std::to_string(start_sec).substr(0, 5) + "s: " + m);
+                        if (sc.shakuri)       apply_note_phrasing_preset(n, "shakuri", 1.f);
+                        if (sc.breathy_onset) apply_note_phrasing_preset(n, "breathy_onset", 1.f);
+                        if (sc.glottal_catch) apply_note_phrasing_preset(n, "glottal_catch", 1.f);
+                        if (sc.fall_off)      apply_note_phrasing_preset(n, "fall_off", 1.f);
                     }
                     notes_.push_back(std::move(n));
                     cursor_ = start_sec + seconds;
                     return NoteRef(notes_.back(), &profile_.personas);
+                }
+
+                // The same with morae that are already parsed, for callers that split one lyric over several notes. No morae
+                // at all = hold the previous vowel.
+                NoteRef note_at(double start_sec, int midi, double seconds, const std::vector<Mora>& morae, float velocity = 0.75f) {
+                    NoteRef r = note_at(start_sec, midi, seconds, std::string(), velocity);
+                    notes_.back().morae = morae;
+                    return r;
                 }
 
                 void clear() { notes_.clear(); kanji_issues_.clear(); cursor_ = 0.0; phrase_curve_.clear(); lanes_.clear(); }
@@ -220,7 +266,7 @@ namespace wauvio {
                 double cursor() const { return cursor_; }
                 double ticks_to_sec(int ticks) const { return static_cast<double>(ticks) / ppq_ * 60.0 / bpm_; }
 
-                // Debug/listening hook: when set (tests/wavtap.hpp), every finished render is passed to it.
+                // Debug/listening hook: when set, every finished render is passed to it. Set it before rendering from several threads.
                 using TapFn = std::function<void(const Buffer&, int)>;
                 static TapFn& render_tap() { static TapFn f; return f; }
 
@@ -257,6 +303,7 @@ namespace wauvio {
                         p.style = ns[i].style; p.bend = ns[i].bend; p.glide_from = ns[i].glide_from; p.index = static_cast<int>(i); p.vel = ns[i].vel;
                         p.connected = i > 0 && (ns[i].start - (ns[i - 1].start + ns[i - 1].dur)) < 0.012 && ns[i].start >= ns[i - 1].start;
                         p.followed_by_gap = (i + 1 >= ns.size()) || (ns[i + 1].start - p.end) > 0.03;
+                        add_vibrato_lanes(p, ns[i].lanes, lanes_, p.start);
                         pn.push_back(p);
                     }
                     const double total = end_time + 0.5;
@@ -291,20 +338,38 @@ namespace wauvio {
                 Singer doubled(uint32_t take, float natural_amount = 0.3f, double detune_cents = 0.0) const {
                     Singer c(*this);
                     c.natural(natural_amount, take);
-                    for (SynthNote& n : c.notes_) n.style.natural = natural_amount;
+                    auto hsym = [](uint32_t x) -> float {
+                        x = (x ^ 61u) ^ (x >> 16); x *= 9u; x ^= x >> 4; x *= 0x27d4eb2du; x ^= x >> 15;
+                        return (static_cast<float>(x & 0xFFFFu) / 32767.5f) - 1.f;
+                    };
+                    const float fs_off = 0.10f * hsym(take * 31u + 7u);
+                    const float br_off = 0.018f * hsym(take * 53u + 13u);
+                    const float po_off = 0.004f * hsym(take * 71u + 19u);
+                    for (SynthNote& n : c.notes_) {
+                        n.style.natural = natural_amount;
+                        const float gr = clamp01(n.style.glottal_realism);
+                        if (gr > 0.f) {
+                            n.style.formant_shift += fs_off * gr;
+                            n.style.breathiness = clamp01(n.style.breathiness + br_off * gr);
+                            n.style.portamento = std::max(0.01f, n.style.portamento + po_off * gr);
+                        }
+                    }
                     if (detune_cents != 0.0) c.phrase_curve_ = curve_add(c.phrase_curve_, Curve{ { 0.0, detune_cents / 100.0 }, { 1.0e5, detune_cents / 100.0 } });
                     return c;
                 }
 
                 StereoBuffer render_stereo(int sample_rate = 0) const {
                     Buffer m = render(sample_rate);
-                    return pan_mono(m, 0.0f, sample_rate > 0 ? sample_rate : global_config().sample_rate);
+                    StereoBuffer st = pan_mono(m, 0.0f, sample_rate > 0 ? sample_rate : global_config().sample_rate);
+                    st.sub_flags = static_cast<uint8_t>(st.sub_flags | SUB_VOCAL);
+                    merge_singers(st.singers, { make_singer_tag(profile_.id, VOCAL_GEN_V3) });
+                    return st;
                 }
 
                 void save(const std::string& path, int sample_rate = 0) const {
                     Buffer b = render(sample_rate);
                     normalize(b, 0.9f);
-                    save_wav(b, path, sample_rate);
+                    save_wav_tagged(b, path, SUB_VOCAL, { make_singer_tag(profile_.id, VOCAL_GEN_V3) }, sample_rate);
                 }
 
                 // Reads notes (and Lyric/Text meta events) from one track of a parsed MIDI
@@ -393,10 +458,11 @@ namespace wauvio {
                         if (ns[i].event.empty()) { out.push_back(std::move(ns[i])); continue; }
                         EventSpec sp;
                         if (!parse_event_tag(ns[i].event, sp)) continue;
-                        for (SynthNote& e : expand_event(ns[i], sp, seed_ ^ (static_cast<uint32_t>(i + 1) * 2654435761u))) out.push_back(std::move(e));
+                        for (SynthNote& e : expand_event(ns[i], sp, seed_ ^ (static_cast<uint32_t>(i + 1) * 2654435761u), &voice_)) out.push_back(std::move(e));
                     }
                     std::stable_sort(out.begin(), out.end(), [](const SynthNote& a, const SynthNote& b) { return a.start < b.start; });
                     apply_auto_expression(out, auto_, voice_);
+                    apply_phrase_shaping(out, auto_.phrase_gap);
                     for (SynthNote& n : out) {                       // grit: roughness that comes in only when pushed (velocity > 0.65)
                         if (n.kind == NoteKind::Normal && n.event.empty() && n.style.grit > 0.f && n.vel > 0.65f) {
                             const double push = std::min(1.0, (double(n.vel) - 0.65) / 0.30) * double(n.style.grit);
@@ -457,7 +523,10 @@ namespace wauvio {
                     if (!c.empty()) ref.bend(c);
                     Buffer m = s.render(sample_rate);
                     m.resize(static_cast<size_t>((n.duration + 0.4) * sample_rate), 0.f);
-                    return pan_mono(m, static_cast<float>(n.pan), sample_rate);
+                    StereoBuffer st = pan_mono(m, static_cast<float>(n.pan), sample_rate);
+                    st.sub_flags = static_cast<uint8_t>(st.sub_flags | SUB_VOCAL);
+                    merge_singers(st.singers, { make_singer_tag(s.profile().id, VOCAL_GEN_V3) });
+                    return st;
                 }
                 std::vector<wauvio::music::Articulation> supported_articulations() const override {
                     return { wauvio::music::Articulation::Sustain, wauvio::music::Articulation::Legato, wauvio::music::Articulation::Staccato,

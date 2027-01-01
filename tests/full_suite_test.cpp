@@ -15,7 +15,8 @@
 #include "state/ProjectState.hpp"
 #include "state/UndoStack.hpp"
 
-#include <melovio/format/mvc_resolver.hpp>
+#include "voice/VoicebankTools.hpp"
+
 #include <wauvio/melovio.hpp>
 #include <wauvio/midi.hpp>
 #include <wauvio/sfx.hpp>
@@ -222,7 +223,7 @@ int main() {
         melovio::dsp::sampleRemoveDcOffset(asset, 0u, asset.numFrames());
     }
 
-    // ---- PHASE 5: All 15 RT-Safe FX + Preview Playback + SFX Preset ----
+    // ---- PHASE 5: All RT-Safe FX + Preview Playback + SFX Preset ----
     {
         std::vector<melovio::state::FxSlotState> slots;
         for (int i = 0; i < static_cast<int>(melovio::state::FxType::Count); ++i) {
@@ -370,8 +371,8 @@ int main() {
             vt2.clips.push_back(vclip);
             p_all.tracks.push_back(vt2);
 
-            const auto mvp_doc = melovio::state::projectToMvp(p_all);
-            MELOVIO_CHECK(mvp_doc.embedded_assets.size() == 1u); // Deduplicated across ac1 & ac2!
+            const auto mvp_doc = melovio::state::projectToDocument(p_all);
+            MELOVIO_CHECK(mvp_doc.assets.size() == 1u); // Deduplicated across ac1 & ac2!
             MELOVIO_CHECK(melovio::state::saveProjectMvp(p_all, full_mvp.string(), &err));
 
             melovio::state::Project p_rel;
@@ -443,7 +444,11 @@ int main() {
         MELOVIO_CHECK(wauvio::vocal::v3::load_voicebank(mvc_path.string(), prof, &err));
         MELOVIO_CHECK(prof.display == "Yune Bright");
 
-        auto rendered_from_mvp = wauvio::melovio::render_mvp_file(mvp_path.string(), 44100);
+        melovio::state::Project ours;
+        MELOVIO_CHECK(melovio::state::loadProjectMvp(ours, mvp_path.string(), 44100u, &err));
+        const fs::path for_wauvio = tmp_dir / "for_wauvio.mvp";
+        MELOVIO_CHECK(melovio::state::exportWauvioMvp(ours, for_wauvio.string(), nullptr, &err));
+        auto rendered_from_mvp = wauvio::melovio::render_mvp_file(for_wauvio.string(), 44100);
         MELOVIO_CHECK(rendered_from_mvp.L.size() > 5000u);
 
         const fs::path wauvio_exp_mvp = tmp_dir / "from_wauvio.mvp";
@@ -502,8 +507,8 @@ int main() {
         lean_proj.tracks.push_back(at);
 
         const fs::path lean_mvp = tmp_dir / "lean_v3.mvp";
-        const auto lean_doc = melovio::state::projectToMvp(lean_proj);
-        MELOVIO_CHECK(lean_doc.embedded_assets.empty());
+        const auto lean_doc = melovio::state::projectToDocument(lean_proj);
+        MELOVIO_CHECK(lean_doc.assets.empty());
         std::string err;
         MELOVIO_CHECK(melovio::state::saveProjectMvp(lean_proj, lean_mvp.string(), &err));
         const auto mvp_bytes = fs::file_size(lean_mvp);

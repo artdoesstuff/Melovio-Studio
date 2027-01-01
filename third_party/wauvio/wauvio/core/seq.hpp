@@ -4,11 +4,13 @@
 #include "osc.hpp"
 #include "env.hpp"
 #include "filter.hpp"
+#include "fx_effect.hpp"
+#include "theory.hpp"
 
 namespace wauvio {
     namespace seq {
         // =============================================================================
-        //  §25  NOTE / INSTRUMENT / TRACK  (unchanged from v1, stereo-aware)
+        //  §25  NOTE / INSTRUMENT / TRACK  (stereo-aware, unified with wauvio::music)
         // =============================================================================
 
         struct Note {
@@ -17,6 +19,12 @@ namespace wauvio {
             double amplitude = 0.8;
             Note() = default;
             Note(double f, double d, double a = 0.8) : frequency(f), duration(d), amplitude(a) {}
+
+            static Note from_midi(int midi_note, double duration, double amplitude = 0.8) noexcept {
+                return midi_note < 0 ? Note(0.0, duration, 0.0)
+                                     : Note(wauvio::theory::midi_to_freq(midi_note), duration, amplitude);
+            }
+            bool is_rest() const noexcept { return frequency < 1.0; }
         };
 
         struct Instrument {
@@ -51,8 +59,13 @@ namespace wauvio {
             Track& add(double f, double d, double a = 0.8) {
                 notes_.push_back({f, d, a}); return *this;
             }
+            Track& add_midi(int midi_note, double d, double a = 0.8) {
+                notes_.push_back(Note::from_midi(midi_note, d, a)); return *this;
+            }
             Track& rest(double d) { notes_.push_back({0.0, d}); return *this; }
             Track& add(const Note& n) { notes_.push_back(n); return *this; }
+
+            const std::vector<Note>& notes() const noexcept { return notes_; }
 
             double total_duration() const {
                 double t = 0.0; for (auto& n : notes_) t += n.duration; return t;
@@ -173,18 +186,33 @@ namespace wauvio {
                 schedule(std::move(buf), cursor_, gain);
             }
 
+            /// Optional unified master FX chain run at the end of mix_stereo() / mix().
+            wauvio::fx::Chain& master_fx() {
+                if (!master_fx_) master_fx_ = std::make_shared<wauvio::fx::Chain>();
+                return *master_fx_;
+            }
+            template <class E, class... A>
+            E& add_master_fx(A&&... a) { return master_fx().template add<E>(std::forward<A>(a)...); }
+
             /// Mix all scheduled content into a stereo output.
             StereoBuffer mix_stereo() const {
-                double total = 0.0;
-                for (auto& s : mono_slots_)
-                    total = std::max(total, s.onset + (double)s.buf.size() / sample_rate);
-                for (auto& s : stereo_slots_)
-                    total = std::max(total, s.onset + (double)s.buf.size() / sample_rate);
+                const auto offset_of = [this](double onset) {
+                    return static_cast<size_t>(std::llround(std::max(0.0, onset) * sample_rate));
+                };
+                size_t total = 0;
+                for (auto& s : mono_slots_)   total = std::max(total, offset_of(s.onset) + s.buf.size());
+                for (auto& s : stereo_slots_) total = std::max(total, offset_of(s.onset) + s.buf.size());
 
-                StereoBuffer out(static_cast<size_t>(total * sample_rate), 0.0f);
+                StereoBuffer out(total, 0.0f);
+                WatermarkMix marks;
 
                 for (auto& s : mono_slots_) {
-                    const size_t off = static_cast<size_t>(s.onset * sample_rate);
+                    if (!s.buf.empty()) {
+                        out.provenance = static_cast<uint8_t>(out.provenance | PROVENANCE_USER);
+                        marks.any = true;
+                        marks.all = false;   // a mono Buffer carries no watermark flag
+                    }
+                    const size_t off = offset_of(s.onset);
                     for (size_t i = 0; i < s.buf.size() && off+i < out.size(); ++i) {
                         const float v = s.buf[i] * s.gain;
                         out.L[off+i] += v;
@@ -192,11 +220,22 @@ namespace wauvio {
                     }
                 }
                 for (auto& s : stereo_slots_) {
-                    const size_t off = static_cast<size_t>(s.onset * sample_rate);
+                    if (!s.buf.empty() || s.buf.provenance != PROVENANCE_NONE) {
+                        const uint8_t sp = (s.buf.provenance != PROVENANCE_NONE) ? s.buf.provenance : PROVENANCE_USER;
+                        out.provenance = static_cast<uint8_t>(out.provenance | sp);
+                        marks.add(s.buf);
+                        out.sub_flags   = static_cast<uint8_t>(out.sub_flags | s.buf.sub_flags);
+                        merge_singers(out.singers, s.buf.singers);
+                    }
+                    const size_t off = offset_of(s.onset);
                     for (size_t i = 0; i < s.buf.size() && off+i < out.size(); ++i) {
                         out.L[off+i] += s.buf.L[i] * s.gain;
                         out.R[off+i] += s.buf.R[i] * s.gain;
                     }
+                }
+                out.watermarked = marks.marked();
+                if (master_fx_ && !master_fx_->empty()) {
+                    master_fx_->process(out, sample_rate, true);
                 }
                 return out;
             }
@@ -215,6 +254,10 @@ namespace wauvio {
             std::vector<MonoSlot>   mono_slots_;
             std::vector<StereoSlot> stereo_slots_;
             double cursor_ = 0.0;
+            std::shared_ptr<wauvio::fx::Chain> master_fx_;
         };
     }
+
+    // Unified top-level timeline bus alias
+    using MasterBus = seq::MasterBus;
 }

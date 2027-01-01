@@ -1,0 +1,10 @@
+name "Robot"
+id robot
+emoji 🤖
+category scifi
+behavior evolving
+description "Beep boop."
+tags emoji, scifi
+extends computer_beeps
+param duration 1
+room size=7 t60=0.4 mix=0.14 damp=0.4

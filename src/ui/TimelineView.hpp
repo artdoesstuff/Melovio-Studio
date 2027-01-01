@@ -1,9 +1,6 @@
 #pragma once
 
-#include "../dsp/PeakCacheWorker.hpp"
-#include "../engine/EngineBridge.hpp"
-#include "../state/ProjectState.hpp"
-#include "../state/UndoStack.hpp"
+#include "../app/Studio.hpp"
 
 #include <cstdint>
 #include <string>
@@ -29,10 +26,7 @@ struct TimelineActions {
 
 class TimelineView {
 public:
-    TimelineView(melovio::state::Project& project,
-                 melovio::state::UndoStack& undo_stack,
-                 melovio::engine::EngineBridge& engine,
-                 melovio::dsp::PeakCacheWorker& peak_worker);
+    explicit TimelineView(melovio::app::Studio& studio);
 
     TimelineActions render();
 
@@ -52,6 +46,7 @@ private:
     double snapTime(double sec, double bpm, int sig_num, int sig_den) const noexcept;
     double secondsPerBeat(double bpm, int sig_den) const noexcept;
 
+    melovio::app::Studio& studio_;
     melovio::state::Project& project_;
     melovio::state::UndoStack& undo_stack_;
     melovio::engine::EngineBridge& engine_;

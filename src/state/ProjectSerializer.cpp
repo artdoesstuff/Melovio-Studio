@@ -12,439 +12,573 @@
 namespace melovio::state {
 
 namespace {
-melovio::format::MvpFxSlot toMvpFx(const FxSlotState& s) {
-    melovio::format::MvpFxSlot m;
-    m.type = static_cast<std::uint8_t>(s.type);
-    m.bypass = s.bypass;
-    m.params = s.params;
-    m.extra_path = s.extra_path;
-    return m;
-}
 
-FxSlotState fromMvpFx(const melovio::format::MvpFxSlot& m, std::uint64_t id) {
-    FxSlotState s;
-    s.id = id;
-    s.type = (m.type < static_cast<std::uint8_t>(FxType::Count))
-        ? static_cast<FxType>(m.type)
-        : FxType::Utility;
-    s.bypass = m.bypass;
-    s.params = m.params;
-    s.extra_path = m.extra_path;
-    return s;
-}
+namespace format = melovio::format;
+namespace doc_ns = melovio::project;
 
 std::vector<std::int16_t> floatToPcm16(const std::vector<float>& src) {
     std::vector<std::int16_t> out(src.size());
     for (std::size_t i = 0u; i < src.size(); ++i) {
         const float v = std::isfinite(src[i]) ? src[i] : 0.0f;
-        const float clamped = std::clamp(v, -1.0f, 1.0f);
-        out[i] = static_cast<std::int16_t>(std::lrintf(clamped * 32767.0f));
+        out[i] = static_cast<std::int16_t>(std::lrintf(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
     }
     return out;
 }
 
 std::vector<float> pcm16ToFloat(const std::vector<std::int16_t>& src) {
     std::vector<float> out(src.size());
-    constexpr float kScale = 1.0f / 32767.0f;
-    for (std::size_t i = 0u; i < src.size(); ++i) {
-        out[i] = static_cast<float>(src[i]) * kScale;
-    }
+    for (std::size_t i = 0u; i < src.size(); ++i) out[i] = static_cast<float>(src[i]) * (1.0f / 32767.0f);
     return out;
 }
+
+float finite(float v, float lo, float hi, float fallback) { return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback; }
+double finite(double v, double lo, double hi, double fallback) { return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback; }
+
+format::MvpClip clipToFile(const Clip& c) {
+    format::MvpClip m;
+    m.name = c.name;
+    m.start_sec = c.start_sec;
+    m.duration_sec = c.duration_sec;
+    m.source_offset_sec = c.source_offset_sec;
+    m.fade_in_sec = c.fade_in_sec;
+    m.fade_out_sec = c.fade_out_sec;
+    m.gain = c.gain;
+    return m;
+}
+
+Clip clipFromFile(const format::MvpClip& m, std::uint64_t id) {
+    Clip c;
+    c.id = id;
+    c.name = m.name;
+    c.start_sec = finite(m.start_sec, 0.0, 1e6, 0.0);
+    c.duration_sec = finite(m.duration_sec, 0.001, 1e6, 0.01);
+    c.source_offset_sec = finite(m.source_offset_sec, 0.0, 1e6, 0.0);
+    c.fade_in_sec = finite(m.fade_in_sec, 0.0, 1e6, 0.0);
+    c.fade_out_sec = finite(m.fade_out_sec, 0.0, 1e6, 0.0);
+    c.gain = finite(m.gain, 0.0f, 4.0f, 1.0f);
+    return c;
+}
+
+/// True when a clip's audio is not (or no longer) what its file on disk holds.
+bool needsEmbedding(const AudioAsset& a) {
+    std::error_code ec;
+    const bool on_disk = !a.source_path.empty() && std::filesystem::exists(a.source_path, ec);
+    return !a.left.empty() && (!on_disk || a.modified_in_memory);
+}
+
+// ---- Older layouts -> today's ----------------------------------------------------------------------------------------
+
+FxSlotState fxFromFile(const format::MvpFxSlot& m) {
+    FxSlotState s;
+    s.type = (m.type < static_cast<std::uint8_t>(FxType::Count)) ? static_cast<FxType>(m.type) : FxType::Utility;
+    s.bypass = m.bypass;
+    s.extra_path = m.extra_path;
+    std::copy(m.params.begin(), m.params.end(), s.params.begin());
+    if (s.type == FxType::EQ)   // these knobs are new
+        for (std::size_t i = 6u; i < 9u; ++i) s.params[i] = fxInfo(FxType::EQ).params[i].def;
+    return s;
+}
+
+MasterData masterFromFile(const format::MvpMasterSettings& m) {
+    return {m.enabled, m.preset, m.target_lufs, m.ceiling_dbtp, m.glue, m.saturation, m.width, m.tilt_db, m.bass_mono};
+}
+
+/// The fields that every older vocal note and track have in common.
+template <typename Note>
+VocalNoteData noteFromFile(const Note& n) {
+    VocalNoteData d;
+    d.start_sec = n.start_sec;
+    d.duration_sec = n.duration_sec;
+    d.midi_note = n.midi_note;
+    d.lyric = n.lyric;
+    d.velocity = n.velocity;
+    d.ornament = n.ornament;
+    d.ornament_depth = n.ornament_depth;
+    d.vibrato_depth = n.vibrato_depth;
+    d.vibrato_rate = n.vibrato_rate;
+    d.vibrato_delay = n.vibrato_delay;
+    d.vibrato_fade = n.vibrato_fade;
+    d.portamento = n.portamento;
+    d.speech_mode = n.speech_mode;
+    d.speech_kind = n.speech_kind;
+    d.speech_accent = n.speech_accent;
+    d.pitch_bend = n.pitch_bend;
+    return d;
+}
+
+template <typename Vocal>
+VocalTrackData vocalFromFile(const Vocal& v) {
+    VocalTrackData d;
+    d.vocal_generation = v.vocal_generation;
+    d.voice_id = v.voice_id;
+    d.external_voicebank_path = v.external_voicebank_path;
+    d.persona_name = v.persona_name;
+    d.persona_amount = v.persona_amount;
+    d.natural_amount = v.natural_amount;
+    d.auto_expression = v.auto_expression;
+    d.humanize_on = v.humanize_on;
+    d.vocal_fx_preset = v.vocal_fx_preset;
+    d.mic_proximity = v.mic_proximity;
+    d.mic_air = v.mic_air;
+    d.mic_de_ess = v.mic_de_ess;
+    d.mic_mouth_noise = v.mic_mouth_noise;
+    d.ensemble_doubles = v.ensemble_doubles;
+    d.ensemble_harmony_semitones = v.ensemble_harmony_semitones;
+    d.ensemble_harmony_gain = v.ensemble_harmony_gain;
+    d.phrase_pitch_curve = v.phrase_pitch_curve;
+    std::copy(v.expr_lanes.begin(), v.expr_lanes.end(), d.expr_lanes.begin());
+    d.notes.reserve(v.notes.size());
+    for (const auto& n : v.notes) d.notes.push_back(noteFromFile(n));
+    return d;
+}
+
+/// The fields that every older document has in common, tracks included; vocal and asset details differ and come after.
+template <typename Doc>
+doc_ns::Document documentFromFile(const Doc& in) {
+    doc_ns::Document d;
+    d.name = in.name;
+    d.bpm = in.bpm;
+    d.time_sig_num = in.time_sig_num;
+    d.time_sig_den = in.time_sig_den;
+    d.sample_rate = static_cast<std::uint32_t>(in.sample_rate);
+    d.master_gain = in.master_gain;
+    d.mastering = masterFromFile(in.master_settings);
+    for (const auto& fx : in.master_fx_chain) d.master_fx_chain.push_back(fxFromFile(fx));
+    for (const auto& t : in.tracks) {
+        doc_ns::Track o;
+        o.name = t.name;
+        o.type = (t.type <= 2u) ? static_cast<TrackType>(t.type) : TrackType::Audio;
+        o.color = t.color;
+        o.gain = t.gain;
+        o.pan = t.pan;
+        o.mute = t.mute;
+        o.solo = t.solo;
+        o.record_arm = t.record_arm;
+        o.send_reverb = t.send_reverb;
+        o.send_delay = t.send_delay;
+        o.clips = t.clips;
+        for (const auto& fx : t.fx_chain) o.fx_chain.push_back(fxFromFile(fx));
+        o.vocal = vocalFromFile(t.vocal);
+        o.midi.instrument_name = t.midi.instrument_name;
+        o.midi.sf2_path = t.midi.sf2_path;
+        o.midi.sf2_bank = t.midi.sf2_bank;
+        o.midi.sf2_program = t.midi.sf2_program;
+        o.midi.source = t.midi.sf2_path.empty() ? MidiSource::Named : MidiSource::SoundFont;
+        for (const auto& n : t.midi.notes) {
+            MidiNoteData k;
+            k.start_sec = n.start_sec;
+            k.duration_sec = n.duration_sec;
+            k.midi_note = n.midi_note;
+            k.velocity = n.velocity;
+            o.midi.notes.push_back(std::move(k));
+        }
+        d.tracks.push_back(std::move(o));
+    }
+    return d;
+}
+
+doc_ns::Document fromStudioV3(const doc_ns::studio_v3::Document& in) {
+    doc_ns::Document d = documentFromFile(in);
+    d.masl = {in.masl.script_path, in.masl.enabled, in.masl.time_offset_sec, in.masl.preview_width, in.masl.preview_height};
+    for (const auto& a : in.embedded_assets) {
+        doc_ns::Asset o;
+        o.display_name = a.display_name;
+        o.source_path = a.source_path;
+        o.sample_rate = a.sample_rate;
+        o.is_edited = a.is_edited;
+        o.left = a.left_pcm16.empty() ? floatToPcm16(a.left) : a.left_pcm16;
+        o.right = a.right_pcm16.empty() ? floatToPcm16(a.right) : a.right_pcm16;
+        d.assets.push_back(std::move(o));
+    }
+    return d;
+}
+
+doc_ns::Document fromWauvio(const format::MvpDocument& in) {
+    doc_ns::Document d = documentFromFile(in);
+    for (const auto& a : in.embedded_assets) {
+        doc_ns::Asset o;
+        o.display_name = a.display_name;
+        o.source_path = a.source_path;
+        o.sample_rate = a.sample_rate;
+        o.is_edited = true;   // keep the audio in the project: the path is one from Wauvio's side
+        o.left = floatToPcm16(a.left);
+        o.right = floatToPcm16(a.right);
+        d.assets.push_back(std::move(o));
+    }
+    for (std::size_t i = 0u; i < in.tracks.size(); ++i) {
+        const auto& v = in.tracks[i].vocal;
+        auto& o = d.tracks[i].vocal;
+        o.controls_custom = true;   // Wauvio always applies the values in the file
+        o.controls = {v.elision, v.phrase_shaping, v.fast_clarity, v.fricative_polish, v.body_warmth, v.low_reg_identity,
+                      v.transition_glue, v.glottal_realism, v.open_tract, v.source_realism, v.coart_bursts, v.head_bloom,
+                      v.micro_prosody};
+        o.phrasing_preset = v.phrasing_preset;
+        o.phrasing_amount = v.phrasing_amount;
+        for (std::size_t k = 0u; k < v.notes.size(); ++k) {
+            o.notes[k].phrasing_preset = v.notes[k].phrasing_preset;
+            o.notes[k].phrasing_amount = v.notes[k].phrasing_amount;
+        }
+    }
+    return d;
+}
+
+cask::Result<doc_ns::Document> loadDocument(const std::string& path, bool& converted) {
+    converted = false;
+    auto now = cask::try_load<doc_ns::Document>(path);
+    if (now.ok()) return now;
+    converted = true;
+    if (auto old = cask::try_load<doc_ns::studio_v3::Document>(path); old.ok())
+        return cask::Result<doc_ns::Document>::success(fromStudioV3(old.value()));
+    if (auto w = format::loadMvpDocument(path); w.ok())
+        return cask::Result<doc_ns::Document>::success(fromWauvio(w.value()));
+    return now;
+}
+
 } // namespace
 
-melovio::format::MvpDocument projectToMvp(const Project& project) {
-    melovio::format::MvpDocument doc;
-    doc.schema_version = 3u;
-    doc.name = project.name;
-    doc.bpm = project.bpm;
-    doc.time_sig_num = project.time_sig_num;
-    doc.time_sig_den = project.time_sig_den;
-    doc.sample_rate = project.sample_rate;
-    doc.master_gain = project.master_gain;
+doc_ns::Document projectToDocument(const Project& project) {
+    doc_ns::Document d;
+    d.name = project.name;
+    d.bpm = project.bpm;
+    d.time_sig_num = project.time_sig_num;
+    d.time_sig_den = project.time_sig_den;
+    d.sample_rate = project.sample_rate;
+    d.master_gain = project.master_gain;
+    d.smart_duck = project.smart_duck;
+    d.master_fx_chain = project.master_fx_chain;
+    d.mastering = project.mastering;
+    d.score_text = project.score_text;
+    d.score_dir = project.score_dir;
+    d.masl = project.masl;
 
-    // Persist linked MASL animation script metadata (never embedding animation frames)
-    doc.masl.script_path = project.masl.script_path;
-    doc.masl.enabled = project.masl.enabled;
-    doc.masl.time_offset_sec = project.masl.time_offset_sec;
-    doc.masl.preview_width = project.masl.preview_width;
-    doc.masl.preview_height = project.masl.preview_height;
+    const auto trackIndex = [&](std::uint64_t id) -> std::int32_t {
+        for (std::size_t i = 0u; i < project.tracks.size(); ++i)
+            if (id != 0u && project.tracks[i].id == id) return static_cast<std::int32_t>(i);
+        return -1;
+    };
 
-    for (const auto& fx : project.master_fx_chain) {
-        doc.master_fx_chain.push_back(toMvpFx(fx));
-    }
-
-    // Deduplicate embedded audio assets; ONLY embed generated (no source_path) or destructively edited audio!
-    // Unmodified file-backed audio clips store only their path reference to prevent 100+ MB .mvp bloat.
-    std::unordered_map<std::uint64_t, std::int32_t> asset_to_embedded_idx;
-
+    // Audio goes in once however many clips use it, and only when no file on disk has it, so projects stay small.
+    std::unordered_map<std::uint64_t, std::int32_t> embedded;
     for (const auto& t : project.tracks) {
-        melovio::format::MvpTrack mt;
-        mt.name = t.name;
-        mt.type = static_cast<std::uint8_t>(t.type);
-        mt.color = t.color;
-        mt.gain = t.gain;
-        mt.pan = t.pan;
-        mt.mute = t.mute;
-        mt.solo = t.solo;
-        mt.record_arm = t.record_arm;
-        mt.send_reverb = t.send_reverb;
-        mt.send_delay = t.send_delay;
-
-        for (const auto& fx : t.fx_chain) mt.fx_chain.push_back(toMvpFx(fx));
-
-        if (t.type == TrackType::Audio) {
-            for (const auto& c : t.clips) {
-                melovio::format::MvpClip mc;
-                mc.name = c.name;
-                if (auto a = project.findAsset(c.asset_id)) {
-                    mc.audio_path = a->source_path;
-                    std::error_code ec;
-                    const bool has_disk_file = !a->source_path.empty() && std::filesystem::exists(a->source_path, ec);
-                    const bool needs_embed = (!a->left.empty()) && (!has_disk_file || a->modified_in_memory);
-                    if (needs_embed) {
-                        auto it = asset_to_embedded_idx.find(a->id);
-                        if (it != asset_to_embedded_idx.end()) {
-                            mc.embedded_asset_index = it->second;
-                        } else {
-                            const auto idx = static_cast<std::int32_t>(doc.embedded_assets.size());
-                            melovio::format::MvpEmbeddedAsset ea;
-                            ea.display_name = a->display_name;
-                            ea.source_path = a->source_path;
-                            ea.sample_rate = a->sample_rate;
-                            ea.is_edited = a->modified_in_memory;
-                            ea.left_pcm16 = floatToPcm16(a->left);
-                            if (a->right.size() == a->left.size() && a->right != a->left) {
-                                ea.right_pcm16 = floatToPcm16(a->right);
-                            }
-                            doc.embedded_assets.push_back(std::move(ea));
-                            asset_to_embedded_idx[a->id] = idx;
-                            mc.embedded_asset_index = idx;
-                        }
+        doc_ns::Track o;
+        o.name = t.name;
+        o.type = t.type;
+        o.color = t.color;
+        o.gain = t.gain;
+        o.pan = t.pan;
+        o.mute = t.mute;
+        o.solo = t.solo;
+        o.record_arm = t.record_arm;
+        o.in_front = t.in_front;
+        o.send_reverb = t.send_reverb;
+        o.send_delay = t.send_delay;
+        o.fx_chain = t.fx_chain;
+        o.vocoder_voice = trackIndex(t.vocoder.voice_track);
+        o.vocoder = t.vocoder;
+        o.sidechain_key = trackIndex(t.sidechain.key_track);
+        o.sidechain = t.sidechain;
+        o.vocal = t.vocal;
+        o.midi = t.midi;
+        for (const auto& c : t.clips) {
+            auto mc = clipToFile(c);
+            // Vocal and MIDI tracks only keep where their clips are: the audio is rendered again after loading.
+            const auto a = (t.type == TrackType::Audio) ? project.findAsset(c.asset_id) : nullptr;
+            if (a) {
+                mc.audio_path = a->source_path;
+                if (needsEmbedding(*a)) {
+                    const auto [it, fresh] = embedded.try_emplace(a->id, static_cast<std::int32_t>(d.assets.size()));
+                    if (fresh) {
+                        doc_ns::Asset e;
+                        e.display_name = a->display_name;
+                        e.source_path = a->source_path;
+                        e.sample_rate = a->sample_rate;
+                        e.is_edited = a->modified_in_memory;
+                        e.provenance = a->provenance;
+                        e.sub_flags = a->sub_flags;
+                        e.watermarked = a->watermarked;
+                        for (const auto& s : a->singers) e.singers.push_back({s.id, s.gen});
+                        e.left = floatToPcm16(a->left);
+                        if (a->right.size() == a->left.size() && a->right != a->left) e.right = floatToPcm16(a->right);
+                        d.assets.push_back(std::move(e));
                     }
+                    mc.embedded_asset_index = it->second;
                 }
-                mc.start_sec = c.start_sec;
-                mc.duration_sec = c.duration_sec;
-                mc.source_offset_sec = c.source_offset_sec;
-                mc.fade_in_sec = c.fade_in_sec;
-                mc.fade_out_sec = c.fade_out_sec;
-                mc.gain = c.gain;
-                mt.clips.push_back(std::move(mc));
             }
-        } else {
-            // Persist clip placement metadata (start_sec, fades, gain) for VocalSynth & MIDI tracks
-            // without embedding synthesized PCM (re-synthesized on load, preserving timeline position).
-            for (const auto& c : t.clips) {
-                melovio::format::MvpClip mc;
-                mc.name = c.name;
-                mc.embedded_asset_index = -1;
-                mc.start_sec = c.start_sec;
-                mc.duration_sec = c.duration_sec;
-                mc.source_offset_sec = c.source_offset_sec;
-                mc.fade_in_sec = c.fade_in_sec;
-                mc.fade_out_sec = c.fade_out_sec;
-                mc.gain = c.gain;
-                mt.clips.push_back(std::move(mc));
-            }
+            o.clips.push_back(std::move(mc));
         }
-
-        // Vocal data (all generations V1/V2/V3 + notes + curves + expression lanes)
-        mt.vocal.vocal_generation = t.vocal.vocal_generation;
-        mt.vocal.voice_id = t.vocal.voice_id;
-        mt.vocal.external_voicebank_path = t.vocal.external_voicebank_path;
-        mt.vocal.persona_name = t.vocal.persona_name;
-        mt.vocal.persona_amount = t.vocal.persona_amount;
-        mt.vocal.natural_amount = t.vocal.natural_amount;
-        mt.vocal.auto_expression = t.vocal.auto_expression;
-        mt.vocal.humanize_on = t.vocal.humanize_on;
-        mt.vocal.vocal_fx_preset = t.vocal.vocal_fx_preset;
-        mt.vocal.mic_proximity = t.vocal.mic_proximity;
-        mt.vocal.mic_air = t.vocal.mic_air;
-        mt.vocal.mic_de_ess = t.vocal.mic_de_ess;
-        mt.vocal.mic_mouth_noise = t.vocal.mic_mouth_noise;
-        mt.vocal.ensemble_doubles = t.vocal.ensemble_doubles;
-        mt.vocal.ensemble_harmony_semitones = t.vocal.ensemble_harmony_semitones;
-        mt.vocal.ensemble_harmony_gain = t.vocal.ensemble_harmony_gain;
-        mt.vocal.phrase_pitch_curve = t.vocal.phrase_pitch_curve;
-        mt.vocal.expr_lanes = t.vocal.expr_lanes;
-        mt.vocal.notes.reserve(t.vocal.notes.size());
-        for (const auto& n : t.vocal.notes) {
-            melovio::format::MvpVocalNote mn;
-            mn.start_sec = n.start_sec;
-            mn.duration_sec = n.duration_sec;
-            mn.midi_note = n.midi_note;
-            mn.lyric = n.lyric;
-            mn.velocity = n.velocity;
-            mn.ornament = n.ornament;
-            mn.ornament_depth = n.ornament_depth;
-            mn.vibrato_depth = n.vibrato_depth;
-            mn.vibrato_rate = n.vibrato_rate;
-            mn.vibrato_delay = n.vibrato_delay;
-            mn.vibrato_fade = n.vibrato_fade;
-            mn.portamento = n.portamento;
-            mn.speech_mode = n.speech_mode;
-            mn.speech_kind = n.speech_kind;
-            mn.speech_accent = n.speech_accent;
-            mn.pitch_bend = n.pitch_bend;
-            mt.vocal.notes.push_back(std::move(mn));
-        }
-
-        // MIDI track data
-        mt.midi.instrument_name = t.midi.instrument_name;
-        mt.midi.sf2_path = t.midi.sf2_path;
-        mt.midi.sf2_bank = t.midi.sf2_bank;
-        mt.midi.sf2_program = t.midi.sf2_program;
-        mt.midi.notes.reserve(t.midi.notes.size());
-        for (const auto& n : t.midi.notes) {
-            melovio::format::MvpMidiNote mn;
-            mn.start_sec = n.start_sec;
-            mn.duration_sec = n.duration_sec;
-            mn.midi_note = n.midi_note;
-            mn.velocity = n.velocity;
-            mt.midi.notes.push_back(mn);
-        }
-
-        doc.tracks.push_back(std::move(mt));
+        d.tracks.push_back(std::move(o));
     }
-
-    return doc;
+    return d;
 }
 
 bool saveProjectMvp(const Project& project, const std::string& path, std::string* err) {
-    const auto doc = projectToMvp(project);
-    auto r = melovio::format::saveMvpDocument(path, doc);
-    if (!r.ok()) {
-        if (err) *err = r.error();
-        return false;
-    }
-    return true;
+    const auto d = projectToDocument(project);
+    // Audio hardly gets smaller with LZ77, and trying takes long and much memory.
+    const auto r = cask::try_save(path, d, cask::SaveOptions{d.assets.empty(), false});
+    if (!r.ok() && err) *err = r.error();
+    return r.ok();
 }
 
-bool loadProjectMvp(Project& project, const std::string& path, std::uint32_t sample_rate, std::string* err) {
-    auto r = melovio::format::loadMvpDocument(path);
+bool loadProjectMvp(Project& project, const std::string& path, std::uint32_t sample_rate, std::string* err, bool* converted) {
+    bool other_format = false;
+    auto r = loadDocument(path, other_format);
+    if (converted) *converted = other_format;
     if (!r.ok()) {
         if (err) *err = r.error();
         return false;
     }
-    const auto& doc = r.value();
+    doc_ns::Document d = r.value();
 
     Project loaded;
-    loaded.name = doc.name;
-    loaded.bpm = std::isfinite(doc.bpm) ? std::clamp(doc.bpm, 20.0, 999.0) : 120.0;
-    loaded.time_sig_num = std::clamp(doc.time_sig_num, 1, 32);
-    loaded.time_sig_den = (doc.time_sig_den == 2 || doc.time_sig_den == 4 ||
-                           doc.time_sig_den == 8 || doc.time_sig_den == 16)
-        ? doc.time_sig_den : 4;
-    loaded.sample_rate = (sample_rate > 0u) ? sample_rate : ((doc.sample_rate > 0u) ? doc.sample_rate : 48000u);
-    loaded.master_gain = std::isfinite(doc.master_gain) ? std::clamp(doc.master_gain, 0.0f, 2.0f) : 0.85f;
+    loaded.name = d.name;
+    loaded.bpm = finite(d.bpm, 20.0, 999.0, 120.0);
+    loaded.time_sig_num = std::clamp(d.time_sig_num, 1, 32);
+    loaded.time_sig_den = (d.time_sig_den == 2 || d.time_sig_den == 8 || d.time_sig_den == 16) ? d.time_sig_den : 4;
+    loaded.sample_rate = (sample_rate > 0u) ? sample_rate : ((d.sample_rate > 0u) ? d.sample_rate : 48000u);
+    loaded.master_gain = finite(d.master_gain, 0.0f, 2.0f, 0.85f);
+    loaded.smart_duck = finite(d.smart_duck, 0.0f, 1.0f, 0.0f);
+    loaded.mastering = d.mastering;
+    loaded.score_text = d.score_text;
+    loaded.score_dir = d.score_dir;
+    loaded.masl = d.masl;
+    if (!std::isfinite(loaded.masl.time_offset_sec)) loaded.masl.time_offset_sec = 0.0;
+    if (loaded.masl.preview_width <= 0) loaded.masl.preview_width = 1280;
+    if (loaded.masl.preview_height <= 0) loaded.masl.preview_height = 720;
 
-    loaded.masl.script_path = doc.masl.script_path;
-    loaded.masl.enabled = doc.masl.enabled;
-    loaded.masl.time_offset_sec = std::isfinite(doc.masl.time_offset_sec) ? doc.masl.time_offset_sec : 0.0;
-    loaded.masl.preview_width = (doc.masl.preview_width > 0) ? doc.masl.preview_width : 1280;
-    loaded.masl.preview_height = (doc.masl.preview_height > 0) ? doc.masl.preview_height : 720;
+    const auto takeFx = [&](std::vector<FxSlotState>&& chain) {
+        for (auto& s : chain) {
+            s.id = loaded.allocateId();
+            if (static_cast<std::uint8_t>(s.type) >= static_cast<std::uint8_t>(FxType::Count)) s.type = FxType::Utility;
+        }
+        return std::move(chain);
+    };
+    loaded.master_fx_chain = takeFx(std::move(d.master_fx_chain));
 
-    for (const auto& fx : doc.master_fx_chain) {
-        loaded.master_fx_chain.push_back(fromMvpFx(fx, loaded.allocateId()));
+    const int sr = static_cast<int>(loaded.sample_rate);
+    std::vector<std::uint64_t> asset_ids(d.assets.size(), 0u);
+    for (std::size_t i = 0u; i < d.assets.size(); ++i) {
+        const auto& e = d.assets[i];
+        if (e.left.empty()) continue;
+        auto a = std::make_shared<AudioAsset>();
+        a->display_name = e.display_name;
+        a->source_path = e.source_path;
+        a->modified_in_memory = e.is_edited;
+        a->provenance = e.provenance;
+        a->sub_flags = e.sub_flags;
+        a->watermarked = e.watermarked;
+        for (const auto& s : e.singers) a->singers.push_back(wauvio::make_singer_tag(s.id, s.gen));
+        a->sample_rate = loaded.sample_rate;
+        const int from = (e.sample_rate > 0u) ? static_cast<int>(e.sample_rate) : sr;
+        const auto channel = [&](const std::vector<std::int16_t>& pcm) {
+            auto x = pcm16ToFloat(pcm);
+            return from == sr ? x : wauvio::fx::resample_linear(x, from, sr);
+        };
+        a->left = channel(e.left);
+        a->right = (e.right.size() == e.left.size()) ? channel(e.right) : a->left;
+        loaded.registerAsset(a);
+        asset_ids[i] = a->id;
     }
 
-    // Restore embedded audio assets (supports both compact PCM16 and legacy float PCM)
-    std::vector<std::uint64_t> restored_asset_ids(doc.embedded_assets.size(), 0u);
-    for (std::size_t i = 0u; i < doc.embedded_assets.size(); ++i) {
-        const auto& ea = doc.embedded_assets[i];
-        std::vector<float> src_l;
-        std::vector<float> src_r;
-        bool is_mono = false;
-        if (!ea.left_pcm16.empty()) {
-            src_l = pcm16ToFloat(ea.left_pcm16);
-            if (!ea.right_pcm16.empty() && ea.right_pcm16.size() == ea.left_pcm16.size()) {
-                src_r = pcm16ToFloat(ea.right_pcm16);
-            } else {
-                is_mono = true;
-                src_r = src_l;
-            }
-        } else if (!ea.left.empty()) {
-            src_l = ea.left;
-            if (ea.right.size() == ea.left.size()) {
-                src_r = ea.right;
-            } else {
-                is_mono = true;
-                src_r = ea.left;
-            }
-        } else {
-            continue;
-        }
-
-        auto asset = std::make_shared<AudioAsset>();
-        asset->display_name = ea.display_name;
-        asset->source_path = ea.source_path;
-        asset->modified_in_memory = ea.is_edited;
-        const std::uint32_t src_sr = (ea.sample_rate > 0u) ? ea.sample_rate : loaded.sample_rate;
-        asset->sample_rate = loaded.sample_rate;
-        if (src_sr == loaded.sample_rate) {
-            asset->left = std::move(src_l);
-            asset->right = std::move(src_r);
-        } else {
-            asset->left = wauvio::fx::resample_linear(src_l, static_cast<int>(src_sr), static_cast<int>(loaded.sample_rate));
-            asset->right = (is_mono || src_r == src_l)
-                ? asset->left
-                : wauvio::fx::resample_linear(src_r, static_cast<int>(src_sr), static_cast<int>(loaded.sample_rate));
-        }
-        loaded.registerAsset(asset);
-        restored_asset_ids[i] = asset->id;
-    }
-
-    // Cache decoded disk files by path so repeated clips never decode/resample the same audio file twice
-    std::unordered_map<std::string, std::uint64_t> disk_path_to_asset_id;
-
-    for (const auto& mt : doc.tracks) {
+    std::unordered_map<std::string, std::uint64_t> from_disk;   // clips of the same file share its audio
+    for (auto& ft : d.tracks) {
         Track t;
         t.id = loaded.allocateId();
-        t.name = mt.name;
-        t.type = (mt.type <= 2u) ? static_cast<TrackType>(mt.type) : TrackType::Audio;
-        t.color = mt.color;
-        t.gain = std::isfinite(mt.gain) ? std::clamp(mt.gain, 0.0f, 2.0f) : 0.85f;
-        t.pan = std::isfinite(mt.pan) ? std::clamp(mt.pan, -1.0f, 1.0f) : 0.0f;
-        t.mute = mt.mute;
-        t.solo = mt.solo;
-        t.record_arm = mt.record_arm;
-        t.send_reverb = std::isfinite(mt.send_reverb) ? std::clamp(mt.send_reverb, 0.0f, 1.0f) : 0.0f;
-        t.send_delay = std::isfinite(mt.send_delay) ? std::clamp(mt.send_delay, 0.0f, 1.0f) : 0.0f;
+        t.name = ft.name;
+        t.type = (static_cast<std::uint8_t>(ft.type) <= 2u) ? ft.type : TrackType::Audio;
+        t.color = ft.color;
+        t.gain = finite(ft.gain, 0.0f, 2.0f, 0.85f);
+        t.pan = finite(ft.pan, -1.0f, 1.0f, 0.0f);
+        t.mute = ft.mute;
+        t.solo = ft.solo;
+        t.record_arm = ft.record_arm;
+        t.in_front = ft.in_front;
+        t.send_reverb = finite(ft.send_reverb, 0.0f, 1.0f, 0.0f);
+        t.send_delay = finite(ft.send_delay, 0.0f, 1.0f, 0.0f);
+        t.fx_chain = takeFx(std::move(ft.fx_chain));
+        t.vocoder = ft.vocoder;
+        t.sidechain = ft.sidechain;
 
-        for (const auto& fx : mt.fx_chain) {
-            t.fx_chain.push_back(fromMvpFx(fx, loaded.allocateId()));
-        }
-
-        if (t.type == TrackType::Audio) {
-            for (const auto& mc : mt.clips) {
-                Clip c;
-                c.id = loaded.allocateId();
-                c.name = mc.name;
-                c.start_sec = mc.start_sec;
-                c.duration_sec = mc.duration_sec;
-                c.source_offset_sec = mc.source_offset_sec;
-                c.fade_in_sec = mc.fade_in_sec;
-                c.fade_out_sec = mc.fade_out_sec;
-                c.gain = mc.gain;
-
-                if (mc.embedded_asset_index >= 0 &&
-                    static_cast<std::size_t>(mc.embedded_asset_index) < restored_asset_ids.size() &&
-                    restored_asset_ids[static_cast<std::size_t>(mc.embedded_asset_index)] != 0u) {
-                    c.asset_id = restored_asset_ids[static_cast<std::size_t>(mc.embedded_asset_index)];
+        for (const auto& mc : ft.clips) {
+            Clip c = clipFromFile(mc, loaded.allocateId());
+            if (t.type == TrackType::Audio) {
+                const auto i = static_cast<std::size_t>(std::max(0, mc.embedded_asset_index));
+                if (mc.embedded_asset_index >= 0 && i < asset_ids.size() && asset_ids[i] != 0u) {
+                    c.asset_id = asset_ids[i];
                 } else if (!mc.audio_path.empty()) {
-                    auto it = disk_path_to_asset_id.find(mc.audio_path);
-                    if (it != disk_path_to_asset_id.end()) {
+                    if (const auto it = from_disk.find(mc.audio_path); it != from_disk.end()) {
                         c.asset_id = it->second;
-                    } else {
-                        auto imp = melovio::engine::importAudioFile(mc.audio_path, loaded.sample_rate);
-                        if (imp.ok()) {
-                            loaded.registerAsset(imp.asset);
-                            disk_path_to_asset_id[mc.audio_path] = imp.asset->id;
-                            c.asset_id = imp.asset->id;
-                        }
+                    } else if (auto imp = melovio::engine::importAudioFile(mc.audio_path, loaded.sample_rate); imp.ok()) {
+                        loaded.registerAsset(imp.asset);
+                        from_disk[mc.audio_path] = imp.asset->id;
+                        c.asset_id = imp.asset->id;
                     }
                 }
-                t.clips.push_back(std::move(c));
             }
-        } else {
-            // Restore saved clip placement metadata for VocalSynth & MIDI tracks;
-            // asset_id remains 0 until background synthesis attaches the rendered buffer in-place.
-            for (const auto& mc : mt.clips) {
-                Clip c;
-                c.id = loaded.allocateId();
-                c.name = mc.name;
-                c.asset_id = 0u;
-                c.start_sec = std::max(0.0, mc.start_sec);
-                c.duration_sec = std::max(0.01, mc.duration_sec);
-                c.source_offset_sec = std::max(0.0, mc.source_offset_sec);
-                c.fade_in_sec = std::max(0.0, mc.fade_in_sec);
-                c.fade_out_sec = std::max(0.0, mc.fade_out_sec);
-                c.gain = std::isfinite(mc.gain) ? std::clamp(mc.gain, 0.0f, 4.0f) : 1.0f;
-                t.clips.push_back(std::move(c));
-            }
+            t.clips.push_back(std::move(c));
         }
 
-        // Restore Vocal track state
-        t.vocal.vocal_generation = (mt.vocal.vocal_generation >= 1 && mt.vocal.vocal_generation <= 4)
-            ? mt.vocal.vocal_generation : 3;
-        t.vocal.voice_id = mt.vocal.voice_id;
-        t.vocal.external_voicebank_path = mt.vocal.external_voicebank_path;
-        t.vocal.persona_name = mt.vocal.persona_name;
-        t.vocal.persona_amount = mt.vocal.persona_amount;
-        t.vocal.natural_amount = mt.vocal.natural_amount;
-        t.vocal.auto_expression = mt.vocal.auto_expression;
-        t.vocal.humanize_on = mt.vocal.humanize_on;
-        t.vocal.vocal_fx_preset = mt.vocal.vocal_fx_preset;
-        t.vocal.mic_proximity = mt.vocal.mic_proximity;
-        t.vocal.mic_air = mt.vocal.mic_air;
-        t.vocal.mic_de_ess = mt.vocal.mic_de_ess;
-        t.vocal.mic_mouth_noise = mt.vocal.mic_mouth_noise;
-        t.vocal.ensemble_doubles = mt.vocal.ensemble_doubles;
-        t.vocal.ensemble_harmony_semitones = mt.vocal.ensemble_harmony_semitones;
-        t.vocal.ensemble_harmony_gain = mt.vocal.ensemble_harmony_gain;
-        t.vocal.phrase_pitch_curve = mt.vocal.phrase_pitch_curve;
-        t.vocal.expr_lanes = mt.vocal.expr_lanes;
-        t.vocal.notes.reserve(mt.vocal.notes.size());
-        for (const auto& mn : mt.vocal.notes) {
-            VocalNoteData n;
-            n.id = loaded.allocateId();
-            n.start_sec = mn.start_sec;
-            n.duration_sec = mn.duration_sec;
-            n.midi_note = mn.midi_note;
-            n.lyric = mn.lyric;
-            n.velocity = mn.velocity;
-            n.ornament = mn.ornament;
-            n.ornament_depth = mn.ornament_depth;
-            n.vibrato_depth = mn.vibrato_depth;
-            n.vibrato_rate = mn.vibrato_rate;
-            n.vibrato_delay = mn.vibrato_delay;
-            n.vibrato_fade = mn.vibrato_fade;
-            n.portamento = mn.portamento;
-            n.speech_mode = mn.speech_mode;
-            n.speech_kind = mn.speech_kind;
-            n.speech_accent = mn.speech_accent;
-            n.pitch_bend = mn.pitch_bend;
-            t.vocal.notes.push_back(std::move(n));
-        }
-        // Only trigger background synthesis on load for tracks that actually have notes
-        if (t.type == TrackType::VocalSynth && !t.vocal.notes.empty()) {
-            t.vocal.content_version = 2u;
-            t.vocal.rendered_version = 0u;
-        } else {
-            t.vocal.content_version = 1u;
-            t.vocal.rendered_version = 1u;
-        }
+        t.vocal = std::move(ft.vocal);
+        t.vocal.vocal_generation = (t.vocal.vocal_generation >= 1 && t.vocal.vocal_generation <= 4) ? t.vocal.vocal_generation : 3;
+        for (auto& n : t.vocal.notes) n.id = loaded.allocateId();
+        t.midi = std::move(ft.midi);
+        if (t.midi.instrument_name.empty()) t.midi.instrument_name = "AcousticGrandPiano";
+        if (static_cast<std::uint8_t>(t.midi.source) > static_cast<std::uint8_t>(MidiSource::GeneralMidi)) t.midi.source = MidiSource::Named;
+        for (auto& n : t.midi.notes) n.id = loaded.allocateId();
 
-        // Restore MIDI track state
-        t.midi.instrument_name = mt.midi.instrument_name.empty() ? "AcousticGrandPiano" : mt.midi.instrument_name;
-        t.midi.sf2_path = mt.midi.sf2_path;
-        t.midi.sf2_bank = mt.midi.sf2_bank;
-        t.midi.sf2_program = mt.midi.sf2_program;
-        t.midi.notes.reserve(mt.midi.notes.size());
-        for (const auto& mn : mt.midi.notes) {
-            MidiNoteData n;
-            n.id = loaded.allocateId();
-            n.start_sec = mn.start_sec;
-            n.duration_sec = mn.duration_sec;
-            n.midi_note = mn.midi_note;
-            n.velocity = mn.velocity;
-            t.midi.notes.push_back(n);
-        }
-        if (t.type == TrackType::Midi && !t.midi.notes.empty()) {
-            t.midi.content_version = 2u;
-            t.midi.rendered_version = 0u;
-        } else {
-            t.midi.content_version = 1u;
-            t.midi.rendered_version = 1u;
-        }
-
+        // Tracks with notes are rendered in the background; the others have nothing to do.
+        const auto markRender = [](auto& part, bool wanted) {
+            part.content_version = wanted ? 2u : 1u;
+            part.rendered_version = wanted ? 0u : 1u;
+        };
+        markRender(t.vocal, t.type == TrackType::VocalSynth && !t.vocal.notes.empty());
+        markRender(t.midi, t.type == TrackType::Midi && !t.midi.notes.empty());
         loaded.tracks.push_back(std::move(t));
+    }
+
+    const auto trackId = [&](std::int32_t i) {
+        return (i >= 0 && static_cast<std::size_t>(i) < loaded.tracks.size()) ? loaded.tracks[static_cast<std::size_t>(i)].id : 0u;
+    };
+    for (std::size_t i = 0u; i < loaded.tracks.size(); ++i) {
+        loaded.tracks[i].vocoder.voice_track = trackId(d.tracks[i].vocoder_voice);
+        loaded.tracks[i].sidechain.key_track = trackId(d.tracks[i].sidechain_key);
     }
 
     if (!loaded.tracks.empty()) loaded.selected_track_id = loaded.tracks.front().id;
     loaded.markEngineDirty();
     project = std::move(loaded);
     return true;
+}
+
+format::MvpDocument projectToWauvio(const Project& project, std::vector<std::string>* left_out) {
+    const auto lost = [&](std::string what) { if (left_out) left_out->push_back(std::move(what)); };
+    const auto fxToWauvio = [&](const std::vector<FxSlotState>& chain, const std::string& where) {
+        std::vector<format::MvpFxSlot> out;
+        for (const auto& s : chain) {
+            switch (s.type) {   // what Wauvio's render_mvp() plays
+                case FxType::Utility: case FxType::EQ: case FxType::Compressor: case FxType::Limiter: case FxType::Gate:
+                case FxType::Saturator: case FxType::Bitcrusher: case FxType::StereoChorus: case FxType::StereoDelay:
+                case FxType::StereoImager: case FxType::FdnReverb: break;
+                default:
+                    if (!s.bypass) lost(where + ": " + fxTypeName(s.type));
+                    continue;
+            }
+            if (s.type == FxType::EQ && !s.bypass && s.params[8] < 19900.0f) lost(where + ": the low pass of the equaliser");
+            format::MvpFxSlot m;
+            m.type = static_cast<std::uint8_t>(s.type);
+            m.bypass = s.bypass;
+            std::copy_n(s.params.begin(), m.params.size(), m.params.begin());
+            m.extra_path = s.extra_path;
+            out.push_back(std::move(m));
+        }
+        return out;
+    };
+
+    format::MvpDocument d;
+    d.name = project.name;
+    d.bpm = project.bpm;
+    d.time_sig_num = project.time_sig_num;
+    d.time_sig_den = project.time_sig_den;
+    d.sample_rate = project.sample_rate;
+    d.master_gain = project.master_gain;
+    d.master_fx_chain = fxToWauvio(project.master_fx_chain, "Master");
+    const auto& m = project.mastering;
+    d.master_settings = {m.enabled, m.preset, m.target_lufs, m.ceiling_dbtp, m.glue, m.saturation, m.width, m.tilt_db, m.bass_mono};
+    if (project.smart_duck > 0.0f) lost("Smart ducking");
+
+    std::unordered_map<std::uint64_t, std::int32_t> embedded;
+    for (const auto& t : project.tracks) {
+        const auto& v = t.vocal;
+        const bool plays_itself =
+            (t.type == TrackType::VocalSynth) ? v.vocal_generation == 3 :
+            (t.type == TrackType::Midi) ? (t.midi.source == MidiSource::Named || t.midi.source == MidiSource::SoundFont) : false;
+
+        format::MvpTrack o;
+        o.name = t.name;
+        o.type = plays_itself ? static_cast<std::uint8_t>(t.type) : 0u;
+        o.color = t.color;
+        o.gain = t.gain;
+        o.pan = t.pan;
+        o.mute = t.mute;
+        o.solo = t.solo;
+        o.record_arm = t.record_arm;
+        o.send_reverb = t.send_reverb;
+        o.send_delay = t.send_delay;
+        if (t.send_reverb > 0.0f || t.send_delay > 0.0f) lost(t.name + ": sends");
+        if (t.vocoder.enabled) lost(t.name + ": vocoder");
+        if (t.sidechain.enabled) lost(t.name + ": sidechain");
+        o.fx_chain = fxToWauvio(t.fx_chain, t.name);
+
+        for (const auto& c : t.clips) {
+            auto mc = clipToFile(c);
+            const auto a = plays_itself ? nullptr : project.findAsset(c.asset_id);
+            if (a) {
+                mc.audio_path = a->source_path;
+                if (needsEmbedding(*a)) {
+                    const auto [it, fresh] = embedded.try_emplace(a->id, static_cast<std::int32_t>(d.embedded_assets.size()));
+                    if (fresh) d.embedded_assets.push_back({a->display_name, a->source_path, a->sample_rate, a->left, a->right});
+                    mc.embedded_asset_index = it->second;
+                }
+            }
+            o.clips.push_back(std::move(mc));
+        }
+
+        if (plays_itself && t.type == TrackType::VocalSynth) {
+            auto& w = o.vocal;
+            w.vocal_generation = 3;
+            w.voice_id = v.voice_id;
+            w.external_voicebank_path = v.external_voicebank_path;
+            w.persona_name = v.persona_name;
+            w.persona_amount = v.persona_amount;
+            w.natural_amount = v.natural_amount;
+            w.auto_expression = v.auto_expression;
+            w.humanize_on = v.humanize_on;
+            float* const controls[kVoiceControls] = {&w.elision, &w.phrase_shaping, &w.fast_clarity, &w.fricative_polish, &w.body_warmth,
+                                                     &w.low_reg_identity, &w.transition_glue, &w.glottal_realism, &w.open_tract,
+                                                     &w.source_realism, &w.coart_bursts, &w.head_bloom, &w.micro_prosody};
+            if (v.controls_custom) for (std::size_t i = 0u; i < kVoiceControls; ++i) *controls[i] = v.controls[i];
+            if (v.realism_on) lost(t.name + ": realism");
+            if (v.noise_blend > 0.0f) lost(t.name + ": noise blend");
+            if (!v.persona_b.empty()) lost(t.name + ": persona blend");
+            if (!v.expr_lanes[13].empty() || !v.expr_lanes[14].empty()) lost(t.name + ": vibrato lanes");
+            w.phrasing_preset = v.phrasing_preset;
+            w.phrasing_amount = v.phrasing_amount;
+            w.vocal_fx_preset = v.vocal_fx_preset;
+            w.mic_proximity = v.mic_proximity;
+            w.mic_air = v.mic_air;
+            w.mic_de_ess = v.mic_de_ess;
+            w.mic_mouth_noise = v.mic_mouth_noise;
+            w.ensemble_doubles = v.ensemble_doubles;
+            w.ensemble_harmony_semitones = v.ensemble_harmony_semitones;
+            w.ensemble_harmony_gain = v.ensemble_harmony_gain;
+            w.phrase_pitch_curve = v.phrase_pitch_curve;
+            std::copy_n(v.expr_lanes.begin(), w.expr_lanes.size(), w.expr_lanes.begin());
+            for (const auto& n : v.notes)
+                w.notes.push_back({n.start_sec, n.duration_sec, n.midi_note, n.lyric, n.velocity, n.ornament, n.ornament_depth,
+                                   n.vibrato_depth, n.vibrato_rate, n.vibrato_delay, n.vibrato_fade, n.portamento, n.speech_mode,
+                                   n.speech_kind, n.speech_accent, n.pitch_bend, n.phrasing_preset, n.phrasing_amount});
+        } else if (plays_itself) {
+            o.midi.instrument_name = t.midi.instrument_name;
+            if (t.midi.source == MidiSource::SoundFont) o.midi.sf2_path = t.midi.sf2_path;
+            o.midi.sf2_bank = t.midi.sf2_bank;
+            o.midi.sf2_program = t.midi.sf2_program;
+            bool plain = true;
+            for (const auto& n : t.midi.notes) {
+                o.midi.notes.push_back({n.start_sec, n.duration_sec, n.midi_note, n.velocity});
+                plain = plain && n.volume == 1.0f && n.expression == 1.0f && n.pan == 0.0f && n.articulation == 0 && n.glide_from < 0 &&
+                        n.bend == 0.0f && n.bend_curve.empty() && n.level_curve.empty();
+            }
+            if (!plain) lost(t.name + ": the volume, bends, slides, pan and articulation of single notes");
+        }
+        d.tracks.push_back(std::move(o));
+    }
+    return d;
+}
+
+bool exportWauvioMvp(const Project& project, const std::string& path, std::vector<std::string>* left_out, std::string* err) {
+    const auto d = projectToWauvio(project, left_out);
+    const auto r = cask::try_save(path, d, cask::SaveOptions{d.embedded_assets.empty(), false});
+    if (!r.ok() && err) *err = r.error();
+    return r.ok();
 }
 
 } // namespace melovio::state

@@ -160,6 +160,9 @@ namespace wauvio {
                 NoteRef note_at(double start_sec, int midi, double seconds, const std::string& lyric, float velocity = 0.75f) {
                     return base_.note_at(start_sec, midi, seconds, lyric, velocity);
                 }
+                NoteRef note_at(double start_sec, int midi, double seconds, const std::vector<v3::Mora>& morae, float velocity = 0.75f) {
+                    return base_.note_at(start_sec, midi, seconds, morae, velocity);
+                }
                 void clear() { base_.clear(); phrase_curve_.clear(); lanes_.clear(); }
                 size_t size() const { return base_.size(); }
                 const std::deque<v3::SynthNote>& notes() const { return base_.notes(); }
@@ -178,14 +181,20 @@ namespace wauvio {
                     const int sr = sample_rate > 0 ? sample_rate : global_config().sample_rate;
                     return Stream(render_buffer(sr), sr);
                 }
+                uint8_t active_vocal_gen() const noexcept {
+                    return (bank_ && !opt_.force_v3) ? VOCAL_GEN_V4 : VOCAL_GEN_V3;
+                }
                 StereoBuffer render_stereo(int sample_rate = 0) const {
                     const int sr = sample_rate > 0 ? sample_rate : global_config().sample_rate;
-                    return pan_mono(render(sr), 0.0f, sr);
+                    StereoBuffer st = pan_mono(render(sr), 0.0f, sr);
+                    st.sub_flags = static_cast<uint8_t>(st.sub_flags | SUB_VOCAL);
+                    merge_singers(st.singers, { make_singer_tag(base_.profile().id, active_vocal_gen()) });
+                    return st;
                 }
                 void save(const std::string& path, int sample_rate = 0) const {
                     Buffer b = render(sample_rate);
                     normalize(b, 0.9f);
-                    save_wav(b, path, sample_rate);
+                    save_wav_tagged(b, path, SUB_VOCAL, { make_singer_tag(base_.profile().id, active_vocal_gen()) }, sample_rate);
                 }
                 const RenderReport& report() const { return report_; }
 
@@ -251,7 +260,7 @@ namespace wauvio {
                     for (size_t pi = 0; pi < looks.size() && pi < bank_->head().persona_count; ++pi) {
                         float d = 0.f;
                         for (size_t i = 0; i < nm.size(); ++i) {
-                            if ((bank_->head().style_mask >> i) & 1u) continue;
+                            if (bank_->head().style_bit(i)) continue;
                             auto m = v3::style_field(nm[i]);
                             if (m) d = std::max(d, std::fabs(s.*m - looks[pi].*m));
                         }
@@ -279,7 +288,7 @@ namespace wauvio {
                     return best;
                 }
 
-                static std::vector<v3::PitchNote> pitch_notes(const std::vector<v3::SynthNote>& ns, size_t a, size_t b, double t_off) {
+                std::vector<v3::PitchNote> pitch_notes(const std::vector<v3::SynthNote>& ns, size_t a, size_t b, double t_off) const {
                     std::vector<v3::PitchNote> pn;
                     for (size_t k = a; k <= b; ++k) {
                         const v3::SynthNote& n = ns[k];
@@ -289,6 +298,7 @@ namespace wauvio {
                         p.index = int(k - a); p.vel = n.vel;
                         p.connected = k > a && (n.start - (ns[k - 1].start + ns[k - 1].dur)) < 0.012 && n.start >= ns[k - 1].start;
                         p.followed_by_gap = (k + 1 > b) || (ns[k + 1].start - (n.start + n.dur)) > 0.03;
+                        v3::add_vibrato_lanes(p, n.lanes, lanes_, n.start);
                         pn.push_back(std::move(p));
                     }
                     return pn;

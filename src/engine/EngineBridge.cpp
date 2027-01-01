@@ -3,10 +3,8 @@
 #include <wauvio/core/common.hpp>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 
 namespace melovio::engine {
 
@@ -15,15 +13,28 @@ EngineBridge::EngineBridge() {
 }
 
 EngineBridge::~EngineBridge() {
+    if (duck_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(duck_mtx_);
+            duck_quit_ = true;
+            duck_stale_ = true;
+        }
+        duck_cv_.notify_all();
+        duck_thread_.join();
+    }
+    duck_done_.reset();
     EngineCommand cmd;
     while (cmd_queue_.pop(cmd)) {
         if (cmd.type == CommandType::SwapArrangement && cmd.snapshot_ptr) delete cmd.snapshot_ptr;
         if (cmd.type == CommandType::PlayPreview && cmd.preview_ptr) delete cmd.preview_ptr;
+        if (cmd.type == CommandType::SwapDuck) delete cmd.duck_ptr;
     }
     delete active_snapshot_;
     active_snapshot_ = nullptr;
     delete active_preview_;
     active_preview_ = nullptr;
+    delete active_duck_;
+    active_duck_ = nullptr;
     reclaimRetired();
 }
 
@@ -42,60 +53,13 @@ void EngineBridge::syncArrangement(const melovio::state::Project& project) {
     const int sr_i = static_cast<int>(telemetry_.sample_rate.load(std::memory_order_relaxed));
     const double sr = static_cast<double>(sr_i > 0 ? sr_i : 48000);
     auto* snap = new ArrangementSnapshot();
+    snap->graph = std::make_unique<MixGraph>(project, sr_i, rates_);
+    const bool wants_duck = snap->graph->wantsDips();
 
-    bool any_solo = false;
+    double project_end_sec = static_cast<double>(snap->graph->endSample()) / sr;
     for (const auto& t : project.tracks) {
-        if (t.solo) { any_solo = true; break; }
-    }
-
-    double project_end_sec = 0.0;
-    snap->tracks.reserve(project.tracks.size());
-    for (const auto& t : project.tracks) {
-        for (const auto& mn : t.midi.notes) {
-            project_end_sec = std::max(project_end_sec, mn.start_sec + mn.duration_sec);
-        }
-        for (const auto& vn : t.vocal.notes) {
-            project_end_sec = std::max(project_end_sec, vn.start_sec + vn.duration_sec);
-        }
-
-        ArrangementSnapshot::RenderTrack rt;
-        rt.audible = any_solo ? t.solo : !t.mute;
-        rt.send_reverb = std::clamp(t.send_reverb, 0.0f, 1.0f);
-        rt.send_delay = std::clamp(t.send_delay, 0.0f, 1.0f);
-
-        const double pan_norm = (std::clamp(static_cast<double>(t.pan), -1.0, 1.0) + 1.0) * 0.5;
-        const double angle = pan_norm * (wauvio::PI * 0.5);
-        rt.gain_l = t.gain * static_cast<float>(std::cos(angle));
-        rt.gain_r = t.gain * static_cast<float>(std::sin(angle));
-
-        rt.fx_chain = melovio::dsp::buildPreparedFxChain(t.fx_chain, sr_i);
-
-        rt.clips.reserve(t.clips.size());
-        for (const auto& c : t.clips) {
-            project_end_sec = std::max(project_end_sec, c.start_sec + c.duration_sec);
-            auto asset = project.findAsset(c.asset_id);
-            if (!asset || asset->numFrames() == 0u || c.duration_sec <= 0.0) continue;
-
-            ArrangementSnapshot::RenderClip rc;
-            rc.asset = asset;
-            rc.left = asset->left.data();
-            rc.right = (asset->right.size() == asset->left.size()) ? asset->right.data() : asset->left.data();
-            rc.asset_frames = asset->numFrames();
-            rc.start_sample = static_cast<std::uint64_t>(std::max<long long>(0, std::llround(c.start_sec * sr)));
-            const std::uint64_t dur_samples =
-                static_cast<std::uint64_t>(std::max<long long>(1, std::llround(c.duration_sec * sr)));
-            rc.end_sample = rc.start_sample + dur_samples;
-            rc.source_offset_sample =
-                static_cast<std::uint64_t>(std::max<long long>(0, std::llround(c.source_offset_sec * sr)));
-            rc.fade_in_samples =
-                static_cast<std::uint64_t>(std::max<long long>(0, std::llround(c.fade_in_sec * sr)));
-            rc.fade_out_samples =
-                static_cast<std::uint64_t>(std::max<long long>(0, std::llround(c.fade_out_sec * sr)));
-            rc.gain = c.gain;
-            rt.clips.push_back(std::move(rc));
-        }
-
-        snap->tracks.push_back(std::move(rt));
+        for (const auto& n : t.midi.notes) project_end_sec = std::max(project_end_sec, n.start_sec + n.duration_sec);
+        for (const auto& n : t.vocal.notes) project_end_sec = std::max(project_end_sec, n.start_sec + n.duration_sec);
     }
 
     // Update loop range to cover the full arrangement length (rounded up to bar boundary)
@@ -112,28 +76,6 @@ void EngineBridge::syncArrangement(const melovio::state::Project& project) {
         static_cast<std::uint64_t>(std::max<long long>(1, std::llround(loop_end_sec * sr)));
     setLoopRange(0u, loop_end_samples);
 
-    snap->master_fx = melovio::dsp::buildPreparedFxChain(project.master_fx_chain, sr_i);
-    snap->aux_reverb.decay_s = 2.4;
-    snap->aux_reverb.mix = 1.0;
-    snap->aux_reverb.prepare(sr_i);
-    snap->aux_delay.time_ms = 340.0;
-    snap->aux_delay.feedback = 0.42;
-    snap->aux_delay.ping_pong = true;
-    snap->aux_delay.mix = 1.0;
-    snap->aux_delay.prepare(sr_i);
-
-    // Warm up aux send FX off-thread so FdnReverb & StereoDelay allocate delay lines here (zero RT heap allocs)
-    {
-        std::array<float, 16u> warm_l{};
-        std::array<float, 16u> warm_r{};
-        snap->aux_reverb.process(warm_l.data(), warm_r.data(), warm_l.size());
-        snap->aux_reverb.reset();
-        warm_l.fill(0.0f);
-        warm_r.fill(0.0f);
-        snap->aux_delay.process(warm_l.data(), warm_r.data(), warm_l.size());
-        snap->aux_delay.reset();
-    }
-
     setMasterGain(project.master_gain);
 
     EngineCommand cmd;
@@ -142,6 +84,68 @@ void EngineBridge::syncArrangement(const melovio::state::Project& project) {
     if (!sendCommand(cmd)) {
         delete snap;
     }
+
+    if (wants_duck) {
+        requestDuck(project, sr_i);
+    } else if (duck_on_) {
+        std::lock_guard<std::mutex> lk(duck_mtx_);
+        duck_job_.reset();
+        duck_done_.reset();
+        duck_stale_ = true;
+    }
+    duck_on_ = wants_duck;
+}
+
+void EngineBridge::requestDuck(const melovio::state::Project& project, int sample_rate) {
+    auto job = std::make_unique<DuckJob>();
+    job->project = project;
+    job->sample_rate = sample_rate;
+    {
+        std::lock_guard<std::mutex> lk(duck_mtx_);
+        duck_job_ = std::move(job);
+        duck_done_.reset();
+        duck_stale_ = true;
+        if (!duck_thread_.joinable()) duck_thread_ = std::thread(&EngineBridge::duckLoop, this);
+    }
+    duck_cv_.notify_all();
+}
+
+void EngineBridge::duckLoop() {
+    AssetRateCache rates;
+    while (true) {
+        std::unique_ptr<DuckJob> job;
+        {
+            std::unique_lock<std::mutex> lk(duck_mtx_);
+            duck_cv_.wait(lk, [&] { return duck_quit_ || duck_job_; });
+            if (duck_quit_) return;
+            job = std::move(duck_job_);
+            duck_stale_ = false;
+            duck_running_ = true;
+        }
+        auto done = std::make_unique<DuckHandle>();
+        try {
+            done->dips = computeDuckDips(job->project, job->sample_rate, rates, &duck_stale_);
+        } catch (const std::exception&) {}   // out of memory on a very long song: play without ducking
+        {
+            std::lock_guard<std::mutex> lk(duck_mtx_);
+            duck_running_ = false;
+            if (!duck_stale_) duck_done_ = std::move(done);
+        }
+        duck_cv_.notify_all();
+    }
+}
+
+bool EngineBridge::isDuckPending() const {
+    std::lock_guard<std::mutex> lk(duck_mtx_);
+    return duck_job_ || duck_running_ || duck_done_;
+}
+
+void EngineBridge::waitForDuck() {
+    {
+        std::unique_lock<std::mutex> lk(duck_mtx_);
+        duck_cv_.wait(lk, [&] { return !duck_job_ && !duck_running_; });
+    }
+    reclaimRetired();
 }
 
 void EngineBridge::playPreviewAsset(std::shared_ptr<const melovio::state::AudioAsset> asset) {
@@ -162,12 +166,29 @@ void EngineBridge::playPreviewAsset(std::shared_ptr<const melovio::state::AudioA
     }
 }
 
-void EngineBridge::reclaimRetired() noexcept {
+void EngineBridge::stopPreview() noexcept {
+    EngineCommand cmd;
+    cmd.type = CommandType::StopPreview;
+    (void)sendCommand(cmd);
+}
+
+void EngineBridge::reclaimRetired() {
     ArrangementSnapshot* old_snap = nullptr;
     while (retired_snapshots_.pop(old_snap)) delete old_snap;
 
     PreviewAudioHandle* old_prev = nullptr;
     while (retired_previews_.pop(old_prev)) delete old_prev;
+
+    DuckHandle* old_duck = nullptr;
+    while (retired_ducks_.pop(old_duck)) delete old_duck;
+
+    std::lock_guard<std::mutex> lk(duck_mtx_);
+    if (duck_done_) {
+        EngineCommand cmd;
+        cmd.type = CommandType::SwapDuck;
+        cmd.duck_ptr = duck_done_.get();
+        if (sendCommand(cmd)) (void)duck_done_.release();   // else try again next frame
+    }
 }
 
 bool EngineBridge::sendCommand(const EngineCommand& cmd) noexcept { return cmd_queue_.push(cmd); }
@@ -241,7 +262,15 @@ void EngineBridge::drainCommands() noexcept {
                 telemetry_.master_clip_l.store(false, std::memory_order_relaxed);
                 telemetry_.master_clip_r.store(false, std::memory_order_relaxed);
                 break;
+            case CommandType::SwapDuck:
+                if (active_duck_ && !retired_ducks_.push(active_duck_)) {
+                    (void)retired_ducks_.push(cmd.duck_ptr);
+                    break;
+                }
+                active_duck_ = cmd.duck_ptr;
+                break;
             case CommandType::SwapArrangement:
+                needs_sync_ = true;
                 if (active_snapshot_) {
                     if (retired_snapshots_.push(active_snapshot_)) {
                         active_snapshot_ = cmd.snapshot_ptr;
@@ -264,6 +293,9 @@ void EngineBridge::drainCommands() noexcept {
                     active_preview_ = cmd.preview_ptr;
                 }
                 break;
+            case CommandType::StopPreview:
+                if (active_preview_ && retired_previews_.push(active_preview_)) active_preview_ = nullptr;
+                break;
         }
     }
 }
@@ -271,110 +303,20 @@ void EngineBridge::drainCommands() noexcept {
 void EngineBridge::renderSubBlock(float* out_interleaved, std::size_t n,
                                   float& peak_l, float& peak_r,
                                   double& sum_sq_l, double& sum_sq_r) noexcept {
-    std::memset(mix_l_.data(), 0, n * sizeof(float));
-    std::memset(mix_r_.data(), 0, n * sizeof(float));
-    std::memset(aux_rv_l_.data(), 0, n * sizeof(float));
-    std::memset(aux_rv_r_.data(), 0, n * sizeof(float));
-    std::memset(aux_dl_l_.data(), 0, n * sizeof(float));
-    std::memset(aux_dl_r_.data(), 0, n * sizeof(float));
-
-    const bool playing = transport_.isPlaying();
-    const std::uint64_t block_start = transport_.playheadSamples();
-    ArrangementSnapshot* snap = active_snapshot_;
-
-    bool any_rv_send = false;
-    bool any_dl_send = false;
-
-    if (playing && snap) {
-        const std::size_t track_count = snap->tracks.size();
-        for (std::size_t ti = 0u; ti < track_count; ++ti) {
-            auto& track = snap->tracks[ti];
-            if (!track.audible) {
-                if (ti < EngineTelemetry::kMaxMeterTracks) {
-                    telemetry_.track_peak[ti].store(0.0f, std::memory_order_relaxed);
-                }
-                continue;
-            }
-
-            std::memset(tr_l_.data(), 0, n * sizeof(float));
-            std::memset(tr_r_.data(), 0, n * sizeof(float));
-
-            for (const auto& clip : track.clips) {
-                if (block_start + n <= clip.start_sample || block_start >= clip.end_sample) continue;
-                for (std::size_t i = 0u; i < n; ++i) {
-                    const std::uint64_t pos = block_start + i;
-                    if (pos < clip.start_sample || pos >= clip.end_sample) continue;
-                    const std::uint64_t rel = pos - clip.start_sample;
-                    const std::uint64_t src_idx = clip.source_offset_sample + rel;
-                    if (src_idx >= clip.asset_frames) continue;
-
-                    float env = clip.gain;
-                    if (clip.fade_in_samples > 0u && rel < clip.fade_in_samples) {
-                        env *= static_cast<float>(rel) / static_cast<float>(clip.fade_in_samples);
-                    }
-                    const std::uint64_t rem = clip.end_sample - pos;
-                    if (clip.fade_out_samples > 0u && rem <= clip.fade_out_samples) {
-                        env *= static_cast<float>(rem) / static_cast<float>(clip.fade_out_samples);
-                    }
-                    tr_l_[i] += clip.left[src_idx] * env;
-                    tr_r_[i] += clip.right[src_idx] * env;
-                }
-            }
-
-            // Per-track RT Insert FX Chain
-            track.fx_chain.processInPlace(tr_l_.data(), tr_r_.data(), n);
-
-            float t_peak = 0.0f;
-            for (std::size_t i = 0u; i < n; ++i) {
-                const float sl = tr_l_[i] * track.gain_l;
-                const float sr_v = tr_r_[i] * track.gain_r;
-                mix_l_[i] += sl;
-                mix_r_[i] += sr_v;
-                t_peak = std::max(t_peak, std::max(std::fabs(sl), std::fabs(sr_v)));
-
-                if (track.send_reverb > 1e-4f) {
-                    aux_rv_l_[i] += sl * track.send_reverb;
-                    aux_rv_r_[i] += sr_v * track.send_reverb;
-                    any_rv_send = true;
-                }
-                if (track.send_delay > 1e-4f) {
-                    aux_dl_l_[i] += sl * track.send_delay;
-                    aux_dl_r_[i] += sr_v * track.send_delay;
-                    any_dl_send = true;
-                }
-            }
-
-            if (ti < EngineTelemetry::kMaxMeterTracks) {
-                telemetry_.track_peak[ti].store(t_peak, std::memory_order_relaxed);
-            }
-        }
-        // Clear any leftover meter slots if track count shrank
-        for (std::size_t ti = track_count; ti < EngineTelemetry::kMaxMeterTracks; ++ti) {
-            telemetry_.track_peak[ti].store(0.0f, std::memory_order_relaxed);
-        }
-
-        if (any_rv_send) {
-            snap->aux_reverb.process(aux_rv_l_.data(), aux_rv_r_.data(), n);
-            for (std::size_t i = 0u; i < n; ++i) {
-                mix_l_[i] += aux_rv_l_[i] * 0.6f;
-                mix_r_[i] += aux_rv_r_[i] * 0.6f;
-            }
-        }
-        if (any_dl_send) {
-            snap->aux_delay.process(aux_dl_l_.data(), aux_dl_r_.data(), n);
-            for (std::size_t i = 0u; i < n; ++i) {
-                mix_l_[i] += aux_dl_l_[i] * 0.6f;
-                mix_r_[i] += aux_dl_r_[i] * 0.6f;
-            }
-        }
-
-        // Master Insert FX Chain
-        snap->master_fx.processInPlace(mix_l_.data(), mix_r_.data(), n);
+    MixGraph* graph = (transport_.isPlaying() && active_snapshot_) ? active_snapshot_->graph.get() : nullptr;
+    if (graph) {
+        const std::uint64_t pos = transport_.playheadSamples();
+        if (needs_sync_ || pos != next_pos_) graph->syncTo(pos);
+        needs_sync_ = false;
+        next_pos_ = pos + n;
+        graph->setDips(active_duck_ ? active_duck_->dips.get() : nullptr);
+        graph->render(pos, mix_l_.data(), mix_r_.data(), n, peaks_.data(), peaks_.size());
     } else {
-        for (std::size_t ti = 0u; ti < EngineTelemetry::kMaxMeterTracks; ++ti) {
-            telemetry_.track_peak[ti].store(0.0f, std::memory_order_relaxed);
-        }
+        std::fill_n(mix_l_.data(), n, 0.0f);
+        std::fill_n(mix_r_.data(), n, 0.0f);
+        peaks_.fill(0.0f);
     }
+    for (std::size_t i = 0u; i < peaks_.size(); ++i) telemetry_.track_peak[i].store(peaks_[i], std::memory_order_relaxed);
 
     // Mix one-shot preview audition buffer
     if (active_preview_) {
@@ -391,6 +333,8 @@ void EngineBridge::renderSubBlock(float* out_interleaved, std::size_t n,
             }
         }
     }
+
+    telemetry_.preview_playing.store(active_preview_ != nullptr, std::memory_order_relaxed);
 
     // Advance transport + metronome/test-tone + compute master metering
     for (std::size_t i = 0u; i < n; ++i) {

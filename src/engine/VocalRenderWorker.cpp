@@ -1,6 +1,7 @@
 #include "VocalRenderWorker.hpp"
 
-#include <melovio/format/mvc_resolver.hpp>
+#include "../voice/VoicebankTools.hpp"
+
 #include <wauvio/vocal/v1.hpp>
 #include <wauvio/vocal/v2.hpp>
 #include <wauvio/vocal/v3_fx.hpp>
@@ -15,42 +16,8 @@
 namespace melovio::engine {
 
 namespace {
-constexpr const char* kExprChannelNames[13] = {
-    "volume", "brightness", "breath", "tension", "formant_shift", "mouth_open",
-    "growl", "tremor", "fry", "air", "register", "reg_auto", "natural"
-};
-
-void ensureV2VoicebankDir() {
-    namespace fs = std::filesystem;
-    if (!wauvio::vocal::v2::voicebank_dir_override().empty()) return;
-    const fs::path candidates[] = {
-        fs::path("wauvio") / "vocal" / "yune-v2" / "voicebanks",
-        fs::path("third_party") / "wauvio" / "wauvio" / "vocal" / "yune-v2" / "voicebanks",
-        fs::path("voicebanks") / "yune-v2",
-        fs::path("..") / "third_party" / "wauvio" / "wauvio" / "vocal" / "yune-v2" / "voicebanks"
-    };
-    for (const auto& d : candidates) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        for (const auto& entry : fs::directory_iterator(d, ec)) {
-            if (entry.is_regular_file(ec) && entry.path().extension() == ".wvc") {
-                wauvio::vocal::v2::set_voicebank_dir(d.string());
-                return;
-            }
-        }
-    }
-}
-
-wauvio::vocal::v2::VoiceProfile findV2Profile(const std::string& id) {
-    ensureV2VoicebankDir();
-    if (!id.empty() && id != "neutral") {
-        wauvio::vocal::v2::VoiceProfile prof;
-        if (wauvio::vocal::v2::make_voice(id, prof)) return prof;
-    }
-    wauvio::vocal::v2::VoiceProfile yune;
-    if (id != "neutral" && wauvio::vocal::v2::make_voice("yune", yune)) return yune;
-    return wauvio::vocal::v2::default_profile();
-}
+/// The lanes that every generation from V2 on knows; the vibrato lanes after them are V3's.
+constexpr std::size_t kCommonLanes = 13u;
 
 struct CachedWvbEntry {
     std::uintmax_t file_size = 0u;
@@ -104,18 +71,56 @@ std::shared_ptr<const wauvio::vocal::v4::WvbBank> loadCachedWvbBank(const std::s
     return bank;
 }
 
+wauvio::vocal::v3::MicModel micOf(const melovio::state::VocalTrackData& v) {
+    wauvio::vocal::v3::MicModel mic;
+    mic.proximity = v.mic_proximity;
+    mic.air = v.mic_air;
+    mic.de_ess = v.mic_de_ess;
+    mic.mouth_noise = v.mic_mouth_noise;
+    return mic;
+}
+bool micIsOn(const wauvio::vocal::v3::MicModel& m) {
+    return m.proximity > 0.f || m.air > 0.f || m.de_ess > 0.f || m.mouth_noise > 0.f;
+}
+
+/// Everything that belongs to the whole track, before its notes are added.
+void applyV3Settings(wauvio::vocal::v3::Singer& singer, const melovio::state::VocalTrackData& v) {
+    using namespace wauvio::vocal::v3;
+    const auto take = static_cast<std::uint32_t>(std::max(1, v.take));
+    singer.natural(v.natural_amount, take);
+    singer.auto_expression(v.auto_expression);
+    if (v.humanize_on) singer.humanize(0.012, 0.05, 0.03, 0.0, take);
+    if (!v.persona_b.empty() && v.persona_blend > 0.0f) {
+        singer.persona_blend(v.persona_name, v.persona_b, v.persona_blend, v.persona_amount);
+    } else if (!v.persona_name.empty() && v.persona_name != "Normal") {
+        singer.persona(v.persona_name, v.persona_amount);
+    }
+    if (!v.phrasing_preset.empty()) singer.phrasing_preset(v.phrasing_preset, v.phrasing_amount);
+    if (v.controls_custom) {
+        for (std::size_t i = 0u; i < melovio::state::kVoiceControls; ++i)
+            if (float Style::* field = style_field(melovio::state::kVoiceControlInfo[i].key))
+                singer.style().*field = std::clamp(v.controls[i], 0.0f, 1.0f);
+    }
+    for (const auto& [name, value] : v.style)
+        if (float Style::* field = style_field(name)) singer.style().*field = value;
+    if (v.noise_blend > 0.0f) singer.noise_blend(v.noise_blend);
+    if (v.realism_on) {
+        Realism r;
+        float* const parts[melovio::state::kRealismParts] = {
+            &r.noise_bands, &r.phase_scatter, &r.breath_tract, &r.piriform, &r.open_damping, &r.exhale,
+            &r.inhale, &r.vib_formant, &r.tap, &r.sibilant_glide, &r.burst_click};
+        for (std::size_t i = 0u; i < melovio::state::kRealismParts; ++i) *parts[i] = std::clamp(v.realism[i], 0.0f, 1.0f);
+        singer.realism(r);
+    }
+}
+
 wauvio::StereoBuffer applyPostStageV3(wauvio::Buffer&& mono,
                                       const melovio::state::VocalTrackData& vocal,
                                       int sr,
                                       double bpm) {
     using namespace wauvio::vocal::v3;
-    MicModel mic;
-    mic.proximity = vocal.mic_proximity;
-    mic.air = vocal.mic_air;
-    mic.de_ess = vocal.mic_de_ess;
-    mic.mouth_noise = vocal.mic_mouth_noise;
-    const bool use_mic = (mic.proximity > 0.f || mic.air > 0.f ||
-                          mic.de_ess > 0.f || mic.mouth_noise > 0.f);
+    const MicModel mic = micOf(vocal);
+    const bool use_mic = micIsOn(mic);
     if (vocal.vocal_fx_preset != "none" && !vocal.vocal_fx_preset.empty()) {
         return process_vocal(std::move(mono), vocal.vocal_fx_preset,
                              use_mic ? &mic : nullptr, sr, bpm);
@@ -214,6 +219,7 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
     res.is_preview = false;
 
     const int sr = (sample_rate > 0u) ? static_cast<int>(sample_rate) : 48000;
+    melovio::format::ensureV3VoicebankDir();
     auto notes = vocal.notes;
     std::stable_sort(notes.begin(), notes.end(),
                      [](const auto& a, const auto& b) { return a.start_sec < b.start_sec; });
@@ -221,6 +227,7 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
     try {
         wauvio::StereoBuffer stereo;
         std::string display_label = "Yune";
+        std::string singer_id;   // who sings, for the watermark
 
         if (notes.empty()) {
             stereo.resize(1u, 0.0f);
@@ -232,7 +239,7 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
                 if (n.duration_sec <= 0.005) continue;
                 auto ref = singer.note_at(n.start_sec, n.midi_note, n.duration_sec,
                                           n.lyric.empty() ? "あ" : n.lyric, n.velocity);
-                ref.portamento(n.portamento);
+                if (n.portamento >= 0.0f) ref.portamento(n.portamento);
                 if (n.vibrato_depth >= 0.0f) {
                     ref.vibrato(n.vibrato_depth, n.vibrato_rate, n.vibrato_delay, n.vibrato_fade);
                 }
@@ -244,7 +251,7 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
             display_label = "Yune V1 (Classic)";
         } else if (vocal.vocal_generation == 2) {
             using namespace wauvio::vocal::v2;
-            VoiceProfile prof = findV2Profile(vocal.voice_id);
+            VoiceProfile prof = melovio::format::v2VoiceOrYune(vocal.voice_id);
             if (!vocal.external_voicebank_path.empty()) {
                 std::string err;
                 VoiceProfile ext;
@@ -252,6 +259,7 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
                 else res.diagnostics.push_back("V2 bank fallback: " + err);
             }
             display_label = prof.display + " (V2)";
+            singer_id = prof.id;
             Singer singer(prof);
             singer.set_tempo(bpm > 0.0 ? bpm : 120.0);
             singer.natural(vocal.natural_amount);
@@ -270,7 +278,7 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
                 } else {
                     auto ref = singer.note_at(n.start_sec, n.midi_note, n.duration_sec,
                                               n.lyric.empty() ? "あ" : n.lyric, n.velocity);
-                    ref.portamento(n.portamento);
+                    if (n.portamento >= 0.0f) ref.portamento(n.portamento);
                     if (n.vibrato_depth >= 0.0f) {
                         ref.vibrato(n.vibrato_depth, n.vibrato_rate, n.vibrato_delay, n.vibrato_fade);
                     }
@@ -283,8 +291,8 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
                 }
             }
             if (!vocal.phrase_pitch_curve.empty()) singer.phrase_pitch_curve(vocal.phrase_pitch_curve);
-            for (std::size_t ch = 0u; ch < melovio::state::VocalTrackData::kNumExprChannels; ++ch) {
-                if (!vocal.expr_lanes[ch].empty()) singer.lane(kExprChannelNames[ch], vocal.expr_lanes[ch]);
+            for (std::size_t ch = 0u; ch < kCommonLanes; ++ch) {
+                if (!vocal.expr_lanes[ch].empty()) singer.lane(melovio::state::kExprLaneNames[ch], vocal.expr_lanes[ch]);
             }
             res.diagnostics = singer.diagnostics();
             wauvio::Buffer mono = singer.render(sr);
@@ -311,23 +319,24 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
                     v4_voice.bank = std::move(bank);
                 } else {
                     res.diagnostics.push_back("V4 .wvb load failed (" + err + "); using V3 fallback.");
-                    v4_voice.profile = melovio::format::findBuiltinVoiceProfile(vocal.voice_id);
+                    v4_voice.profile = melovio::format::voiceOrYune(vocal.voice_id);
                 }
             } else if (!vocal.external_voicebank_path.empty()) {
                 std::string err;
                 if (!melovio::format::loadAnyVoicebank(vocal.external_voicebank_path, v4_voice.profile, &err)) {
                     res.diagnostics.push_back("Voicebank fallback (" + err + ")");
-                    v4_voice.profile = melovio::format::findBuiltinVoiceProfile(vocal.voice_id);
+                    v4_voice.profile = melovio::format::voiceOrYune(vocal.voice_id);
                 } else {
                     res.diagnostics.push_back("Non-.wvb bank selected under V4; rendering via V3 profile.");
                 }
             } else {
-                v4_voice.profile = melovio::format::findBuiltinVoiceProfile(vocal.voice_id);
+                v4_voice.profile = melovio::format::voiceOrYune(vocal.voice_id);
                 res.diagnostics.push_back(
                     "Yune V4 bank '" + vocal.voice_id + ".wvb' not found in voicebanks/ "
                     "(rendering with V3 fallback; place .wvb in voicebanks/ or Load .wvb).");
             }
 
+            singer_id = v4_voice.profile.id;
             display_label = v4_voice.profile.display + (v4_voice.bank ? " (V4)" : " (V4->V3)");
 
             Singer singer(v4_voice);
@@ -349,7 +358,7 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
                 } else {
                     NoteRef ref = singer.note_at(n.start_sec, n.midi_note, n.duration_sec,
                                                  n.lyric.empty() ? "あ" : n.lyric, n.velocity);
-                    ref.portamento(n.portamento);
+                    if (n.portamento >= 0.0f) ref.portamento(n.portamento);
                     if (n.vibrato_depth >= 0.0f) {
                         ref.vibrato(n.vibrato_depth, n.vibrato_rate, n.vibrato_delay, n.vibrato_fade);
                     }
@@ -364,8 +373,8 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
             }
 
             if (!vocal.phrase_pitch_curve.empty()) singer.phrase_pitch_curve(vocal.phrase_pitch_curve);
-            for (std::size_t ch = 0u; ch < melovio::state::VocalTrackData::kNumExprChannels; ++ch) {
-                if (!vocal.expr_lanes[ch].empty()) singer.lane(kExprChannelNames[ch], vocal.expr_lanes[ch]);
+            for (std::size_t ch = 0u; ch < kCommonLanes; ++ch) {
+                if (!vocal.expr_lanes[ch].empty()) singer.lane(melovio::state::kExprLaneNames[ch], vocal.expr_lanes[ch]);
             }
 
             auto diag = singer.diagnostics();
@@ -412,7 +421,7 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
             }
         } else {
             using namespace wauvio::vocal::v3;
-            VoiceProfile prof = melovio::format::findBuiltinVoiceProfile(vocal.voice_id);
+            VoiceProfile prof = melovio::format::voiceOrYune(vocal.voice_id);
             if (!vocal.external_voicebank_path.empty()) {
                 std::string err;
                 VoiceProfile ext_prof;
@@ -423,30 +432,31 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
                 }
             }
             display_label = prof.display + " (V3)";
+            singer_id = prof.id;
 
             Singer singer(prof);
             singer.set_tempo(bpm > 0.0 ? bpm : 120.0);
-            singer.natural(vocal.natural_amount);
-            singer.auto_expression(vocal.auto_expression);
-            if (vocal.humanize_on) singer.humanize();
-            if (!vocal.persona_name.empty() && vocal.persona_name != "Normal") {
-                singer.persona(vocal.persona_name, vocal.persona_amount);
-            }
+            applyV3Settings(singer, vocal);
 
             for (const auto& n : notes) {
                 if (n.duration_sec <= 0.005) continue;
                 if (n.speech_mode) {
-                    if (n.start_sec > singer.cursor()) singer.rest_sec(n.start_sec - singer.cursor());
+                    singer.rest_sec(n.start_sec - singer.cursor());   // say() speaks at the cursor
                     singer.say(n.lyric, n.duration_sec,
                                n.speech_kind.empty() ? "statement" : n.speech_kind,
                                n.midi_note, n.velocity, n.speech_accent);
                 } else {
                     NoteRef ref = singer.note_at(n.start_sec, n.midi_note, n.duration_sec,
                                                  n.lyric.empty() ? "あ" : n.lyric, n.velocity);
-                    ref.portamento(n.portamento);
+                    if (n.portamento >= 0.0f) ref.portamento(n.portamento);
                     if (n.vibrato_depth >= 0.0f) {
                         ref.vibrato(n.vibrato_depth, n.vibrato_rate, n.vibrato_delay, n.vibrato_fade);
                     }
+                    if (n.articulation > 0) ref.articulation(static_cast<wauvio::music::Articulation>(n.articulation));
+                    if (!n.persona.empty()) ref.persona(n.persona, n.persona_amount);
+                    if (!n.phrasing_preset.empty()) ref.phrase_preset(n.phrasing_preset, n.phrasing_amount);
+                    for (const auto& [name, value] : n.style)
+                        if (float Style::* field = style_field(name)) ref.style().*field = value;
                     Curve bend = n.pitch_bend;
                     if (!n.ornament.empty()) {
                         Curve orn = make_ornament(n.ornament, n.duration_sec, n.ornament_depth);
@@ -458,21 +468,24 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
 
             if (!vocal.phrase_pitch_curve.empty()) singer.phrase_pitch_curve(vocal.phrase_pitch_curve);
             for (std::size_t ch = 0u; ch < melovio::state::VocalTrackData::kNumExprChannels; ++ch) {
-                if (!vocal.expr_lanes[ch].empty()) singer.lane(kExprChannelNames[ch], vocal.expr_lanes[ch]);
+                if (!vocal.expr_lanes[ch].empty()) singer.lane(melovio::state::kExprLaneNames[ch], vocal.expr_lanes[ch]);
             }
 
             auto diag = singer.diagnostics();
             res.diagnostics.insert(res.diagnostics.end(), diag.begin(), diag.end());
 
-            if (vocal.ensemble_doubles > 0 || vocal.ensemble_harmony_semitones != 0) {
+            if (vocal.ensemble_doubles > 0 || vocal.ensemble_harmony_semitones != 0 || !vocal.more_harmonies.empty()) {
                 Ensemble ens;
                 ens.add(singer, "lead", 0.0f, 1.0f);
                 if (vocal.ensemble_doubles > 0) ens.add_double(singer, vocal.ensemble_doubles);
                 if (vocal.ensemble_harmony_semitones != 0) {
                     ens.add_harmony(singer, vocal.ensemble_harmony_semitones, "harmony",
-                                    0.35f, vocal.ensemble_harmony_gain);
+                                    vocal.ensemble_harmony_pan, vocal.ensemble_harmony_gain);
                 }
+                for (const auto& h : vocal.more_harmonies) ens.add_harmony(singer, h.semitones, "", h.pan, h.gain);
                 stereo = ens.render_stereo(sr);
+                const MicModel mic = micOf(vocal);
+                if (micIsOn(mic)) { apply_mic(stereo.L, sr, mic); apply_mic(stereo.R, sr, mic); }
                 if (vocal.vocal_fx_preset != "none" && !vocal.vocal_fx_preset.empty()) {
                     stereo = process_vocal(std::move(stereo), vocal.vocal_fx_preset, sr, bpm);
                 }
@@ -485,8 +498,9 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
         auto asset = std::make_shared<melovio::state::AudioAsset>();
         asset->display_name = display_label;
         asset->sample_rate = static_cast<std::uint32_t>(sr);
-        asset->left = std::move(stereo.L);
-        asset->right = std::move(stereo.R);
+        stereo.sub_flags = static_cast<std::uint8_t>(stereo.sub_flags | wauvio::SUB_VOCAL);
+        wauvio::merge_singers(stereo.singers, {wauvio::make_singer_tag(singer_id, static_cast<std::uint8_t>(vocal.vocal_generation))});
+        asset->assign(std::move(stereo));
         res.asset = std::move(asset);
     } catch (const std::exception& e) {
         res.error = e.what();
@@ -506,6 +520,7 @@ VocalRenderResult VocalRenderWorker::renderPreviewSync(const melovio::format::Mv
     res.is_preview = true;
 
     const int sr = (sample_rate > 0u) ? static_cast<int>(sample_rate) : 48000;
+    melovio::format::ensureV3VoicebankDir();
     try {
         VoiceProfile prof = melovio::format::resolveMvcToProfile(mvc);
         Singer singer(prof);
@@ -543,8 +558,7 @@ VocalRenderResult VocalRenderWorker::renderPreviewSync(const melovio::format::Mv
         auto asset = std::make_shared<melovio::state::AudioAsset>();
         asset->display_name = mvc.display_name + " (Preview)";
         asset->sample_rate = static_cast<std::uint32_t>(sr);
-        asset->left = std::move(stereo.L);
-        asset->right = std::move(stereo.R);
+        asset->assign(std::move(stereo));
         res.asset = std::move(asset);
         res.diagnostics = singer.diagnostics();
     } catch (const std::exception& e) {

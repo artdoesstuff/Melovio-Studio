@@ -15,15 +15,18 @@ jobs:
   build-linux:
     name: Linux (x86_64)
     runs-on: ubuntu-latest
+    # A program needs at least the glibc it was built with, so this builds on an old system: glibc 2.35 runs on
+    # Ubuntu and Pop!_OS 22.04, Debian 12, Fedora 36 and everything newer.
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Install Linux build & SDL3/OpenGL dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config \
+            git ca-certificates xvfb libgl1-mesa-dri \
             libgl1-mesa-dev libglu1-mesa-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxss-dev \
@@ -31,7 +34,13 @@ jobs:
             libdbus-1-dev libudev-dev libibus-1.0-dev \
             libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev \
-            libvorbis-dev
+            libvorbis-dev libdecor-0-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch the Yune voices
+        run: cmake -P cmake/fetch_voices.cmake
 
       - name: Configure (Release)
         run: |
@@ -40,7 +49,9 @@ jobs:
             -DMELOVIO_BUILD_APP=ON \
             -DMELOVIO_BUILD_TESTS=ON \
             -DSDL_SHARED=OFF \
-            -DSDL_STATIC=ON
+            -DSDL_STATIC=ON \
+            -DOpenGL_GL_PREFERENCE=LEGACY \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
 
       - name: Build
         run: cmake --build build --parallel
@@ -50,6 +61,7 @@ jobs:
 
       - name: Package Linux archive
         run: |
+          umask 022
           mkdir -p dist/melovio-studio-linux-x86_64
           cp build/melovio_studio dist/melovio-studio-linux-x86_64/
           cp README.md dist/melovio-studio-linux-x86_64/
@@ -63,11 +75,21 @@ jobs:
           chmod +x dist/melovio-studio-linux-x86_64/melovio_studio
           tar -C dist -czf melovio-studio-linux-x86_64.tar.gz melovio-studio-linux-x86_64
 
+      - name: Start the packaged app
+        run: |
+          mkdir try && tar -C try -xzf melovio-studio-linux-x86_64.tar.gz
+          cd try/melovio-studio-linux-x86_64
+          status=0
+          LIBGL_ALWAYS_SOFTWARE=1 SDL_AUDIO_DRIVER=dummy timeout 10 xvfb-run -a -s "-screen 0 1600x960x24" ./melovio_studio || status=$?
+          echo "exit status $status (124: still running after 10 seconds, as it should be)"
+          test "$status" = 124
+
+      # Uploaded as they are. Zipped again, they would unpack into a folder inside a folder.
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: melovio-studio-linux-x86_64
           path: melovio-studio-linux-x86_64.tar.gz
+          archive: false
 
   build-windows:
     name: Windows (x86_64 MSVC)
@@ -75,6 +97,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Fetch the Yune voices
+        shell: pwsh
+        run: cmake -P cmake/fetch_voices.cmake
 
       - name: Configure (Release)
         shell: pwsh
@@ -111,10 +137,10 @@ jobs:
           Compress-Archive -Path "$pkg" -DestinationPath "melovio-studio-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: melovio-studio-windows-x86_64
           path: melovio-studio-windows-x86_64.zip
+          archive: false
 
   release:
     name: Publish GitHub Release
@@ -123,10 +149,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release_assets
           merge-multiple: true
+          skip-decompress: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

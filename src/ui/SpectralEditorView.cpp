@@ -1,5 +1,7 @@
 #include "SpectralEditorView.hpp"
 
+#include "Widgets.hpp"
+
 #include "../dsp/SampleUtils.hpp"
 
 #include <imgui.h>
@@ -16,56 +18,33 @@ constexpr const char* kFftLabels[5] = {"512", "1024", "2048", "4096", "8192"};
 constexpr const char* kWinLabels[3] = {"Hann", "Blackman", "Hamming"};
 constexpr const char* kScaleLabels[2] = {"Linear", "Logarithmic"};
 constexpr const char* kMapLabels[3] = {"Magma", "Viridis", "Grayscale"};
-constexpr const char* kMasterPresetLabels[6] = {"Clean", "Warm", "Club", "Loud", "Gentle", "LoFi"};
 } // namespace
 
-SpectralEditorView::SpectralEditorView(melovio::state::Project& project,
-                                       melovio::engine::EngineBridge& engine,
-                                       melovio::dsp::PeakCacheWorker& peak_worker,
-                                       melovio::dsp::StftWorker& stft_worker,
-                                       melovio::dsp::LiveAnalyzers& live_analyzers)
-    : project_(project)
-    , engine_(engine)
-    , peak_worker_(peak_worker)
-    , stft_worker_(stft_worker)
-    , live_analyzers_(live_analyzers) {}
-
-std::shared_ptr<melovio::state::AudioAsset> SpectralEditorView::resolveActiveAsset(std::uint64_t* out_clip_id) {
-    if (project_.selected_clip_id != 0u) {
-        if (auto* c = project_.findClip(project_.selected_clip_id)) {
-            if (auto a = project_.findAsset(c->asset_id)) {
-                if (out_clip_id) *out_clip_id = c->id;
-                return a;
-            }
-        }
-    }
-    for (const auto& t : project_.tracks) {
-        for (const auto& c : t.clips) {
-            if (auto a = project_.findAsset(c.asset_id)) {
-                if (out_clip_id) *out_clip_id = c.id;
-                return a;
-            }
-        }
-    }
+std::shared_ptr<melovio::state::AudioAsset> clipOnShow(melovio::state::Project& project, std::uint64_t* clip_id) {
+    const auto take = [&](const melovio::state::Clip& c) {
+        auto a = project.findAsset(c.asset_id);
+        if (a && clip_id) *clip_id = c.id;
+        return a;
+    };
+    if (const auto* c = project.findClip(project.selected_clip_id))
+        if (auto a = take(*c)) return a;
+    for (const auto& t : project.tracks)
+        for (const auto& c : t.clips)
+            if (auto a = take(c)) return a;
     return nullptr;
 }
 
-void SpectralEditorView::commitEditedAsset(std::shared_ptr<melovio::state::AudioAsset> edited,
-                                           std::uint64_t clip_id) {
-    project_.registerAsset(edited);
-    peak_worker_.requestPeaks(edited);
-    if (auto* c = project_.findClip(clip_id)) {
-        c->asset_id = edited->id;
-        c->duration_sec = std::min(c->duration_sec, edited->durationSeconds());
-    }
-    project_.markDirty();
-    spec_dirty_ = true;
-}
+SpectralEditorView::SpectralEditorView(melovio::app::Studio& studio,
+                                       melovio::dsp::StftWorker& stft_worker,
+                                       melovio::dsp::LiveAnalyzers& live_analyzers)
+    : studio_(studio)
+    , project_(studio.project)
+    , stft_worker_(stft_worker)
+    , live_analyzers_(live_analyzers) {}
 
 void SpectralEditorView::render() {
     renderSpectrogramAndWaveform();
     renderLiveAnalyzers();
-    renderMasteringConsole();
 }
 
 void SpectralEditorView::renderSpectrogramAndWaveform() {
@@ -75,9 +54,9 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     }
 
     std::uint64_t clip_id = 0u;
-    auto asset = resolveActiveAsset(&clip_id);
+    const auto asset = clipOnShow(project_, &clip_id);
     if (!asset) {
-        ImGui::TextDisabled("Select or import an audio/vocal clip to inspect its spectrogram & waveform.");
+        ImGui::TextDisabled("Select a clip on the Arrange tab to see and edit its audio here.");
         ImGui::End();
         return;
     }
@@ -159,70 +138,7 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
 
     // ---- Sample-Accurate Editing Utilities Bar ----
     ImGui::Separator();
-    ImGui::Checkbox("Zero-X Snap", &zero_crossing_snap_);
-    ImGui::SameLine();
-    if (ImGui::Button("Normalize")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleNormalize(*copy, sel_start_, sel_end_);
-        commitEditedAsset(copy, clip_id);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Reverse")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleReverse(*copy, sel_start_, sel_end_);
-        commitEditedAsset(copy, clip_id);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Invert")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleInvertPhase(*copy, sel_start_, sel_end_);
-        commitEditedAsset(copy, clip_id);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Fade In")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleFade(*copy, sel_start_, sel_end_, true);
-        commitEditedAsset(copy, clip_id);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Fade Out")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleFade(*copy, sel_start_, sel_end_, false);
-        commitEditedAsset(copy, clip_id);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("DC Remove")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleRemoveDcOffset(*copy, sel_start_, sel_end_);
-        commitEditedAsset(copy, clip_id);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Silence")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleSilence(*copy, sel_start_, sel_end_);
-        commitEditedAsset(copy, clip_id);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Trim")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleTrimToRegion(*copy, sel_start_, sel_end_);
-        sel_anchor_ = 0u;
-        sel_start_ = 0u;
-        sel_end_ = copy->numFrames();
-        if (auto* c = project_.findClip(clip_id)) {
-            c->source_offset_sec = 0.0;
-        }
-        commitEditedAsset(copy, clip_id);
-    }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(68.0f);
-    ImGui::DragFloat("##GainDb", &gain_edit_db_, 0.25f, -24.0f, 24.0f, "%+.1fdB");
-    ImGui::SameLine();
-    if (ImGui::Button("Apply Gain")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        melovio::dsp::sampleApplyGainDb(*copy, sel_start_, sel_end_, gain_edit_db_);
-        commitEditedAsset(copy, clip_id);
-    }
+    renderEditTools(*asset, clip_id);
 
     // ---- Sample-Accurate Waveform Canvas ----
     const ImVec2 wave_avail = ImGui::GetContentRegionAvail();
@@ -327,6 +243,69 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     ImGui::End();
 }
 
+void SpectralEditorView::renderEditTools(const melovio::state::AudioAsset& asset, std::uint64_t clip_id) {
+    std::uint64_t track_id = 0u;
+    const auto* clip = project_.findClip(clip_id, &track_id);
+    const auto* track = project_.findTrack(track_id);
+    if (!clip || !track) return;
+
+    // The audio of a vocal or MIDI track is written anew whenever its notes change, so only a copy of it can be edited.
+    if (track->type != melovio::state::TrackType::Audio) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("This audio follows the notes of \"%s\".", track->name.c_str());
+        ImGui::SameLine();
+        if (ImGui::Button("Make an audio copy to edit")) {
+            const double start = clip->start_sec;
+            auto copy = melovio::dsp::cloneAsset(asset, project_.allocateId());
+            copy->display_name += " (audio)";
+            studio_.place(copy, start);
+            studio_.say("The copy is on an audio track. Mute the first track to hear only the copy.");
+        }
+        return;
+    }
+
+    ImGui::Checkbox("Snap to zero", &zero_crossing_snap_);
+    hint("Places the ends of the selection where the wave crosses zero, so cuts don't click.");
+
+    const auto edit = [&](const char* label, const char* help, const auto& change) {
+        flow(label);
+        const bool pressed = ImGui::Button(label);
+        hint(help);
+        if (!pressed) return;
+        auto copy = melovio::dsp::cloneAsset(asset, project_.allocateId());
+        change(*copy);
+        copy->modified_in_memory = true;
+        project_.registerAsset(copy);
+        studio_.peaks.requestPeaks(copy);
+        auto after = *clip;
+        after.asset_id = copy->id;
+        if (copy->numFrames() == asset.numFrames()) {
+            last_spec_asset_id_ = copy->id;   // keeps the selection
+        } else {
+            // Trimmed: what is left stays where it was heard.
+            const double cut = static_cast<double>(sel_start_) / asset.sample_rate;
+            after.start_sec = std::max(0.0, clip->start_sec + cut - clip->source_offset_sec);
+            after.source_offset_sec = 0.0;
+            after.duration_sec = std::max(0.01, copy->durationSeconds());
+        }
+        studio_.undo.pushAndExecute(std::make_unique<melovio::state::ModifyClipCommand>(project_, track_id, track_id, *clip, after, label));
+        clip = project_.findClip(clip_id);
+        spec_dirty_ = true;
+    };
+    edit("Normalize", "Makes the selection as loud as it goes without clipping.", [&](auto& a) { melovio::dsp::sampleNormalize(a, sel_start_, sel_end_); });
+    edit("Reverse", "Plays the selection backwards.", [&](auto& a) { melovio::dsp::sampleReverse(a, sel_start_, sel_end_); });
+    edit("Invert", "Turns the wave upside down.", [&](auto& a) { melovio::dsp::sampleInvertPhase(a, sel_start_, sel_end_); });
+    edit("Fade in", "", [&](auto& a) { melovio::dsp::sampleFade(a, sel_start_, sel_end_, true); });
+    edit("Fade out", "", [&](auto& a) { melovio::dsp::sampleFade(a, sel_start_, sel_end_, false); });
+    edit("Remove DC", "Centres a wave that sits above or below zero.", [&](auto& a) { melovio::dsp::sampleRemoveDcOffset(a, sel_start_, sel_end_); });
+    edit("Silence", "", [&](auto& a) { melovio::dsp::sampleSilence(a, sel_start_, sel_end_); });
+    edit("Trim", "Keeps only the selection.", [&](auto& a) { melovio::dsp::sampleTrimToRegion(a, sel_start_, sel_end_); });
+    flow("Gain +00.0 dB");
+    ImGui::SetNextItemWidth(68.0f);
+    ImGui::DragFloat("##GainDb", &gain_edit_db_, 0.25f, -24.0f, 24.0f, "%+.1f dB");
+    edit("Apply gain", "", [&](auto& a) { melovio::dsp::sampleApplyGainDb(a, sel_start_, sel_end_, gain_edit_db_); });
+}
+
 void SpectralEditorView::renderLiveAnalyzers() {
     if (!ImGui::Begin("Real-Time Analyzers")) {
         ImGui::End();
@@ -364,76 +343,6 @@ void SpectralEditorView::renderLiveAnalyzers() {
         ImGui::ProgressBar((corr + 1.0f) * 0.5f, ImVec2(-1.0f, 14.0f), "");
 
         ImGui::EndTable();
-    }
-
-    ImGui::End();
-}
-
-void SpectralEditorView::renderMasteringConsole() {
-    if (!ImGui::Begin("Mastering Console")) {
-        ImGui::End();
-        return;
-    }
-
-    int preset_i = static_cast<int>(master_settings_.preset);
-    if (ImGui::Combo("Master Preset", &preset_i, kMasterPresetLabels, 6)) {
-        master_settings_ = wauvio::fx::MasterSettings::for_preset(
-            static_cast<wauvio::fx::MasterPreset>(preset_i));
-    }
-
-    float target_lufs = static_cast<float>(master_settings_.target_lufs);
-    if (ImGui::SliderFloat("Target LUFS", &target_lufs, -24.0f, -6.0f, "%.1f LUFS")) {
-        master_settings_.target_lufs = target_lufs;
-    }
-    float ceil_db = static_cast<float>(master_settings_.ceiling_dbtp);
-    if (ImGui::SliderFloat("True-Peak Ceiling", &ceil_db, -3.0f, -0.1f, "%.2f dBTP")) {
-        master_settings_.ceiling_dbtp = ceil_db;
-    }
-    float glue = static_cast<float>(master_settings_.glue);
-    if (ImGui::SliderFloat("Bus Glue", &glue, 0.0f, 2.0f, "%.2f")) master_settings_.glue = glue;
-    float sat = static_cast<float>(master_settings_.saturation);
-    if (ImGui::SliderFloat("Saturation", &sat, 0.0f, 2.0f, "%.2f")) master_settings_.saturation = sat;
-    float width = static_cast<float>(master_settings_.width);
-    if (ImGui::SliderFloat("Stereo Width", &width, 0.0f, 2.0f, "%.2f")) master_settings_.width = width;
-    float tilt = static_cast<float>(master_settings_.tilt_db);
-    if (ImGui::SliderFloat("Tilt EQ", &tilt, -6.0f, 6.0f, "%+.1f dB")) master_settings_.tilt_db = tilt;
-    ImGui::Checkbox("Bass Mono (<120 Hz)", &master_settings_.bass_mono);
-
-    ImGui::Separator();
-    std::uint64_t clip_id = 0u;
-    auto asset = resolveActiveAsset(&clip_id);
-    ImGui::BeginDisabled(!asset);
-    if (ImGui::Button("Measure Loudness")) {
-        wauvio::StereoBuffer sb;
-        sb.L = asset->left;
-        sb.R = asset->right;
-        last_loudness_ = wauvio::fx::measure_loudness(sb, static_cast<int>(asset->sample_rate));
-        status_msg_ = "Measured loudness for " + asset->display_name;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Master Selected Clip")) {
-        auto copy = melovio::dsp::cloneAsset(*asset, project_.allocateId());
-        wauvio::StereoBuffer sb;
-        sb.L = copy->left;
-        sb.R = copy->right;
-        auto rep = wauvio::fx::master(sb, static_cast<int>(copy->sample_rate), master_settings_);
-        last_loudness_ = wauvio::fx::measure_loudness(sb, static_cast<int>(copy->sample_rate));
-        copy->left = std::move(sb.L);
-        copy->right = std::move(sb.R);
-        commitEditedAsset(copy, clip_id);
-        status_msg_ = rep.target_reached ? "Mastered (target LUFS reached)" : "Mastered clip";
-    }
-    ImGui::EndDisabled();
-
-    if (last_loudness_.valid) {
-        ImGui::Separator();
-        ImGui::Text("Integrated: %.2f LUFS", last_loudness_.integrated_lufs);
-        ImGui::Text("LRA:        %.2f LU", last_loudness_.loudness_range_lu);
-        ImGui::Text("True Peak:  %.2f dBTP", last_loudness_.true_peak_db);
-        ImGui::Text("Sample Pk:  %.2f dBFS", last_loudness_.sample_peak_db);
-    }
-    if (!status_msg_.empty()) {
-        ImGui::TextDisabled("%s", status_msg_.c_str());
     }
 
     ImGui::End();

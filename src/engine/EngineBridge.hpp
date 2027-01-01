@@ -1,16 +1,19 @@
 #pragma once
 
-#include "../dsp/RtFxChain.hpp"
 #include "../state/ProjectState.hpp"
 #include "EngineCommands.hpp"
 #include "LockFree.hpp"
 #include "Metronome.hpp"
+#include "MixGraph.hpp"
 #include "Transport.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace melovio::engine {
@@ -24,33 +27,12 @@ struct PreviewAudioHandle {
 };
 
 struct ArrangementSnapshot {
-    struct RenderClip {
-        std::shared_ptr<const melovio::state::AudioAsset> asset;
-        const float* left = nullptr;
-        const float* right = nullptr;
-        std::size_t asset_frames = 0u;
-        std::uint64_t start_sample = 0u;
-        std::uint64_t end_sample = 0u;
-        std::uint64_t source_offset_sample = 0u;
-        std::uint64_t fade_in_samples = 0u;
-        std::uint64_t fade_out_samples = 0u;
-        float gain = 1.0f;
-    };
+    std::unique_ptr<MixGraph> graph;
+};
 
-    struct RenderTrack {
-        float gain_l = 0.85f;
-        float gain_r = 0.85f;
-        float send_reverb = 0.0f;
-        float send_delay = 0.0f;
-        bool audible = true;
-        std::vector<RenderClip> clips;
-        melovio::dsp::RtFxChain fx_chain;
-    };
-
-    std::vector<RenderTrack> tracks;
-    melovio::dsp::RtFxChain master_fx;
-    wauvio::fx::FdnReverb aux_reverb;
-    wauvio::fx::StereoDelay aux_delay;
+/// The smart ducking of a mix, worked out in the background.
+struct DuckHandle {
+    std::shared_ptr<const DuckDips> dips;
 };
 
 class EngineBridge {
@@ -71,7 +53,13 @@ public:
 
     void syncArrangement(const melovio::state::Project& project);
     void playPreviewAsset(std::shared_ptr<const melovio::state::AudioAsset> asset);
-    void reclaimRetired() noexcept;
+    void stopPreview() noexcept;
+    /// Call once per frame from the thread that owns this object: frees what the audio thread is done with and hands it
+    /// newly computed smart ducking.
+    void reclaimRetired();
+    /// True while smart ducking is being worked out. Playback goes on with the last known one.
+    bool isDuckPending() const;
+    void waitForDuck();   ///< for tests
 
     bool sendCommand(const EngineCommand& cmd) noexcept;
     void play() noexcept;
@@ -98,10 +86,29 @@ private:
     void renderSubBlock(float* out_interleaved, std::size_t n,
                         float& peak_l, float& peak_r,
                         double& sum_sq_l, double& sum_sq_r) noexcept;
+    void requestDuck(const melovio::state::Project& project, int sample_rate);
+    void duckLoop();
+
+    // Smart ducking listens to the whole song first, so it runs on a thread of its own.
+    struct DuckJob {
+        melovio::state::Project project;
+        int sample_rate = 48000;
+    };
+    AssetRateCache rates_;
+    mutable std::mutex duck_mtx_;
+    std::condition_variable duck_cv_;
+    std::unique_ptr<DuckJob> duck_job_;
+    std::unique_ptr<DuckHandle> duck_done_;
+    std::atomic<bool> duck_stale_{false};   ///< a newer job makes the running one pointless
+    bool duck_running_ = false;
+    bool duck_quit_ = false;
+    bool duck_on_ = false;
+    std::thread duck_thread_;
 
     SpscRingBuffer<EngineCommand, kCommandQueueSize> cmd_queue_;
     SpscRingBuffer<ArrangementSnapshot*, kRetireQueueSize> retired_snapshots_;
     SpscRingBuffer<PreviewAudioHandle*, kRetireQueueSize> retired_previews_;
+    SpscRingBuffer<DuckHandle*, kRetireQueueSize> retired_ducks_;
     SpscRingBuffer<float, kAnalysisTapSamples> analysis_tap_;
     EngineTelemetry telemetry_;
 
@@ -110,16 +117,14 @@ private:
     MetronomeAndTone metronome_;
     ArrangementSnapshot* active_snapshot_ = nullptr;
     PreviewAudioHandle* active_preview_ = nullptr;
+    DuckHandle* active_duck_ = nullptr;
+    std::uint64_t next_pos_ = 0u;       ///< where the mix goes on if nobody jumps
+    bool needs_sync_ = true;
     float master_gain_ = 0.85f;
 
     std::array<float, kMaxBlockFrames> mix_l_{};
     std::array<float, kMaxBlockFrames> mix_r_{};
-    std::array<float, kMaxBlockFrames> tr_l_{};
-    std::array<float, kMaxBlockFrames> tr_r_{};
-    std::array<float, kMaxBlockFrames> aux_rv_l_{};
-    std::array<float, kMaxBlockFrames> aux_rv_r_{};
-    std::array<float, kMaxBlockFrames> aux_dl_l_{};
-    std::array<float, kMaxBlockFrames> aux_dl_r_{};
+    std::array<float, EngineTelemetry::kMaxMeterTracks> peaks_{};
 };
 
 } // namespace melovio::engine

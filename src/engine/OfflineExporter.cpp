@@ -1,6 +1,6 @@
 #include "OfflineExporter.hpp"
 
-#include "../dsp/RtFxChain.hpp"
+#include "MixGraph.hpp"
 
 #include <wauvio/ext.hpp>
 #include <wauvio/ext/files/converter.hpp>
@@ -9,8 +9,48 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <memory>
+#include <unordered_map>
+#include <vector>
 
 namespace melovio::engine {
+
+namespace {
+
+/// What Wauvio writes into its watermark: where the audio of these tracks comes from and who sings in it.
+wauvio::StereoBuffer originOf(const melovio::state::Project& project, const std::vector<std::size_t>& tracks) {
+    wauvio::StereoBuffer o;
+    wauvio::WatermarkMix marks;
+    const auto add = [&](const melovio::state::Track& t) {
+        for (const auto& c : t.clips) {
+            const auto a = project.findAsset(c.asset_id);
+            if (!a) continue;
+            o.provenance = static_cast<std::uint8_t>(o.provenance | a->provenance);
+            o.sub_flags = static_cast<std::uint8_t>(o.sub_flags | a->sub_flags);
+            marks.add(a->watermarked);
+            wauvio::merge_singers(o.singers, a->singers);
+        }
+        if (!t.fx_chain.empty() || t.sidechain.enabled || t.vocoder.enabled || project.smart_duck > 0.0f)
+            o.sub_flags = static_cast<std::uint8_t>(o.sub_flags | wauvio::SUB_FX);
+    };
+    for (const std::size_t i : tracks) {
+        const auto& t = project.tracks[i];
+        add(t);
+        if (t.vocoder.enabled)   // its words come from another track, which may be muted
+            if (const auto* voice = project.findTrack(t.vocoder.voice_track)) add(*voice);
+    }
+    o.watermarked = marks.marked();
+    return o;
+}
+
+void applyOrigin(wauvio::StereoBuffer& audio, const wauvio::StereoBuffer& origin) {
+    audio.provenance = origin.provenance;
+    audio.sub_flags = origin.sub_flags;
+    audio.watermarked = origin.watermarked;
+    audio.singers = origin.singers;
+}
+
+} // namespace
 
 OfflineExporter::~OfflineExporter() {
     if (worker_.joinable()) worker_.join();
@@ -54,6 +94,108 @@ bool OfflineExporter::startExport(const melovio::state::Project& project, const 
     return true;
 }
 
+wauvio::fx::MasterSettings masterSettings(const melovio::state::MasterData& m) {
+    wauvio::fx::MasterSettings s;
+    s.preset = static_cast<wauvio::fx::MasterPreset>(std::clamp(m.preset, 0, 5));
+    s.target_lufs = m.target_lufs;
+    s.ceiling_dbtp = m.ceiling_dbtp;
+    s.glue = m.glue;
+    s.saturation = m.saturation;
+    s.width = m.width;
+    s.tilt_db = m.tilt_db;
+    s.bass_mono = m.bass_mono;
+    return s;
+}
+
+wauvio::StereoBuffer OfflineExporter::mixDown(const melovio::state::Project& project, const ExportOptions& opts,
+                                              std::atomic<float>* progress_out) {
+    namespace fs = std::filesystem;
+    const int sr = static_cast<int>(opts.sample_rate > 0u ? opts.sample_rate : 48000u);
+    AssetRateCache rates;
+    const auto progress = [&](double p) { if (progress_out) progress_out->store(static_cast<float>(p), std::memory_order_relaxed); };
+
+    // Smart ducking has to hear the whole song before it can start.
+    const auto dips = computeDuckDips(project, sr, rates);
+    if (dips) progress(0.3);
+
+    auto graph = std::make_unique<MixGraph>(project, sr, rates);
+    const auto song = std::max<std::size_t>(static_cast<std::size_t>(graph->endSample()), static_cast<std::size_t>(sr));
+    const double tail = std::clamp(graph->tailSeconds(), 1.0, 20.0);
+    std::size_t frames = song + static_cast<std::size_t>(tail * sr);
+    wauvio::StereoBuffer master_mix(frames, 0.0f);
+
+    std::vector<std::size_t> stems;
+    if (opts.export_stems)
+        for (std::size_t i = 0u; i < graph->trackCount(); ++i) if (graph->audible(i)) stems.push_back(i);
+
+    // Stems are whole songs in memory, so only a few are collected per pass.
+    constexpr std::size_t kStemsPerPass = 8u;
+    const std::size_t passes = std::max<std::size_t>(1u, (stems.size() + kStemsPerPass - 1u) / kStemsPerPass);
+    for (std::size_t pass = 0u; pass < passes; ++pass) {
+        struct Stems final : MixGraph::Listener {
+            std::unordered_map<std::size_t, wauvio::StereoBuffer> audio;
+            bool mix = true;
+            void onTrack(std::size_t track, std::uint64_t pos, const float* l, const float* r, std::size_t n) override {
+                const auto it = audio.find(track);
+                if (it == audio.end()) return;
+                std::copy_n(l, n, it->second.L.data() + pos);
+                std::copy_n(r, n, it->second.R.data() + pos);
+            }
+            bool wantsMix() const override { return mix; }
+        } keep;
+        keep.mix = (pass == 0u);
+        for (std::size_t k = pass * kStemsPerPass; k < std::min(stems.size(), (pass + 1u) * kStemsPerPass); ++k)
+            keep.audio.emplace(stems[k], wauvio::StereoBuffer(frames, 0.0f));
+
+        if (pass > 0u) graph = std::make_unique<MixGraph>(project, sr, rates);
+        graph->setDips(dips.get());
+        graph->syncTo(0u);
+        std::vector<float> l(MixGraph::kBlock), r(MixGraph::kBlock);
+        for (std::size_t pos = 0u; pos < frames; pos += MixGraph::kBlock) {
+            const std::size_t n = std::min(MixGraph::kBlock, frames - pos);
+            graph->render(pos, l.data(), r.data(), n, nullptr, 0u, &keep);
+            if (pass == 0u) {
+                std::copy_n(l.data(), n, master_mix.L.data() + pos);
+                std::copy_n(r.data(), n, master_mix.R.data() + pos);
+            }
+            if (pos % (MixGraph::kBlock * 64u) == 0u)
+                progress(0.3 + 0.5 * (static_cast<double>(pass) + static_cast<double>(pos) / static_cast<double>(frames)) / static_cast<double>(passes));
+        }
+
+        if (pass == 0u) {
+            // The tail ends where nothing is heard any more, a second after the song at the earliest.
+            const auto quiet = [&](std::size_t i) { return std::fabs(master_mix.L[i]) < 3e-5f && std::fabs(master_mix.R[i]) < 3e-5f; };
+            const std::size_t shortest = song + static_cast<std::size_t>(sr);
+            while (frames > shortest && quiet(frames - 1u)) --frames;
+            master_mix.resize(frames);
+        }
+        for (auto& [track, audio] : keep.audio) {
+            audio.resize(frames);
+            const auto origin = originOf(project, {track});
+            applyOrigin(audio, origin);
+            const fs::path base(opts.output_path);
+            const fs::path stem_path = base.parent_path() / (base.stem().string() + "_stem_" + std::to_string(track + 1u) + ".wav");
+            wauvio::RenderOptions ro;
+            ro.sample_rate = sr;
+            ro.bit_depth = opts.bit_depth;
+            ro.normalize = false;
+            wauvio::render(audio, stem_path.string(), ro);
+        }
+    }
+
+    std::vector<std::size_t> heard;
+    for (std::size_t i = 0u; i < graph->trackCount(); ++i) if (graph->audible(i)) heard.push_back(i);
+    applyOrigin(master_mix, originOf(project, heard));
+    if (!project.master_fx_chain.empty()) master_mix.sub_flags = static_cast<std::uint8_t>(master_mix.sub_flags | wauvio::SUB_FX);
+    wauvio::apply_gain(master_mix, project.master_gain);
+
+    if (opts.apply_mastering) {
+        progress(0.85);
+        wauvio::fx::master(master_mix, sr, opts.master_settings);
+    }
+    return master_mix;
+}
+
 bool OfflineExporter::exportSync(const melovio::state::Project& project,
                                  const ExportOptions& opts,
                                  std::atomic<float>* progress_out,
@@ -64,110 +206,9 @@ bool OfflineExporter::exportSync(const melovio::state::Project& project,
         return false;
     }
 
-    const int sr = static_cast<int>(opts.sample_rate > 0u ? opts.sample_rate : 48000u);
-    double max_end_sec = 1.0;
-    for (const auto& t : project.tracks) {
-        for (const auto& c : t.clips) {
-            max_end_sec = std::max(max_end_sec, c.start_sec + c.duration_sec);
-        }
-    }
-    const std::size_t total_frames = static_cast<std::size_t>(std::ceil((max_end_sec + 1.0) * sr));
-    wauvio::StereoBuffer master_mix(total_frames, 0.0f);
-    // Reuse a single track buffer across all tracks to avoid peak RAM spikes on large projects
-    wauvio::StereoBuffer tr_buf(total_frames, 0.0f);
-
-    bool any_solo = false;
-    for (const auto& t : project.tracks) if (t.solo) { any_solo = true; break; }
-
-    const std::size_t num_tracks = std::max<std::size_t>(1u, project.tracks.size());
-    for (std::size_t ti = 0u; ti < project.tracks.size(); ++ti) {
-        const auto& t = project.tracks[ti];
-        const bool audible = any_solo ? t.solo : !t.mute;
-        if (!audible) continue;
-
-        std::fill(tr_buf.L.begin(), tr_buf.L.end(), 0.0f);
-        std::fill(tr_buf.R.begin(), tr_buf.R.end(), 0.0f);
-
-        for (const auto& c : t.clips) {
-            auto asset = project.findAsset(c.asset_id);
-            if (!asset || asset->numFrames() == 0u) continue;
-
-            // Resample clip on the fly if export SR differs from asset SR
-            const std::vector<float>* src_l = &asset->left;
-            const std::vector<float>* src_r = (asset->right.size() == asset->left.size()) ? &asset->right : &asset->left;
-            std::vector<float> resamp_l;
-            std::vector<float> resamp_r;
-            const int asset_sr = (asset->sample_rate > 0u) ? static_cast<int>(asset->sample_rate) : sr;
-            if (asset_sr != sr) {
-                resamp_l = wauvio::fx::resample_linear(asset->left, asset_sr, sr);
-                if (asset->right.size() == asset->left.size() && asset->right != asset->left) {
-                    resamp_r = wauvio::fx::resample_linear(asset->right, asset_sr, sr);
-                    src_r = &resamp_r;
-                } else {
-                    src_r = &resamp_l;
-                }
-                src_l = &resamp_l;
-            }
-            const std::size_t src_frames = src_l->size();
-
-            const std::size_t start_i = static_cast<std::size_t>(std::max(0.0, c.start_sec * sr));
-            const std::size_t dur_i = static_cast<std::size_t>(std::max(0.0, c.duration_sec * sr));
-            const std::size_t off_i = static_cast<std::size_t>(std::max(0.0, c.source_offset_sec * sr));
-            const std::size_t fin_i = static_cast<std::size_t>(std::max(0.0, c.fade_in_sec * sr));
-            const std::size_t fout_i = static_cast<std::size_t>(std::max(0.0, c.fade_out_sec * sr));
-
-            for (std::size_t k = 0u; k < dur_i && (start_i + k) < total_frames; ++k) {
-                const std::size_t src = off_i + k;
-                if (src >= src_frames) break;
-                float env = c.gain;
-                if (fin_i > 0u && k < fin_i) env *= static_cast<float>(k) / static_cast<float>(fin_i);
-                const std::size_t rem = dur_i - k;
-                if (fout_i > 0u && rem <= fout_i) env *= static_cast<float>(rem) / static_cast<float>(fout_i);
-                tr_buf.L[start_i + k] += (*src_l)[src] * env;
-                tr_buf.R[start_i + k] += (*src_r)[src] * env;
-            }
-        }
-
-        auto chain = melovio::dsp::buildPreparedFxChain(t.fx_chain, sr);
-        chain.processInPlace(tr_buf.L.data(), tr_buf.R.data(), total_frames);
-
-        const double pan_norm = (std::clamp(static_cast<double>(t.pan), -1.0, 1.0) + 1.0) * 0.5;
-        const float gl = t.gain * static_cast<float>(std::cos(pan_norm * wauvio::PI * 0.5));
-        const float gr = t.gain * static_cast<float>(std::sin(pan_norm * wauvio::PI * 0.5));
-
-        for (std::size_t i = 0u; i < total_frames; ++i) {
-            tr_buf.L[i] *= gl;
-            tr_buf.R[i] *= gr;
-            master_mix.L[i] += tr_buf.L[i];
-            master_mix.R[i] += tr_buf.R[i];
-        }
-
-        if (opts.export_stems) {
-            const fs::path base(opts.output_path);
-            const fs::path stem_path = base.parent_path() /
-                (base.stem().string() + "_stem_" + std::to_string(ti + 1u) + ".wav");
-            wauvio::RenderOptions ro;
-            ro.sample_rate = sr;
-            ro.bit_depth = opts.bit_depth;
-            ro.normalize = false;
-            wauvio::render(tr_buf, stem_path.string(), ro);
-        }
-
-        if (progress_out) {
-            progress_out->store(0.75f * static_cast<float>(ti + 1u) / static_cast<float>(num_tracks),
-                                std::memory_order_relaxed);
-        }
-    }
-
-    auto mchain = melovio::dsp::buildPreparedFxChain(project.master_fx_chain, sr);
-    mchain.processInPlace(master_mix.L.data(), master_mix.R.data(), total_frames);
-    wauvio::apply_gain(master_mix, project.master_gain);
-
-    if (opts.apply_mastering) {
-        wauvio::fx::master(master_mix, sr, opts.master_settings);
-    }
-
     try {
+        const int sr = static_cast<int>(opts.sample_rate > 0u ? opts.sample_rate : 48000u);
+        const auto master_mix = mixDown(project, opts, progress_out);
         std::string ext = fs::path(opts.output_path).extension().string();
         for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 

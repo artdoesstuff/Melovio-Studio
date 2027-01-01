@@ -2,75 +2,70 @@
 
 #include <SDL3/SDL.h>
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace melovio::app {
 
-enum class FileDialogKind {
-    ImportAudio = 0,
-    ImportMidi,
-    ImportVocalMidi,
-    ImportLyricsTxt,
-    ExportMidi,
-    OpenProject,
-    SaveProject,
-    OpenVoicebank,
-    ImportWvcToMvc,
-    SaveMvcVoice,
-    ExportWvcVoice,
-    OpenSoundFont,
-    ExportAudio,
-    OpenMaslScript,
-    SaveMaslScript
-};
+/// A name and its file endings, for example {"WAV Audio", "wav;wave"}. "All Files" is added to every list.
+using FileFilters = std::vector<std::pair<std::string, std::string>>;
 
-struct FileDialogResult {
-    FileDialogKind kind = FileDialogKind::ImportAudio;
-    std::vector<std::string> paths;
-    bool cancelled = false;
-};
-
-/// Thread-safe wrapper around SDL3 async native file open/save dialogs.
-/// Uses a shared_ptr state block so late OS callbacks can never dereference a destroyed manager.
-class FileDialogManager {
+/// The system's open and save dialogs. They answer on a thread of the system's choice, so what is to be done with the answer
+/// runs in poll(), on the interface thread.
+class FileDialogs {
 public:
-    FileDialogManager();
+    explicit FileDialogs(SDL_Window* window) : window_(window), answers_(std::make_shared<Answers>()) {}
 
-    void showImportAudioDialog(SDL_Window* window);
-    void showImportMidiDialog(SDL_Window* window);
-    void showImportVocalMidiDialog(SDL_Window* window);
-    void showImportLyricsDialog(SDL_Window* window);
-    void showExportMidiDialog(SDL_Window* window);
-    void showOpenProjectDialog(SDL_Window* window);
-    void showSaveProjectDialog(SDL_Window* window);
-    void showOpenVoicebankDialog(SDL_Window* window);
-    void showImportWvcToMvcDialog(SDL_Window* window);
-    void showSaveMvcVoiceDialog(SDL_Window* window);
-    void showExportWvcVoiceDialog(SDL_Window* window);
-    void showOpenSoundFontDialog(SDL_Window* window);
-    void showExportAudioDialog(SDL_Window* window);
-    void showOpenMaslDialog(SDL_Window* window);
-    void showSaveMaslDialog(SDL_Window* window);
+    void open(FileFilters filters, std::function<void(const std::string&)> then);
+    void openMany(FileFilters filters, std::function<void(const std::vector<std::string>&)> then);
 
-    std::vector<FileDialogResult> pollResults();
+    /// Adds `.extension` when the chosen name has none of the listed endings.
+    void save(FileFilters filters, std::function<void(const std::string&)> then, std::function<void()> cancelled = {});
+
+    void poll();
 
 private:
-    struct SharedState {
+    struct Answers {
         std::mutex mtx;
-        std::vector<FileDialogResult> results;
+        std::vector<std::function<void()>> ready;
     };
-
-    struct PendingRequest {
-        std::shared_ptr<SharedState> state;
-        FileDialogKind kind = FileDialogKind::ImportAudio;
+    struct Request {
+        std::shared_ptr<Answers> answers;   ///< a late answer never reaches a closed window
+        FileFilters filters;
+        std::vector<SDL_DialogFileFilter> sdl;
+        std::function<void(const std::vector<std::string>&)> then;
+        std::function<void()> cancelled;
     };
+    Request* prepare(FileFilters filters) const;
+    static void SDLCALL onAnswer(void* userdata, const char* const* files, int filter);
 
-    static void SDLCALL onDialogComplete(void* userdata, const char* const* filelist, int filter);
-
-    std::shared_ptr<SharedState> state_;
+    SDL_Window* window_;
+    std::shared_ptr<Answers> answers_;
 };
+
+/// The file kinds of Studio.
+namespace files {
+inline const FileFilters audio{{"Audio", "wav;mp3;flac;ogg;m4a;aiff;opus"}};
+inline const FileFilters wav{{"WAV Audio", "wav"}};
+inline const FileFilters mixdown{{"WAV Audio", "wav"}, {"FLAC Audio", "flac"}, {"MP3 Audio", "mp3"}, {"OGG Vorbis", "ogg"}};
+inline const FileFilters midi{{"MIDI File", "mid;midi"}};
+inline const FileFilters lyrics{{"Lyrics", "txt;lrc"}};
+inline const FileFilters project{{"Melovio Project", "mvp"}};
+inline const FileFilters voices{{"Voices", "wvb;mvc;wvc"}};
+inline const FileFilters mvc{{"Melovio Voice", "mvc"}};
+inline const FileFilters wvc{{"Wauvio Voice", "wvc"}};
+inline const FileFilters soundfont{{"SoundFont 2", "sf2"}};
+inline const FileFilters preset{{"Wauvio Instrument", "winst"}};
+inline const FileFilters genre{{"Wauvio Genre", "wgp"}};
+inline const FileFilters sfx{{"Wauvio Sound Effect", "wsfx"}};
+inline const FileFilters scene{{"Wauvio Scene", "wscene"}};
+inline const FileFilters score{{"Wauvio Score", "wscore"}};
+inline const FileFilters chords{{"Wauvio Chords and Motifs", "wcp"}};
+inline const FileFilters masl{{"MASL Animation", "masl"}};
+} // namespace files
 
 } // namespace melovio::app

@@ -518,4 +518,88 @@ private:
     std::string desc_;
 };
 
+/// What the mixer sets on a track, or on the master (track id 0).
+struct MixState {
+    float gain = 1.0f;
+    float pan = 0.0f;
+    float send_reverb = 0.0f;
+    float send_delay = 0.0f;
+    bool mute = false;
+    bool solo = false;
+    bool in_front = false;
+    std::vector<FxSlotState> fx;
+    VocoderData vocoder;
+    SidechainData sidechain;
+    float smart_duck = 0.0f;   ///< master only
+
+    static MixState of(const Project& p, std::uint64_t track_id) {
+        MixState m;
+        if (const auto* t = p.findTrack(track_id)) {
+            m = {t->gain, t->pan, t->send_reverb, t->send_delay, t->mute, t->solo, t->in_front, t->fx_chain, t->vocoder, t->sidechain, 0.0f};
+        } else {
+            m.gain = p.master_gain;
+            m.fx = p.master_fx_chain;
+            m.smart_duck = p.smart_duck;
+        }
+        return m;
+    }
+    void to(Project& p, std::uint64_t track_id) const {
+        if (track_id == 0u) {
+            p.master_gain = gain;
+            p.master_fx_chain = fx;
+            p.smart_duck = smart_duck;
+        } else if (auto* t = p.findTrack(track_id)) {
+            t->gain = gain;
+            t->pan = pan;
+            t->send_reverb = send_reverb;
+            t->send_delay = send_delay;
+            t->mute = mute;
+            t->solo = solo;
+            t->in_front = in_front;
+            t->fx_chain = fx;
+            t->vocoder = vocoder;
+            t->sidechain = sidechain;
+        }
+        p.markDirty();
+    }
+};
+
+class ModifyMixCommand final : public ICommand {
+public:
+    ModifyMixCommand(Project& proj, std::uint64_t track_id, MixState before, MixState after, std::string desc)
+        : proj_(proj), track_id_(track_id), before_(std::move(before)), after_(std::move(after)), desc_(std::move(desc)) {}
+
+    bool execute() override {
+        if (track_id_ != 0u && !proj_.findTrack(track_id_)) return false;
+        after_.to(proj_, track_id_);
+        return true;
+    }
+    void undo() override { before_.to(proj_, track_id_); }
+    std::string label() const override { return desc_; }
+
+private:
+    Project& proj_;
+    std::uint64_t track_id_;
+    MixState before_;
+    MixState after_;
+    std::string desc_;
+};
+
+/// Swaps the mastering settings.
+class ModifyMasteringCommand final : public ICommand {
+public:
+    ModifyMasteringCommand(Project& proj, MasterData before, MasterData after, std::string desc)
+        : proj_(proj), before_(before), after_(after), desc_(std::move(desc)) {}
+
+    bool execute() override { proj_.mastering = after_; proj_.markDirty(); return true; }
+    void undo() override { proj_.mastering = before_; proj_.markDirty(); }
+    std::string label() const override { return desc_; }
+
+private:
+    Project& proj_;
+    MasterData before_;
+    MasterData after_;
+    std::string desc_;
+};
+
 } // namespace melovio::state

@@ -65,7 +65,7 @@ void AudioSettingsModal::render() {
             if (ImGui::BeginCombo("Output Device", preview)) {
                 for (int i = 0; i < static_cast<int>(outs.size()); ++i) {
                     const bool is_sel = (i == selected_output_idx_);
-                    if (ImGui::Selectable(outs[static_cast<std::size_t>(i)].name.c_str(), is_sel)) {
+                    if (ImGui::Selectable((outs[static_cast<std::size_t>(i)].name + "##" + std::to_string(i)).c_str(), is_sel)) {
                         selected_output_idx_ = i;
                     }
                     if (is_sel) ImGui::SetItemDefaultFocus();
@@ -79,7 +79,7 @@ void AudioSettingsModal::render() {
             if (ImGui::BeginCombo("Input Device", preview)) {
                 for (int i = 0; i < static_cast<int>(ins.size()); ++i) {
                     const bool is_sel = (i == selected_input_idx_);
-                    if (ImGui::Selectable(ins[static_cast<std::size_t>(i)].name.c_str(), is_sel)) {
+                    if (ImGui::Selectable((ins[static_cast<std::size_t>(i)].name + "##" + std::to_string(i)).c_str(), is_sel)) {
                         selected_input_idx_ = i;
                     }
                     if (is_sel) ImGui::SetItemDefaultFocus();

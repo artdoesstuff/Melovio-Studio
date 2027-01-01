@@ -200,6 +200,485 @@ int main() {
         CHECK(f2_before_closure(0.f) < 1.005f, "vc_transition = 0: F2 has not moved 8 ms before the vowel ends (V2 behaviour)");
         CHECK(f2_before_closure(1.f) > 1.10f, "vc_transition = 1: F2 of /o/ has risen toward /k/ by the end of the vowel");
     }
+    // ---- V3.6 Japanese vocal elision ----
+    {
+        // 1. Vowel hiatus (さ -> い) suppresses the artificial re-articulation dip when elision > 0
+        auto min_hiatus_amp = [](float el) {
+            Singer s; s.natural(0.f); s.auto_expression(false); s.elision(el);
+            s.style().legato = 0.5f; s.note_sec(64, 0.25, "さ"); s.note_sec(66, 0.25, "い");
+            KeyTrack kt = s.key_track();
+            float a_ref = kt.at(0.15)[AMP], a_min = a_ref;
+            for (double t = 0.20; t <= 0.32; t += 0.001) a_min = std::min(a_min, kt.at(t)[AMP]);
+            return a_min / std::max(1e-5f, a_ref);
+        };
+        CHECK(min_hiatus_amp(0.8f) > min_hiatus_amp(0.0f) + 0.10f, "V3.6 elision smooths vowel-to-vowel hiatus (さ->い) dip");
+
+        // 2. Intervocalic /h/ stays partially voiced [ɦ] under elision
+        auto min_medial_h_voice = [](float el) {
+            Singer s; s.natural(0.f); s.auto_expression(false); s.elision(el);
+            s.note_sec(64, 0.25, "の"); s.note_sec(66, 0.25, "は");
+            KeyTrack kt = s.key_track();
+            float vmin = 1.f;
+            for (double t = 0.16; t <= 0.26; t += 0.001) vmin = std::min(vmin, kt.at(t)[VOICE]);
+            return vmin;
+        };
+        CHECK(min_medial_h_voice(0.0f) < 0.05f, "elision = 0: intervocalic /h/ drops voicing to 0 (V3.5 behaviour)");
+        CHECK(min_medial_h_voice(0.8f) > 0.30f, "V3.6 elision voices intervocalic /h/ as [ɦ]");
+
+        // 3. Intervocalic tap /r/ stays fuller (no deep amplitude hole) under elision
+        auto min_tap_amp = [](float el) {
+            Singer s; s.natural(0.f); s.auto_expression(false); s.elision(el);
+            s.note_sec(64, 0.25, "く"); s.note_sec(66, 0.25, "ら");
+            KeyTrack kt = s.key_track();
+            float a_ref = kt.at(0.15)[AMP], a_min = a_ref;
+            for (double t = 0.20; t <= 0.27; t += 0.001) a_min = std::min(a_min, kt.at(t)[AMP]);
+            return a_min / std::max(1e-5f, a_ref);
+        };
+        CHECK(min_tap_amp(0.8f) > min_tap_amp(0.0f) + 0.15f, "V3.6 elision keeps intervocalic tap /r/ connected");
+
+        // 4. .wvc round-trip preserves style elision
+        VoiceProfile vp, vp2 = default_profile(); std::string err;
+        make_voice("yune", vp, &err); vp.style.elision = 0.82f;
+        CHECK(profile_from_text(profile_to_text(vp), vp2, &err) && std::fabs(vp2.style.elision - 0.82f) < 1e-3f,
+              "V3.6 style elision survives .wvc round trip");
+    }
+    // ---- V3.7 phrase shaping, fast clarity, fricative polish, body warmth & phrasing shortcuts ----
+    {
+        // 1. V3.7 toggles at 0 produce deterministic V3.6-parity output and differ from V3.7 defaults
+        auto make_s = [](bool v37) {
+            Singer s; s.natural(0.f); s.auto_expression(false);
+            if (!v37) s.phrasing_preset("classic_v36");
+            s.note_sec(69, 0.35, "さ"); s.note_sec(74, 0.35, "く"); s.note_sec(71, 0.50, "ら");
+            return s;
+        };
+        Buffer b36 = make_s(false).render(), b37 = make_s(true).render();
+        CHECK(finite(b36) && finite(b37) && !same(b36, b37), "V3.7 defaults shape audio distinctly from classic_v36 baseline");
+
+        // 2. Item 1: phrase_shaping builds tension on melodic peaks and relaxes phrase-final tails
+        {
+            Singer s0, s1;
+            s0.natural(0.f); s0.auto_expression(false); s0.phrasing_preset("classic_v36");
+            s1.natural(0.f); s1.auto_expression(false); s1.phrasing_preset("classic_v36"); s1.phrase_shaping(0.8f);
+            for (Singer* sp : { &s0, &s1 }) {
+                sp->note_sec(64, 0.30, "あ"); sp->note_sec(74, 0.35, "あ"); sp->note_sec(67, 0.50, "あ");
+            }
+            CHECK(!same(s0.render(), s1.render()), "V3.7 phrase_shaping modulates phrase effort and release");
+            // Voice-adaptive reg_auto passaggio: high-register note differs cleanly with phrase_shaping on vs off
+            VoiceProfile itsuki; std::string err;
+            CHECK(make_voice("itsuki", itsuki, &err), "itsuki voice loads for male passaggio check");
+            Singer m0(itsuki), m1(itsuki);
+            m0.natural(0.f); m0.auto_expression(false); m0.phrasing_preset("classic_v36"); m0.style().reg_auto = 0.7f;
+            m1.natural(0.f); m1.auto_expression(false); m1.phrasing_preset("classic_v36"); m1.phrase_shaping(0.8f); m1.style().reg_auto = 0.7f;
+            m0.note_sec(66, 0.5, "あ"); m1.note_sec(66, 0.5, "あ");
+            CHECK(!same(m0.render(), m1.render()), "V3.7 phrase_shaping adapts reg_auto passaggio to voice range (male voice)");
+        }
+
+        // 3. Item 2: fast_clarity tightens fast-passage articulation (< 100 ms) without altering slow notes
+        {
+            auto fast_run = [](float fc) {
+                Singer s; s.natural(0.f); s.auto_expression(false); s.phrasing_preset("classic_v36"); s.fast_clarity(fc);
+                for (const char* l : { "さ", "た", "か", "ら" }) s.note_sec(69, 0.085, l);
+                return s.render();
+            };
+            auto slow_run = [](float fc) {
+                Singer s; s.natural(0.f); s.auto_expression(false); s.phrasing_preset("classic_v36"); s.fast_clarity(fc);
+                for (const char* l : { "さ", "た" }) s.note_sec(69, 0.40, l);
+                return s.render();
+            };
+            CHECK(!same(fast_run(0.f), fast_run(0.8f)), "V3.7 fast_clarity adjusts fast 180 BPM articulation");
+            CHECK(same(slow_run(0.f), slow_run(0.8f)), "V3.7 fast_clarity leaves slow notes (> 220 ms) untouched");
+        }
+
+        // 4. Item 3: fricative_polish & body_warmth are independently toggleable and streaming-invariant
+        {
+            Singer sf0, sf1, sw1;
+            sf0.natural(0.f); sf0.auto_expression(false); sf0.phrasing_preset("classic_v36");
+            sf1.natural(0.f); sf1.auto_expression(false); sf1.phrasing_preset("classic_v36"); sf1.fricative_polish(0.8f);
+            sw1.natural(0.f); sw1.auto_expression(false); sw1.phrasing_preset("classic_v36"); sw1.body_warmth(0.8f);
+            for (Singer* sp : { &sf0, &sf1, &sw1 }) { sp->note_sec(69, 0.35, "さ"); sp->note_sec(69, 0.35, "し"); }
+            Buffer bf0 = sf0.render(), bf1 = sf1.render(), bw1 = sw1.render();
+            CHECK(!same(bf0, bf1), "V3.7 fricative_polish shapes sibilants independently");
+            CHECK(!same(bf0, bw1), "V3.7 body_warmth shapes vocal body/Klatt-honk independently");
+            // Streaming chunk invariance with full V3.7 DSP enabled
+            Singer st_s; st_s.note_sec(69, 0.30, "/~さ"); st_s.note_sec(74, 0.30, "!し"); st_s.note_sec(71, 0.45, "ら\\");
+            Buffer whole = st_s.render();
+            VoiceStream vs = st_s.stream(); Buffer chunked; float tmp[13];
+            for (;;) { const size_t n = vs.read(tmp, 13); if (!n) break; chunked.insert(chunked.end(), tmp, tmp + n); }
+            CHECK(same(whole, chunked), "V3.7 full DSP + shortcuts stays streaming-invariant (chunk=13 == render)");
+        }
+
+        // 5. Item 4: inline lyric shortcuts & phrasing presets
+        {
+            LyricShortcuts sc = extract_lyric_shortcuts("/~さくら\\");
+            CHECK(sc.shakuri && sc.breathy_onset && !sc.glottal_catch && sc.fall_off && sc.clean == "さくら",
+                  "V3.7 extract_lyric_shortcuts parses combined /, ~, \\ markers");
+            LyricShortcuts ev = extract_lyric_shortcuts("<laugh:ha>");
+            CHECK(!ev.shakuri && !ev.fall_off && ev.clean == "<laugh:ha>", "V3.7 shortcuts ignore <event> tags");
+            LyricShortcuts ph = extract_lyric_shortcuts("{s a}");
+            CHECK(!ph.shakuri && ph.clean == "{s a}", "V3.7 shortcuts ignore {phoneme} blocks");
+
+            Singer s; s.phrasing_preset("ballad");
+            CHECK(s.style().phrase_shaping > 0.8f && s.style().body_warmth > 0.65f, "V3.7 Singer::phrasing_preset('ballad') applies preset");
+            s.note_sec(69, 0.5, "/あ").breathy_onset(0.6f).fall_off(0.7f);
+            s.note_sec(71, 0.4, "!た").glottal_catch(0.8f);
+            CHECK(finite(s.render()), "V3.7 inline shortcuts + NoteRef phrasing helpers render finite audio");
+        }
+
+        // 6. .wvc round-trip preserves all 4 V3.7 Style fields
+        {
+            VoiceProfile vp, vp2 = default_profile(); std::string err;
+            make_voice("yune", vp, &err);
+            vp.style.phrase_shaping = 0.77f; vp.style.fast_clarity = 0.81f;
+            vp.style.fricative_polish = 0.63f; vp.style.body_warmth = 0.49f;
+            CHECK(profile_from_text(profile_to_text(vp), vp2, &err) &&
+                  std::fabs(vp2.style.phrase_shaping - 0.77f) < 1e-3f &&
+                  std::fabs(vp2.style.fast_clarity - 0.81f) < 1e-3f &&
+                  std::fabs(vp2.style.fricative_polish - 0.63f) < 1e-3f &&
+                  std::fabs(vp2.style.body_warmth - 0.49f) < 1e-3f,
+                  "V3.7 Style fields survive .wvc round trip");
+        }
+    }
+    // ---- V3.8: lower-register identity, transition glue, glottal realism, clean whisper, events & real-take doubled ----
+    {
+        auto rms_of = [](const Buffer& b) -> float {
+            double s = 0.0;
+            for (float v : b) s += double(v) * double(v);
+            return b.empty() ? 0.f : static_cast<float>(std::sqrt(s / double(b.size())));
+        };
+        auto peak_of = [](const Buffer& b) -> float {
+            float m = 0.f;
+            for (float v : b) m = std::max(m, std::fabs(v));
+            return m;
+        };
+
+        // 1. Presets & strict 0.0f V3.7 parity
+        {
+            Singer s37, s36;
+            s37.phrasing_preset("classic_v37");
+            s36.phrasing_preset("classic_v36");
+            CHECK(s37.style().low_reg_identity == 0.f && s37.style().transition_glue == 0.f && s37.style().glottal_realism == 0.f &&
+                  s37.style().phrase_shaping > 0.f && s37.style().body_warmth > 0.f,
+                  "V3.8 classic_v37 preset zeros V3.8 fields while keeping V3.7 active");
+            CHECK(s36.style().low_reg_identity == 0.f && s36.style().transition_glue == 0.f && s36.style().glottal_realism == 0.f &&
+                  s36.style().phrase_shaping == 0.f && s36.style().body_warmth == 0.f,
+                  "V3.8 classic_v36 preset zeros both V3.7 and V3.8 fields");
+
+            Singer a, b;
+            a.natural(0.f); a.auto_expression(false); a.phrasing_preset("classic_v37");
+            b.natural(0.f); b.auto_expression(false); b.phrasing_preset("classic_v38");
+            b.low_reg_identity(0.f); b.transition_glue(0.f); b.glottal_realism(0.f);
+            for (Singer* sp : { &a, &b }) {
+                sp->note_sec(64, 0.30, "さ"); sp->note_sec(69, 0.35, "く"); sp->note_sec(67, 0.40, "ら");
+            }
+            CHECK(same(a.render(), b.render()), "V3.8 toggles at 0.0f match classic_v37 bit-identically");
+        }
+
+        // 2. Lower-register identity lock: brightens Yune low register (F3..G3) without touching Itsuki male range
+        {
+            VoiceProfile yune, itsuki; std::string err;
+            CHECK(make_voice("yune", yune, &err) && make_voice("itsuki", itsuki, &err),
+                  "V3.8 yune and itsuki load for low_reg_identity test");
+            auto render_low = [](const VoiceProfile& vp, int m0, int m1, float lri) {
+                Singer s(vp); s.natural(0.f); s.auto_expression(false);
+                s.phrasing_preset("classic_v37"); s.low_reg_identity(lri);
+                s.note_sec(m0, 0.45, "あ"); s.note_sec(m1, 0.45, "お");
+                return s.render();
+            };
+            Buffer y0 = render_low(yune, 53, 55, 0.f);
+            Buffer y1 = render_low(yune, 53, 55, 0.65f);
+            CHECK(!same(y0, y1) && finite(y1), "V3.8 low_reg_identity actively shapes Yune low register (F3-G3)");
+            Buffer i0 = render_low(itsuki, 43, 47, 0.f);
+            Buffer i1 = render_low(itsuki, 43, 47, 0.65f);
+            CHECK(same(i0, i1), "V3.8 low_reg_identity leaves Itsuki male range bit-identical");
+        }
+
+        // 3. transition_glue & glottal_realism toggle independently + high-pitch vowel modification (> E5)
+        {
+            auto run_cfg = [](float tg, float gr, int midi, const char* l1, const char* l2) {
+                Singer s; s.natural(0.f); s.auto_expression(false); s.phrasing_preset("classic_v37");
+                s.transition_glue(tg); s.glottal_realism(gr);
+                s.note_sec(midi, 0.30, l1); s.note_sec(midi + 2, 0.35, l2);
+                return s.render();
+            };
+            Buffer base = run_cfg(0.f, 0.f, 67, "さ", "た");
+            Buffer btg  = run_cfg(0.75f, 0.f, 67, "さ", "た");
+            Buffer bgr  = run_cfg(0.f, 0.75f, 67, "さ", "た");
+            CHECK(!same(base, btg) && finite(btg), "V3.8 transition_glue smooths consonant-vowel boundaries independently");
+            CHECK(!same(base, bgr) && finite(bgr), "V3.8 glottal_realism shapes glottal/formant dynamics independently");
+            Buffer hi0 = run_cfg(0.f, 0.f, 79, "い", "う");
+            Buffer hi1 = run_cfg(0.f, 0.8f, 79, "い", "う");
+            CHECK(!same(hi0, hi1) && finite(hi1), "V3.8 glottal_realism applies smooth high-pitch vowel modification (> E5)");
+        }
+
+        // 4. Clean <whisper> protection: finite, smooth, no harsh amplitude spikes
+        {
+            auto render_whisp = [](float gr) {
+                Singer s; s.natural(0.f); s.auto_expression(false); s.phrasing_preset("classic_v37");
+                s.glottal_realism(gr);
+                s.note_sec(67, 0.40, "<whisper>き", 0.55f);
+                s.note_sec(65, 0.45, "<whisper>み", 0.50f);
+                return s.render();
+            };
+            Buffer w0 = render_whisp(0.f);
+            Buffer w1 = render_whisp(0.60f);
+            CHECK(finite(w1) && !same(w0, w1) && rms_of(w1) > 0.002f, "V3.8 <whisper> renders cleanly with glottal_realism");
+            CHECK(peak_of(w1) <= peak_of(w0) * 1.15f, "V3.8 <whisper> avoids harsh amplitude spikes");
+        }
+
+        // 5. Overhauled V2 vocal events (range-anchored & backward-compatible 3-arg expand_event)
+        {
+            VoiceProfile yune; std::string err;
+            make_voice("yune", yune, &err);
+            Singer s(yune);
+            for (const char* ev : { "<laugh>", "<giggle>", "<sob>", "<hum>", "<hm?>", "<mhm>", "<shout>", "<kyaa>", "<ah>", "<eh>" }) {
+                s.note_sec(67, 0.45, ev);
+            }
+            Buffer eb = s.render();
+            CHECK(finite(eb) && rms_of(eb) > 0.005f, "V3.8 overhauled vocal events render finite audible output");
+            // Backward-compatible 3-arg expand_event call still works
+            SynthNote ne{}; ne.start = 0.0; ne.dur = 0.45; ne.midi = 67; ne.vel = 0.7f;
+            EventSpec sp{};
+            CHECK(parse_event_tag("<laugh>", sp) && !expand_event(ne, sp, 123u).empty(),
+                  "V3.8 expand_event keeps backward-compatible 3-arg overload");
+        }
+
+        // 6. Streaming chunk invariance (chunk=1 and chunk=73 == render) with ALL V3.8 features + events + whisper
+        {
+            Singer s;
+            s.note_sec(55, 0.30, "さ");
+            s.note_sec(67, 0.30, "<whisper>く");
+            s.note_sec(79, 0.35, "い");
+            s.note_sec(69, 0.40, "<laugh>");
+            Buffer whole = s.render();
+            for (size_t ch : { size_t(1), size_t(73) }) {
+                VoiceStream vs = s.stream();
+                Buffer chunked; float tmp[73];
+                for (;;) { const size_t n = vs.read(tmp, ch); if (!n) break; chunked.insert(chunked.end(), tmp, tmp + n); }
+                CHECK(same(whole, chunked), ch == 1 ? "V3.8 full DSP + events + whisper chunk=1 == render"
+                                                    : "V3.8 full DSP + events + whisper chunk=73 == render");
+            }
+        }
+
+        // 7. Real-take Singer::doubled() variation (distinct & deterministic)
+        {
+            Singer s1; s1.note_sec(67, 0.40, "あ"); s1.note_sec(71, 0.40, "ら");
+            Singer s2; s2.note_sec(67, 0.40, "あ"); s2.note_sec(71, 0.40, "ら");
+            Buffer orig = s1.render();
+            Buffer d1 = s1.doubled(1, 0.6f).render();
+            Buffer d2 = s2.doubled(1, 0.6f).render();
+            CHECK(finite(d1) && !d1.empty(), "V3.8 Singer::doubled() renders finite audio");
+            CHECK(same(d1, d2), "V3.8 Singer::doubled() real-take micro-variation is deterministic");
+            CHECK(!same(orig, d1), "V3.8 Singer::doubled() produces distinct vocal take from lead");
+        }
+
+        // 8. .wvc round-trip & style_field() reflection for all 3 V3.8 fields
+        {
+            CHECK(style_field("low_reg_identity") && style_field("transition_glue") && style_field("glottal_realism"),
+                  "V3.8 style_field() resolves all 3 new Style fields");
+            VoiceProfile vp, vp2 = default_profile(); std::string err;
+            make_voice("yune", vp, &err);
+            vp.style.low_reg_identity = 0.72f; vp.style.transition_glue = 0.58f; vp.style.glottal_realism = 0.64f;
+            CHECK(profile_from_text(profile_to_text(vp), vp2, &err) &&
+                  std::fabs(vp2.style.low_reg_identity - 0.72f) < 1e-3f &&
+                  std::fabs(vp2.style.transition_glue - 0.58f) < 1e-3f &&
+                  std::fabs(vp2.style.glottal_realism - 0.64f) < 1e-3f,
+                  "V3.8 Style fields survive .wvc round trip");
+        }
+    }
+
+    // ---- V3.9: open-tract de-stuffing, source realism, coarticulated bursts, head-mix bloom & micro-prosody ----
+    {
+        auto rms_of = [](const Buffer& b) -> float {
+            double s = 0.0;
+            for (float v : b) s += double(v) * double(v);
+            return b.empty() ? 0.f : static_cast<float>(std::sqrt(s / double(b.size())));
+        };
+
+        // 1. Presets & strict 0.0f V3.8 parity
+        {
+            Singer s38, s37, s36;
+            s38.phrasing_preset("classic_v38");
+            s37.phrasing_preset("classic_v37");
+            s36.phrasing_preset("classic_v36");
+            CHECK(s38.style().open_tract == 0.f && s38.style().source_realism == 0.f &&
+                  s38.style().coart_bursts == 0.f && s38.style().head_bloom == 0.f &&
+                  s38.style().micro_prosody == 0.f && s38.style().glottal_realism > 0.f,
+                  "V3.9 classic_v38 preset zeros V3.9 fields while keeping V3.8 active");
+            CHECK(s37.style().open_tract == 0.f && s37.style().source_realism == 0.f &&
+                  s36.style().open_tract == 0.f && s36.style().micro_prosody == 0.f,
+                  "V3.9 classic_v37 and classic_v36 zero all V3.9 fields");
+
+            Singer a, b;
+            a.natural(0.f); a.auto_expression(false); a.phrasing_preset("classic_v38");
+            b.natural(0.f); b.auto_expression(false);
+            b.open_tract(0.f); b.source_realism(0.f); b.coart_bursts(0.f); b.head_bloom(0.f); b.micro_prosody(0.f);
+            for (Singer* sp : { &a, &b }) {
+                sp->note_sec(67, 0.30, "き"); sp->note_sec(74, 0.35, "ん"); sp->note_sec(79, 0.40, "い");
+            }
+            CHECK(same(a.render(), b.render()), "V3.9 toggles at 0.0f match classic_v38 bit-identically");
+        }
+
+        // 2. All 5 V3.9 upgrades act independently & produce finite audio
+        {
+            auto run_one = [](float ot, float sr_v, float cb, float hb, float mp) {
+                Singer s; s.natural(0.f); s.auto_expression(false); s.phrasing_preset("classic_v38");
+                s.open_tract(ot); s.source_realism(sr_v); s.coart_bursts(cb); s.head_bloom(hb); s.micro_prosody(mp);
+                s.note_sec(67, 0.25, "き");
+                s.note_sec(74, 0.30, "ん");
+                s.note_sec(79, 0.45, "い");
+                return s.render();
+            };
+            Buffer base = run_one(0.f, 0.f, 0.f, 0.f, 0.f);
+            Buffer b1   = run_one(0.65f, 0.f, 0.f, 0.f, 0.f);
+            Buffer b2   = run_one(0.f, 0.60f, 0.f, 0.f, 0.f);
+            Buffer b3   = run_one(0.f, 0.f, 0.65f, 0.f, 0.f);
+            Buffer b4   = run_one(0.f, 0.f, 0.f, 0.65f, 0.f);
+            Buffer b5   = run_one(0.f, 0.f, 0.f, 0.f, 0.60f);
+            CHECK(finite(b1) && !same(base, b1), "V3.9 open_tract shapes tract/nasal response independently");
+            CHECK(finite(b2) && !same(base, b2), "V3.9 source_realism shapes glottal source independently");
+            CHECK(finite(b3) && !same(base, b3), "V3.9 coart_bursts shapes consonant bursts & onsets independently");
+            CHECK(finite(b4) && !same(base, b4), "V3.9 head_bloom shapes high-register bloom independently");
+            CHECK(finite(b5) && !same(base, b5), "V3.9 micro_prosody shapes leap overshoot & vowel arc independently");
+        }
+
+        // 3. Vowel-coarticulated bursts: /ki/ burst frequency > /ku/ burst frequency under coart_bursts
+        {
+            auto burst_f = [](const char* lyr, float cb) {
+                Singer s; s.natural(0.f); s.auto_expression(false); s.phrasing_preset("classic_v38"); s.coart_bursts(cb);
+                s.rest_sec(0.2); s.note_sec(69, 0.35, lyr);
+                KeyTrack kt = s.key_track();
+                float best_fric = -1.f, best_f = 0.f;
+                for (double t = 0.10; t < 0.30; t += 0.0005) {
+                    PV pv = kt.at(t);
+                    if (pv[FRIC] > best_fric) { best_fric = pv[FRIC]; best_f = pv[FRIC_F]; }
+                }
+                return best_f;
+            };
+            const float f_ki = burst_f("き", 0.9f), f_ku = burst_f("く", 0.9f);
+            CHECK(f_ki > f_ku + 800.f, "V3.9 coart_bursts colors /ki/ burst brighter than /ku/ burst");
+        }
+
+        // 4. Streaming chunk invariance (chunk=1, 13, 73 == render) with ALL V3.9 features + <whisper> + <laugh>
+        {
+            VoiceProfile akari; std::string err;
+            CHECK(make_voice("akari", akari, &err), "V3.9 akari voice loads for streaming & upper-mid check");
+            Singer s(akari);
+            s.phrasing_preset("jpop");
+            s.note_sec(67, 0.25, "つ", 0.72f);
+            s.note_sec(74, 0.25, "ぎ", 0.80f);
+            s.note_sec(79, 0.40, "い", 0.86f);
+            s.note_sec(76, 0.35, "ん", 0.42f);
+            s.note_sec(69, 0.35, "<whisper>み", 0.45f);
+            s.note_sec(69, 0.40, "<laugh>");
+            Buffer whole = s.render();
+            CHECK(finite(whole) && rms_of(whole) > 0.005f, "V3.9 full Akari upper-mid + quiet + whisper renders cleanly");
+            for (size_t ch : { size_t(1), size_t(13), size_t(73) }) {
+                VoiceStream vs = s.stream();
+                Buffer chunked; float tmp[73];
+                for (;;) { const size_t n = vs.read(tmp, ch); if (!n) break; chunked.insert(chunked.end(), tmp, tmp + n); }
+                CHECK(same(whole, chunked), ch == 1 ? "V3.9 full DSP chunk=1 == render"
+                                                    : (ch == 13 ? "V3.9 full DSP chunk=13 == render"
+                                                                : "V3.9 full DSP chunk=73 == render"));
+            }
+        }
+
+        // 5. .wvc round-trip & style_field() reflection for all 5 V3.9 fields
+        {
+            CHECK(style_field("open_tract") && style_field("source_realism") && style_field("coart_bursts") &&
+                  style_field("head_bloom") && style_field("micro_prosody"),
+                  "V3.9 style_field() resolves all 5 new Style fields");
+            VoiceProfile vp, vp2 = default_profile(); std::string err;
+            make_voice("yune", vp, &err);
+            vp.style.open_tract = 0.71f; vp.style.source_realism = 0.62f; vp.style.coart_bursts = 0.77f;
+            vp.style.head_bloom = 0.69f; vp.style.micro_prosody = 0.54f;
+            CHECK(profile_from_text(profile_to_text(vp), vp2, &err) &&
+                  std::fabs(vp2.style.open_tract - 0.71f) < 1e-3f &&
+                  std::fabs(vp2.style.source_realism - 0.62f) < 1e-3f &&
+                  std::fabs(vp2.style.coart_bursts - 0.77f) < 1e-3f &&
+                  std::fabs(vp2.style.head_bloom - 0.69f) < 1e-3f &&
+                  std::fabs(vp2.style.micro_prosody - 0.54f) < 1e-3f,
+                  "V3.9 Style fields survive .wvc round trip");
+        }
+    }
+
+    // ---- V3.10: noise_blend ----
+    {
+        auto sing = [](float noise) {
+            VoiceProfile yune; make_voice("yune", yune);
+            Singer s(yune); s.noise_blend(noise);
+            s.note_sec(52, 0.3, "お"); s.note_sec(64, 0.3, "に"); s.note_sec(76, 0.3, "す"); s.note_sec(88, 0.4, "<whisper>あ"); s.note_sec(90, 0.3, "い");
+            return s;
+        };
+        const Buffer off = sing(0.f).render(), full = sing(1.f).render();
+        float peak = 0.f; for (float v : full) peak = std::max(peak, std::fabs(v));
+        CHECK(finite(full) && peak < 1.f && !same(full, off), "V3.10 noise_blend changes the sound and stays in range");
+        VoiceProfile yune; make_voice("yune", yune);
+        CHECK(yune.style.noise_blend == 0.f, "V3.10 noise_blend is off by default");
+
+        Singer s = sing(0.7f);
+        const Buffer whole = s.render();
+        VoiceStream vs = s.stream(); Buffer chunked; float tmp[13];
+        while (const size_t n = vs.read(tmp, 13)) chunked.insert(chunked.end(), tmp, tmp + n);
+        CHECK(same(whole, chunked), "V3.10 noise_blend streams identically");
+
+        VoiceProfile vp, vp2 = default_profile(); vp.style.noise_blend = 0.7f;
+        CHECK(profile_from_text(profile_to_text(vp), vp2) && std::fabs(vp2.style.noise_blend - 0.7f) < 1e-3f, "V3.10 noise_blend survives .wvc round trip");
+    }
+
+    // ---- 3.11: realism controls ----
+    {
+        VoiceProfile yune; make_voice("yune", yune);
+        auto sing = [&](const Realism& r) {
+            Singer s(yune); s.realism(r);
+            s.rest_sec(0.5); s.note_sec(52, 0.4, "ら"); s.note_sec(64, 0.3, "る"); s.note_sec(76, 0.3, "す"); s.note_sec(69, 0.9, "た");
+            s.rest_sec(0.4); s.note_sec(88, 0.4, "<whisper>あ"); s.note_sec(57, 0.4, "ん"); s.note_sec(90, 0.5, "い");
+            return s;
+        };
+        const Buffer off = sing(Realism{}).render();
+        auto check_one = [&](const char* name, auto set) {
+            Realism r; set(r);
+            const Buffer b = sing(r).render();
+            float peak = 0.f; for (float v : b) peak = std::max(peak, std::fabs(v));
+            CHECK(finite(b) && peak < 1.f && !same(b, off), name);
+        };
+        check_one("3.11 noise_bands",     [](Realism& r) { r.noise_bands = 1.f; });
+        check_one("3.11 phase_scatter",   [](Realism& r) { r.phase_scatter = 1.f; });
+        check_one("3.11 breath_tract",    [](Realism& r) { r.breath_tract = 1.f; });
+        check_one("3.11 piriform",        [](Realism& r) { r.piriform = 1.f; });
+        check_one("3.11 open_damping",    [](Realism& r) { r.open_damping = 1.f; });
+        check_one("3.11 exhale",          [](Realism& r) { r.exhale = 1.f; });
+        check_one("3.11 inhale",          [](Realism& r) { r.inhale = 1.f; });
+        check_one("3.11 vib_formant",     [](Realism& r) { r.vib_formant = 1.f; });
+        check_one("3.11 tap",             [](Realism& r) { r.tap = 1.f; });
+        check_one("3.11 sibilant_glide",  [](Realism& r) { r.sibilant_glide = 1.f; });
+        check_one("3.11 burst_click",     [](Realism& r) { r.burst_click = 1.f; });
+
+        {
+            Singer s(yune), t(yune);
+            for (Singer* x : { &s, &t }) { x->rest_sec(0.5); x->note_sec(60, 0.6, "さ"); }
+            const Buffer before = s.render();
+            t.realism();
+            CHECK(!same(t.render(), before), "3.11 realism() turns the tuned set on");
+            t.realism(Realism{});
+            CHECK(same(t.render(), before), "3.11 realism(Realism{}) is exactly 3.10");
+        }
+
+        Realism all;
+        for (float Realism::* f : { &Realism::noise_bands, &Realism::phase_scatter, &Realism::breath_tract, &Realism::piriform, &Realism::open_damping, &Realism::exhale,
+                                    &Realism::inhale, &Realism::vib_formant, &Realism::tap, &Realism::sibilant_glide, &Realism::burst_click }) all.*f = 1.f;
+        for (int rate : { 22050, 44100, 96000 }) {
+            const Buffer b = sing(all).render(rate);
+            float peak = 0.f; for (float v : b) peak = std::max(peak, std::fabs(v));
+            char m[80]; std::snprintf(m, sizeof m, "3.11 everything on stays in range at %d Hz", rate);
+            CHECK(finite(b) && peak < 1.f, m);
+        }
+        Singer s = sing(all);
+        const Buffer whole = s.render();
+        VoiceStream vs = s.stream(); Buffer chunked; float tmp[13];
+        while (const size_t n = vs.read(tmp, 13)) chunked.insert(chunked.end(), tmp, tmp + n);
+        CHECK(same(whole, chunked), "3.11 streams identically");
+    }
+
     // ---- source: no NaN/inf at extreme pitches ----
     for (int midi : { 40, 60, 84, 96 }) {
         Singer s; s.note_sec(midi, 0.5, "あ");

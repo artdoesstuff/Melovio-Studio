@@ -8,6 +8,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -41,7 +42,8 @@
 #  include <mmsystem.h>
 #else
 #  define WAUVIO_LINUX
-#  include <cstdio>
+#  include <pthread.h>
+#  include <signal.h>
 #endif
 
 namespace wauvio {
@@ -56,10 +58,77 @@ namespace wauvio {
     //  §2  GLOBAL CONFIGURATION
     // =============================================================================
 
+    constexpr uint8_t PROVENANCE_NONE             = 0u;
+    constexpr uint8_t PROVENANCE_USER             = 1u;
+    constexpr uint8_t PROVENANCE_COMPOSE          = 2u;
+    constexpr uint8_t PROVENANCE_USER_AND_COMPOSE = 3u;
+
+    // Subsystem provenance bitmask (combinable across FX / SFX / MIDI / VOCAL)
+    constexpr uint8_t SUB_NONE  = 0x00u;
+    constexpr uint8_t SUB_FX    = 0x01u;
+    constexpr uint8_t SUB_SFX   = 0x02u;
+    constexpr uint8_t SUB_MIDI  = 0x04u;
+    constexpr uint8_t SUB_VOCAL = 0x08u;
+
+    // Vocal engine generation (V1 intentionally omitted)
+    constexpr uint8_t VOCAL_GEN_NONE = 0u;
+    constexpr uint8_t VOCAL_GEN_V2   = 2u;
+    constexpr uint8_t VOCAL_GEN_V3   = 3u;
+    constexpr uint8_t VOCAL_GEN_V4   = 4u;
+
+    struct SingerTag {
+        std::string id;
+        uint8_t     gen      = VOCAL_GEN_NONE; // 2=V2, 3=V3, 4=V4
+        bool        official = false;
+    };
+
+    inline std::string to_lower_ascii(std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    }
+
+    inline bool is_official_singer_id(const std::string& id) {
+        const std::string k = to_lower_ascii(id);
+        return k == "yune" || k == "yune-old" || k == "reiha" ||
+               k == "koharu" || k == "itsuki" || k == "akari" || k == "mio" ||
+               k == "kyouka";
+    }
+
+    inline SingerTag make_singer_tag(const std::string& id, uint8_t gen) {
+        if (id.empty() || gen == 1u) return SingerTag{}; // V1 intentionally excluded
+        SingerTag t;
+        t.id       = id;
+        t.gen      = (gen == VOCAL_GEN_V2 || gen == VOCAL_GEN_V3 || gen == VOCAL_GEN_V4) ? gen : VOCAL_GEN_NONE;
+        t.official = is_official_singer_id(id);
+        return t;
+    }
+
+    inline void merge_singers(std::vector<SingerTag>& dst, const std::vector<SingerTag>& src) {
+        for (const auto& s : src) {
+            if (s.id.empty() || s.gen == 1u) continue; // V1 intentionally excluded
+            const std::string sk = to_lower_ascii(s.id);
+            bool found = false;
+            for (auto& d : dst) {
+                if (to_lower_ascii(d.id) == sk && d.gen == s.gen) {
+                    d.official = d.official || s.official;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) dst.push_back(s);
+        }
+    }
+
     struct Config {
-        int sample_rate = 44100;
-        int channels    = 1;
-        int bits        = 16;
+        int      sample_rate              = 44100;
+        int      channels                 = 1;
+        int      bits                     = 16;
+        bool     watermark_enabled        = true;
+        uint64_t watermark_creator_id     = 0u;
+        uint64_t watermark_key64          = 0u;
+        bool     watermark_use_custom_key = false;
     };
 
     inline Config& global_config() {
@@ -108,6 +177,10 @@ namespace wauvio {
 
     struct StereoBuffer {
         Buffer L, R;
+        uint8_t                provenance  = PROVENANCE_NONE;
+        bool                   watermarked = false;
+        uint8_t                sub_flags   = SUB_NONE;
+        std::vector<SingerTag> singers;
 
         StereoBuffer() = default;
         StereoBuffer(size_t n, float val = 0.0f) : L(n, val), R(n, val) {}
@@ -139,6 +212,21 @@ namespace wauvio {
         }
     };
 
+    /// Tracks whether a mix can keep its `watermarked` flag. A mix only counts as marked when every
+    /// source in it is marked, so audio with one marked clip in it still gets its own mark on export.
+    struct WatermarkMix {
+        bool any = false;
+        bool all = true;
+        void add(bool source_marked) noexcept {
+            any = true;
+            all = all && source_marked;
+        }
+        void add(const StereoBuffer& src) noexcept {
+            if (!src.empty()) add(src.watermarked);
+        }
+        bool marked() const noexcept { return any && all; }
+    };
+
     // ---------------------------------------------------------------------------
     //  Mono buffer helpers
     // ---------------------------------------------------------------------------
@@ -160,10 +248,32 @@ namespace wauvio {
 
     inline void mix_into(StereoBuffer& dst, const StereoBuffer& src, float gain = 1.0f) {
         size_t n = std::min(dst.size(), src.size());
+        bool dst_had_audio = false;
+        bool src_has_audio = false;
         for (size_t i = 0; i < n; ++i) {
+            if (!dst_had_audio && (dst.L[i] != 0.0f || dst.R[i] != 0.0f)) dst_had_audio = true;
+            if (!src_has_audio && (src.L[i] != 0.0f || src.R[i] != 0.0f)) src_has_audio = true;
             dst.L[i] += src.L[i] * gain;
             dst.R[i] += src.R[i] * gain;
         }
+        if (src_has_audio || src.provenance != PROVENANCE_NONE) {
+            const uint8_t src_p = (src.provenance != PROVENANCE_NONE) ? src.provenance : PROVENANCE_USER;
+            if (dst.provenance == PROVENANCE_NONE && dst_had_audio) {
+                dst.provenance = static_cast<uint8_t>(PROVENANCE_USER | src_p);
+            } else {
+                dst.provenance = static_cast<uint8_t>(dst.provenance | src_p);
+            }
+        }
+        if (src_has_audio && dst.watermarked != src.watermarked) {
+            // Audio past the overlap counts too, so look at all of dst before deciding.
+            const auto audible = [](float s) { return s != 0.0f; };
+            const bool dst_audible = dst_had_audio
+                || std::any_of(dst.L.begin() + static_cast<std::ptrdiff_t>(n), dst.L.end(), audible)
+                || std::any_of(dst.R.begin() + static_cast<std::ptrdiff_t>(n), dst.R.end(), audible);
+            dst.watermarked = src.watermarked && !dst_audible;
+        }
+        dst.sub_flags   = static_cast<uint8_t>(dst.sub_flags | src.sub_flags);
+        merge_singers(dst.singers, src.singers);
     }
 
     inline void apply_gain(Buffer& buf, float gain) {
@@ -260,6 +370,22 @@ namespace wauvio {
             out.R[i] = mono[i] * gainR;
         }
         return out;
+    }
+
+    /// Equal-power stereo pan. Gives the same result as pan_mono() for a centred source, and
+    /// keeps the stereo width (narrowing it towards the edges) for a stereo one.
+    inline void pan_stereo(StereoBuffer& buf, float pan) noexcept {
+        const float p     = std::clamp(pan, -1.0f, 1.0f);
+        const float angle = (p + 1.0f) * static_cast<float>(PI) * 0.25f;
+        const float gainL = std::cos(angle);
+        const float gainR = std::sin(angle);
+        const float width = 1.0f - std::abs(p);
+        for (size_t i = 0, n = buf.size(); i < n; ++i) {
+            const float mid  = 0.5f * (buf.L[i] + buf.R[i]);
+            const float side = 0.5f * (buf.L[i] - buf.R[i]) * width;
+            buf.L[i] = (mid + side) * gainL;
+            buf.R[i] = (mid - side) * gainR;
+        }
     }
 
     /// Haas stereo widening: L = original, R = original + tiny delay (1–30 ms).

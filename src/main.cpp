@@ -1,6 +1,8 @@
 #include "app/Dockspace.hpp"
 #include "app/FileDialogs.hpp"
+#include "app/Studio.hpp"
 #include "app/Theme.hpp"
+#include "app/TrackRenders.hpp"
 #include "dsp/LiveAnalyzers.hpp"
 #include "dsp/PeakCacheWorker.hpp"
 #include "dsp/StftWorker.hpp"
@@ -9,22 +11,28 @@
 #include "engine/MidiFileIO.hpp"
 #include "engine/MidiRenderWorker.hpp"
 #include "engine/OfflineExporter.hpp"
+#include "engine/ScoreBridge.hpp"
 #include "engine/VocalRenderWorker.hpp"
 #include "state/ProjectCommands.hpp"
 #include "state/ProjectSerializer.hpp"
 #include "state/ProjectState.hpp"
 #include "state/UndoStack.hpp"
 #include "ui/AudioSettingsModal.hpp"
+#include "ui/ComposeViews.hpp"
 #include "ui/ExportModal.hpp"
 #include "ui/MaslStudioView.hpp"
+#include "ui/MasterViews.hpp"
 #include "ui/MidiEditorView.hpp"
 #include "ui/MixerView.hpp"
-#include "ui/SoundDesignViews.hpp"
+#include "ui/ScoreView.hpp"
+#include "ui/SoundViews.hpp"
 #include "ui/SpectralEditorView.hpp"
 #include "ui/TimelineView.hpp"
 #include "ui/TransportBar.hpp"
 #include "ui/VocalEditorView.hpp"
 #include "ui/VoiceCreatorView.hpp"
+#include "ui/Widgets.hpp"
+#include "voice/VoicebankTools.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
@@ -34,12 +42,17 @@
 #include <imgui_impl_sdl3.h>
 
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 std::string currentClockHHMMSS() {
@@ -53,6 +66,12 @@ std::string currentClockHHMMSS() {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
     return std::string(buf);
+}
+
+std::string lowerExtension(const std::string& path) {
+    std::string ext = std::filesystem::path(path).extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext;
 }
 } // namespace
 
@@ -101,12 +120,17 @@ int main(int argc, char* argv[]) {
     SDL_GL_MakeCurrent(window, gl_context);
     SDL_GL_SetSwapInterval(1);
 
+    if (const char* base = SDL_GetBasePath()) melovio::format::appBaseDir() = std::filesystem::path(reinterpret_cast<const char8_t*>(base));
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-    io.IniFilename = "melovio_studio_imgui.ini";
+    io.IniFilename = nullptr;   // the tabs lay themselves out
+#ifdef NDEBUG
+    io.ConfigDebugHighlightIdConflicts = false;     // a warning for programmers, not for people making music
+#endif
 
     const float dpi_scale = SDL_GetWindowDisplayScale(window);
     melovio::app::loadStudioFonts(dpi_scale);
@@ -115,41 +139,21 @@ int main(int argc, char* argv[]) {
     ImGui_ImplSDL3_InitForOpenGL(window, gl_context);
     ImGui_ImplOpenGL3_Init(glsl_version);
 
+    using melovio::app::Command;
+    using melovio::app::Tab;
+    using melovio::state::TrackType;
+    using melovio::ui::fileName;
+    namespace files = melovio::app::files;
+
     melovio::state::Project project;
     melovio::state::UndoStack undo_stack;
-
-    std::string current_project_path;
-    std::uint64_t last_saved_revision = 0u;
-    std::string save_status_msg = "Unsaved Project";
-    std::string last_window_title;
-    auto last_autosave_tp = std::chrono::steady_clock::now();
-    bool open_quit_confirm_popup = false;
-    bool quit_after_save = false;
-
-    auto initDefaultTracks = [&]() {
-        project = melovio::state::Project{};
-        undo_stack.clear();
-        undo_stack.pushAndExecute(std::make_unique<melovio::state::AddTrackCommand>(
-            project, melovio::state::TrackType::Audio, "Audio 1"));
-        undo_stack.pushAndExecute(std::make_unique<melovio::state::AddTrackCommand>(
-            project, melovio::state::TrackType::VocalSynth, "Vocal 1 (Yune)"));
-        undo_stack.pushAndExecute(std::make_unique<melovio::state::AddTrackCommand>(
-            project, melovio::state::TrackType::Midi, "AcousticGrandPiano"));
-        undo_stack.clear();
-        current_project_path.clear();
-        last_saved_revision = project.revision();
-        save_status_msg = "New Project";
-        last_autosave_tp = std::chrono::steady_clock::now();
-    };
-    initDefaultTracks();
-
     melovio::dsp::PeakCacheWorker peak_worker;
     melovio::dsp::StftWorker stft_worker;
     melovio::dsp::LiveAnalyzers live_analyzers;
     melovio::engine::VocalRenderWorker vocal_worker;
     melovio::engine::MidiRenderWorker midi_worker;
     melovio::engine::OfflineExporter offline_exporter;
-    melovio::app::FileDialogManager file_dialogs;
+    melovio::app::FileDialogs dialogs(window);
 
     melovio::engine::EngineBridge engine;
     melovio::engine::AudioDeviceSDL3 audio(engine);
@@ -158,594 +162,435 @@ int main(int argc, char* argv[]) {
     default_cfg.buffer_frames = 512;
     audio.open(default_cfg);
     live_analyzers.prepare(static_cast<std::uint32_t>(audio.activeConfig().sample_rate));
-    engine.syncArrangement(project);
 
-    melovio::app::DockspaceManager dockspace;
-    melovio::ui::TransportBar transport_bar(project, engine);
+    melovio::app::Studio studio(project, undo_stack, engine, peak_worker, dialogs);
+    melovio::app::Dockspace dockspace(studio);
+    studio.go = [&](Tab tab) { dockspace.go(tab); };
+    melovio::app::TrackRenders renders(studio, vocal_worker, midi_worker);
+
+    melovio::ui::TransportBar transport_bar(studio);
     melovio::ui::AudioSettingsModal audio_modal(audio);
-    melovio::ui::ExportModal export_modal(project, offline_exporter);
-    melovio::ui::TimelineView timeline_view(project, undo_stack, engine, peak_worker);
-    melovio::ui::MidiEditorView midi_view(project, undo_stack, engine, midi_worker);
-    melovio::ui::MixerView mixer_view(project, engine);
-    melovio::ui::VocalEditorView vocal_view(project, undo_stack, engine, vocal_worker);
-    melovio::ui::VoiceCreatorView voice_creator(engine, vocal_worker);
-    melovio::ui::SpectralEditorView spectral_view(project, engine, peak_worker, stft_worker, live_analyzers);
-    melovio::ui::SoundDesignViews sound_design(project, undo_stack, engine, peak_worker);
+    melovio::ui::ExportModal export_modal(studio, offline_exporter);
+    melovio::ui::TimelineView timeline_view(studio);
+    melovio::ui::ScoreView score_view(studio);
+    const auto toScore = [&](std::string text) {
+        score_view.setText(std::move(text));
+        ImGui::SetWindowFocus("Score");
+    };
+    melovio::ui::ComposerView composer_view(studio, toScore);
+    melovio::ui::HumView hum_view(studio, toScore);
+    melovio::ui::MidiEditorView midi_view(studio, midi_worker);
+    melovio::ui::MixerView mixer_view(studio);
+    melovio::ui::VocalEditorView vocal_view(studio, vocal_worker);
+    melovio::ui::VoiceCreatorView voice_creator(studio, vocal_worker, [&](const std::string& mvc) { vocal_view.assignExternalVoicebank(mvc); });
+    melovio::ui::SoundViews sound_views(studio);
+    melovio::ui::SpectralEditorView spectral_view(studio, stft_worker, live_analyzers);
+    melovio::ui::MasterViews master_views(studio);
     melovio::ui::MaslStudioView masl_view(project, engine);
 
-    auto openProjectFromPath = [&](const std::string& p0) -> bool {
-        std::string err;
-        const std::uint32_t sr = engine.telemetry().sample_rate.load(std::memory_order_relaxed);
-        if (melovio::state::loadProjectMvp(project, p0, sr, &err)) {
-            undo_stack.clear();
-            for (const auto& kv : project.assets) peak_worker.requestPeaks(kv.second);
-            engine.setBpm(project.bpm);
-            engine.setTimeSignature(project.time_sig_num, project.time_sig_den);
-            engine.setMasterGain(project.master_gain);
-            masl_view.syncFromProject();
-            project.markEngineDirty();
-            current_project_path = p0;
-            last_saved_revision = project.revision();
-            last_autosave_tp = std::chrono::steady_clock::now();
-            save_status_msg = "Loaded " + std::filesystem::path(p0).filename().string();
-            return true;
-        }
-        save_status_msg = "Load failed: " + err;
-        return false;
+    // ---- The project and its file ----
+    std::string project_path;            // empty until it is saved in today's format
+    std::uint64_t saved_revision = 0u;
+    auto last_save = std::chrono::steady_clock::now();
+    bool running = true;
+
+    const auto unsaved = [&] { return project.revision() != saved_revision || masl_view.hasUnsavedScript(); };
+
+    const auto newProject = [&] {
+        project = melovio::state::Project{};
+        project.tracks.push_back(project.makeTrack(TrackType::Audio, "Audio 1"));
+        project.tracks.push_back(project.makeTrack(TrackType::VocalSynth, "Vocal 1 (Yune)"));
+        project.tracks.push_back(project.makeTrack(TrackType::Midi, "AcousticGrandPiano"));
+        undo_stack.clear();
+        masl_view.syncFromProject();
+        project.markEngineDirty();
+        project_path.clear();
+        saved_revision = project.revision();
     };
 
-    // Optional CLI argument: open .mvp project or .masl script directly on launch
+    const auto openProject = [&](const std::string& path) {
+        std::string err;
+        bool converted = false;
+        if (!melovio::state::loadProjectMvp(project, path, static_cast<std::uint32_t>(studio.sampleRate()), &err, &converted)) {
+            studio.complain("Could not open " + fileName(path) + ": " + err);
+            return;
+        }
+        undo_stack.clear();
+        for (const auto& [id, asset] : project.assets) peak_worker.requestPeaks(asset);
+        masl_view.syncFromProject();
+        project.markEngineDirty();
+        saved_revision = project.revision();
+        last_save = std::chrono::steady_clock::now();
+        // A file of Wauvio or of an older Studio is left as it is: saving asks for a name.
+        project_path = converted ? std::string() : path;
+        studio.say("Opened " + fileName(path) + (converted ? ". Saving makes a new file, so the old one stays as it is." : ""));
+    };
+
+    const auto writeProject = [&](const std::string& path, bool autosave) {
+        std::string err;
+        if (!melovio::state::saveProjectMvp(project, path, &err)) {
+            studio.complain("Could not save " + fileName(path) + ": " + err);
+            last_save = std::chrono::steady_clock::now();
+            return false;
+        }
+        project_path = path;
+        saved_revision = project.revision();
+        last_save = std::chrono::steady_clock::now();
+        studio.say((autosave ? "Autosaved at " : "Saved at ") + currentClockHHMMSS());
+        return true;
+    };
+
+    // Saves what is unsaved, asking for names where needed. `then` runs only once everything is saved.
+    using Then = std::function<void()>;
+    const auto saveProject = [&](bool ask, Then then) {
+        const auto write = [&, then](const std::string& path) {
+            if (writeProject(path, false) && then) then();
+        };
+        if (!ask && !project_path.empty()) write(project_path);
+        else dialogs.save(files::project, write);
+    };
+    const auto saveAll = [&](Then then) {
+        const auto rest = [&, then] {
+            if (project.revision() != saved_revision) saveProject(false, then);
+            else if (then) then();
+        };
+        if (masl_view.hasUnsavedScript() && !masl_view.saveCurrentScript())
+            dialogs.save(files::masl, [&, rest](const std::string& p) { if (masl_view.saveScriptToFile(p)) rest(); });
+        else
+            rest();
+    };
+
+    // Anything that would lose unsaved work asks first.
+    Then after_question;
+    const auto ifSaved = [&](Then then) {
+        if (unsaved()) after_question = std::move(then);
+        else then();
+    };
+
+    // What an export had to leave out is shown until it is read.
+    std::vector<std::string> left_out;
+    std::string left_out_title;
+    const auto report = [&](const std::string& path, std::vector<std::string> notes) {
+        studio.say("Wrote " + fileName(path));
+        if (notes.empty()) return;
+        left_out = std::move(notes);
+        left_out_title = fileName(path) + " is written, but these have no place in it:";
+    };
+
+    const auto importMidi = [&](const std::string& path) {
+        std::string err;
+        if (!melovio::engine::importMidiFileToProject(path, project, undo_stack, &err)) {
+            studio.complain("Could not read " + fileName(path) + ": " + err);
+            return;
+        }
+        for (auto it = project.tracks.rbegin(); it != project.tracks.rend(); ++it)
+            if (it->type == TrackType::Midi) { midi_view.setActiveTrack(it->id); break; }
+        studio.say("Added " + fileName(path));
+    };
+    const auto importVocalMidi = [&](const std::string& path) {
+        std::string err;
+        if (!melovio::engine::importMidiFileToVocalTrack(path, project, vocal_view.activeVocalTrackId(), undo_stack, &err))
+            studio.complain("Could not read " + fileName(path) + ": " + err);
+    };
+    const auto exportMidi = [&] {
+        dialogs.save(files::midi, [&](const std::string& p) {
+            if (melovio::engine::exportProjectToMidiFile(project, p)) studio.say("Wrote " + fileName(p));
+            else studio.complain("Could not write " + fileName(p));
+        });
+    };
+    const auto openScore = [&](const std::string& path) {
+        score_view.openFile(path);
+        dockspace.go(Tab::Write);
+    };
+
+    // A file dropped on the window, or given on the command line.
+    const auto openAny = [&](const std::string& path) {
+        const std::string ext = lowerExtension(path);
+        const Tab tab = dockspace.tab();
+        if (ext == ".mvp") {
+            ifSaved([&, path] { openProject(path); });
+        } else if (ext == ".mid" || ext == ".midi") {
+            if (tab == Tab::Voice) importVocalMidi(path);
+            else importMidi(path);
+        } else if (ext == ".txt" || ext == ".lrc") {
+            vocal_view.loadLyricsFromFile(path);
+            dockspace.go(Tab::Voice);
+        } else if (ext == ".wvb" || ext == ".mvc" || ext == ".wvc") {
+            vocal_view.assignExternalVoicebank(path);
+            dockspace.go(Tab::Voice);
+        } else if (ext == ".masl") {
+            masl_view.openScriptFromFile(path);
+            dockspace.go(Tab::Animate);
+        } else if (ext == ".wscore") {
+            openScore(path);
+        } else if (ext == ".wcp") {
+            composer_view.openBank(path);
+            dockspace.go(Tab::Write);
+        } else if (ext == ".sf2") {
+            sound_views.openSoundFont(path);
+            if (tab != Tab::Arrange) dockspace.go(Tab::Notes);
+        } else if (ext == ".winst") {
+            sound_views.openInstrument(path);
+        } else if (ext == ".wsfx") {
+            sound_views.openSound(path);
+            dockspace.go(Tab::Sound);
+        } else if (tab == Tab::Write) {
+            hum_view.openRecording(path);
+        } else {
+            timeline_view.importAudioPath(path);
+            if (!timeline_view.statusMessage().empty()) studio.say(timeline_view.statusMessage());
+        }
+    };
+
+    const auto run = [&](Command c) {
+        switch (c) {
+            case Command::None: break;
+            case Command::New: ifSaved(newProject); break;
+            case Command::Open: ifSaved([&] { dialogs.open(files::project, openProject); }); break;
+            case Command::Save: saveAll({}); break;
+            case Command::SaveAs: saveProject(true, {}); break;
+            case Command::ImportAudio:
+                dialogs.openMany(files::audio, [&](const std::vector<std::string>& paths) { for (const auto& p : paths) timeline_view.importAudioPath(p); });
+                break;
+            case Command::ImportMidi: dialogs.open(files::midi, importMidi); break;
+            case Command::OpenScore: dialogs.open(files::score, openScore); break;
+            case Command::SongToScore: {
+                std::vector<std::string> notes;
+                score_view.setText(melovio::engine::projectToScore(project, &notes));
+                dockspace.go(Tab::Write);
+                if (!notes.empty()) { left_out = std::move(notes); left_out_title = "The score is written, but these have no place in it:"; }
+                break;
+            }
+            case Command::ExportAudio: export_modal.open(); break;
+            case Command::ExportMidi: exportMidi(); break;
+            case Command::ExportScore:
+                dialogs.save(files::score, [&](const std::string& p) {
+                    std::vector<std::string> notes;
+                    const std::string text = melovio::engine::projectToScore(project, &notes);
+                    std::ofstream out(p, std::ios::binary);
+                    if (out << text && out.flush()) report(p, std::move(notes));
+                    else studio.complain("Could not write " + fileName(p));
+                });
+                break;
+            case Command::ExportWauvio:
+                dialogs.save(files::project, [&](const std::string& p) {
+                    if (p == project_path) { studio.complain("That is this project's own file. Choose another name."); return; }
+                    studio.work("Exporting for Wauvio", [&, p, song = project]() -> melovio::app::Jobs::Then {
+                        std::vector<std::string> notes;
+                        std::string err;
+                        if (!melovio::state::exportWauvioMvp(song, p, &notes, &err)) throw std::runtime_error(err);
+                        return [&, p, notes] { report(p, notes); };
+                    });
+                });
+                break;
+            case Command::AudioSettings: audio_modal.open(); break;
+            case Command::Undo: undo_stack.undo(); break;
+            case Command::Redo: undo_stack.redo(); break;
+            case Command::Quit: ifSaved([&] { running = false; }); break;
+        }
+    };
+
+    const auto onKey = [&](const SDL_KeyboardEvent& e) {
+        const bool ctrl = (e.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+        const bool shift = (e.mod & SDL_KMOD_SHIFT) != 0;
+        if (ctrl) {
+            if (e.key >= SDLK_1 && e.key < SDLK_1 + static_cast<SDL_Keycode>(melovio::app::kTabs)) dockspace.go(static_cast<Tab>(e.key - SDLK_1));
+            switch (e.key) {
+                case SDLK_Z: run(shift ? Command::Redo : Command::Undo); break;
+                case SDLK_Y: run(Command::Redo); break;
+                case SDLK_S: run(shift ? Command::SaveAs : Command::Save); break;
+                case SDLK_O: run(Command::Open); break;
+                case SDLK_N: run(Command::New); break;
+                case SDLK_E: run(Command::ExportAudio); break;
+                case SDLK_I: run(Command::ImportAudio); break;
+                case SDLK_M: run(Command::ImportMidi); break;
+                case SDLK_D: timeline_view.duplicateSelectedClip(); break;
+                default: break;
+            }
+        } else if (e.key == SDLK_SPACE) {
+            if (engine.telemetry().is_playing.load(std::memory_order_relaxed)) engine.pause();
+            else engine.play();
+        } else if (e.key == SDLK_S && dockspace.tab() == Tab::Arrange) {
+            timeline_view.splitSelectedClipAtPlayhead();
+        } else if (e.key == SDLK_DELETE || e.key == SDLK_BACKSPACE) {
+            if (dockspace.tab() == Tab::Voice) vocal_view.deleteSelectedNote();
+            else if (dockspace.tab() == Tab::Notes) midi_view.deleteSelectedNote();
+            else if (dockspace.tab() == Tab::Arrange) timeline_view.deleteSelectedClip();
+        }
+    };
+
+    newProject();
+    if (melovio::format::availableV3VoiceIds() == std::vector<std::string>{"neutral"})
+        studio.complain("Yune's voices are not installed, so a plain voice sings. The README says how to get them.");
     {
         std::error_code ec;
-        if (argc > 1 && argv[1] && std::filesystem::exists(argv[1], ec) && !ec) {
-            const std::string arg_path(argv[1]);
-            const auto ext = std::filesystem::path(arg_path).extension().string();
-            if (ext == ".mvp") openProjectFromPath(arg_path);
-            else if (ext == ".masl") {
-                masl_view.openScriptFromFile(arg_path);
-                dockspace.requestPreset(melovio::app::WorkspacePreset::AnimationMasl);
-            }
-        }
+        for (int i = 1; i < argc; ++i)
+            if (argv[i] && std::filesystem::exists(argv[i], ec)) openAny(argv[i]);
     }
 
-    auto saveProjectToPath = [&](const std::string& target_path, bool is_autosave) -> bool {
-        // Also save linked .masl script if dirty and has a path
-        if (masl_view.hasUnsavedScript() && !project.masl.script_path.empty()) {
-            masl_view.saveCurrentScript();
-        }
-        std::string out_path = target_path;
-        if (std::filesystem::path(out_path).extension() != ".mvp") out_path += ".mvp";
-        project.bpm = engine.telemetry().bpm.load(std::memory_order_relaxed);
-        project.time_sig_num = engine.telemetry().time_sig_num.load(std::memory_order_relaxed);
-        project.time_sig_den = engine.telemetry().time_sig_den.load(std::memory_order_relaxed);
-        if (melovio::state::saveProjectMvp(project, out_path)) {
-            current_project_path = out_path;
-            last_saved_revision = project.revision();
-            last_autosave_tp = std::chrono::steady_clock::now();
-            const std::string fname = std::filesystem::path(out_path).filename().string();
-            save_status_msg = (is_autosave ? "Autosaved " : "Saved ") + fname + " (" + currentClockHHMMSS() + ")";
-            return true;
-        }
-        return false;
-    };
-
-    auto triggerSaveOrSaveAs = [&](bool force_dialog) {
-        if (!force_dialog && !current_project_path.empty()) {
-            saveProjectToPath(current_project_path, false);
-        } else {
-            file_dialogs.showSaveProjectDialog(window);
-        }
-    };
-
-    std::uint64_t last_synced_engine_rev = project.engineRevision();
+    std::uint64_t synced_revision = ~std::uint64_t{0};
+    auto last_sync = std::chrono::steady_clock::now();
+    double sent_bpm = 0.0;
+    int sent_num = 0, sent_den = 0;
+    std::string window_title;
     std::array<float, 4096> tap_buf{};
-    bool voice_dialog_for_creator = false;
-
-    bool running = true;
-    auto requestQuit = [&]() {
-        if (project.revision() != last_saved_revision || masl_view.hasUnsavedScript()) {
-            open_quit_confirm_popup = true;
-        } else {
-            running = false;
-        }
-    };
 
     while (running) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL3_ProcessEvent(&event);
-            if (event.type == SDL_EVENT_QUIT) {
-                requestQuit();
-            } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                       event.window.windowID == SDL_GetWindowID(window)) {
-                requestQuit();
+            if (event.type == SDL_EVENT_QUIT ||
+                (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window))) {
+                run(Command::Quit);
             } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
-                const std::string dropped(event.drop.data);
-                const auto ext = std::filesystem::path(dropped).extension().string();
-                if (ext == ".mid" || ext == ".midi" || ext == ".MID" || ext == ".MIDI") {
-                    if (dockspace.activePreset() == melovio::app::WorkspacePreset::VocalSynth) {
-                        melovio::engine::importMidiFileToVocalTrack(
-                            dropped, project, vocal_view.activeVocalTrackId(), undo_stack);
-                        engine.setBpm(project.bpm);
-                    } else {
-                        melovio::engine::importMidiFileToProject(dropped, project, undo_stack);
-                        engine.setBpm(project.bpm);
-                    }
-                } else if (ext == ".txt" || ext == ".lrc") {
-                    vocal_view.loadLyricsFromFile(dropped);
-                } else if (ext == ".wvb" || ext == ".mvc" || ext == ".wvc" ||
-                           ext == ".WVB" || ext == ".MVC" || ext == ".WVC") {
-                    if (dockspace.activePreset() == melovio::app::WorkspacePreset::VoiceCreator &&
-                        (ext == ".mvc" || ext == ".wvc" || ext == ".MVC" || ext == ".WVC")) {
-                        voice_creator.loadFromFile(dropped);
-                    } else {
-                        vocal_view.assignExternalVoicebank(dropped);
-                        dockspace.requestPreset(melovio::app::WorkspacePreset::VocalSynth);
-                    }
-                } else if (ext == ".masl") {
-                    masl_view.openScriptFromFile(dropped);
-                    dockspace.requestPreset(melovio::app::WorkspacePreset::AnimationMasl);
-                } else {
-                    timeline_view.importAudioPath(dropped);
-                }
-            } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && !io.WantTextInput) {
-                const bool ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
-                const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
-                if (event.key.key == SDLK_SPACE) {
-                    if (engine.telemetry().is_playing.load(std::memory_order_relaxed)) engine.pause();
-                    else engine.play();
-                } else if (ctrl && event.key.key == SDLK_Z && !shift) {
-                    undo_stack.undo();
-                } else if ((ctrl && event.key.key == SDLK_Y) || (ctrl && shift && event.key.key == SDLK_Z)) {
-                    undo_stack.redo();
-                } else if (ctrl && shift && event.key.key == SDLK_S) {
-                    triggerSaveOrSaveAs(true);
-                } else if (ctrl && event.key.key == SDLK_S) {
-                    triggerSaveOrSaveAs(false);
-                } else if (ctrl && event.key.key == SDLK_O) {
-                    file_dialogs.showOpenProjectDialog(window);
-                } else if (ctrl && event.key.key == SDLK_N) {
-                    initDefaultTracks();
-                    masl_view.syncFromProject();
-                } else if (ctrl && event.key.key == SDLK_E) {
-                    export_modal.open(spectral_view.masterSettings());
-                } else if (ctrl && event.key.key == SDLK_I) {
-                    file_dialogs.showImportAudioDialog(window);
-                } else if (ctrl && event.key.key == SDLK_M) {
-                    file_dialogs.showImportMidiDialog(window);
-                } else if (ctrl && event.key.key == SDLK_D) {
-                    timeline_view.duplicateSelectedClip();
-                } else if (!ctrl && event.key.key == SDLK_S) {
-                    timeline_view.splitSelectedClipAtPlayhead();
-                } else if (event.key.key == SDLK_DELETE || event.key.key == SDLK_BACKSPACE) {
-                    using P = melovio::app::WorkspacePreset;
-                    if (dockspace.activePreset() == P::VocalSynth) vocal_view.deleteSelectedNote();
-                    else if (dockspace.activePreset() == P::MidiPianoRoll) midi_view.deleteSelectedNote();
-                    else timeline_view.deleteSelectedClip();
-                }
+                openAny(event.drop.data);
+            } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && !io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+                onKey(event.key);
             }
         }
 
-        // 1. Drain async SDL3 file dialog results
-        for (const auto& res : file_dialogs.pollResults()) {
-            using K = melovio::app::FileDialogKind;
-            if (res.cancelled || res.paths.empty()) {
-                if (res.kind == K::SaveProject || res.kind == K::SaveMaslScript) {
-                    quit_after_save = false;
-                }
-                continue;
-            }
-            const std::string& p0 = res.paths.front();
-            switch (res.kind) {
-                case K::ImportAudio:
-                    for (const auto& p : res.paths) timeline_view.importAudioPath(p);
-                    break;
-                case K::ImportMidi: {
-                    std::string err;
-                    if (melovio::engine::importMidiFileToProject(p0, project, undo_stack, &err)) {
-                        engine.setBpm(project.bpm);
-                        for (auto it = project.tracks.rbegin(); it != project.tracks.rend(); ++it) {
-                            if (it->type == melovio::state::TrackType::Midi) {
-                                midi_view.setActiveTrack(it->id);
-                                break;
-                            }
-                        }
-                    }
-                    break;
-                }
-                case K::ImportVocalMidi: {
-                    std::string err;
-                    if (melovio::engine::importMidiFileToVocalTrack(
-                            p0, project, vocal_view.activeVocalTrackId(), undo_stack, &err)) {
-                        engine.setBpm(project.bpm);
-                    }
-                    break;
-                }
-                case K::ImportLyricsTxt:
-                    vocal_view.loadLyricsFromFile(p0);
-                    break;
-                case K::ExportMidi: {
-                    std::string out_path = p0;
-                    if (std::filesystem::path(out_path).extension() != ".mid") out_path += ".mid";
-                    project.bpm = engine.telemetry().bpm.load(std::memory_order_relaxed);
-                    project.time_sig_num = engine.telemetry().time_sig_num.load(std::memory_order_relaxed);
-                    project.time_sig_den = engine.telemetry().time_sig_den.load(std::memory_order_relaxed);
-                    melovio::engine::exportProjectToMidiFile(project, out_path);
-                    break;
-                }
-                case K::OpenProject:
-                    openProjectFromPath(p0);
-                    break;
-                case K::SaveProject: {
-                    if (saveProjectToPath(p0, false) && quit_after_save) {
-                        running = false;
-                    }
-                    quit_after_save = false;
-                    break;
-                }
-                case K::OpenVoicebank:
-                    if (voice_dialog_for_creator) voice_creator.loadFromFile(p0);
-                    else vocal_view.assignExternalVoicebank(p0);
-                    break;
-                case K::ImportWvcToMvc:
-                    if (voice_creator.convertWvcFromFile(p0)) {
-                        file_dialogs.showSaveMvcVoiceDialog(window);
-                    }
-                    break;
-                case K::SaveMvcVoice: {
-                    std::string out_path = p0;
-                    if (std::filesystem::path(out_path).extension() != ".mvc") out_path += ".mvc";
-                    voice_creator.saveMvcToFile(out_path);
-                    break;
-                }
-                case K::ExportWvcVoice: {
-                    std::string out_path = p0;
-                    if (std::filesystem::path(out_path).extension() != ".wvc") out_path += ".wvc";
-                    voice_creator.exportWvcToFile(out_path);
-                    break;
-                }
-                case K::OpenSoundFont:
-                    sound_design.loadSoundFont(p0);
-                    break;
-                case K::ExportAudio:
-                    export_modal.setOutputPath(p0);
-                    break;
-                case K::OpenMaslScript:
-                    masl_view.openScriptFromFile(p0);
-                    break;
-                case K::SaveMaslScript: {
-                    const bool ok = masl_view.saveScriptToFile(p0);
-                    if (ok && quit_after_save) {
-                        if (project.revision() != last_saved_revision) {
-                            if (!current_project_path.empty()) {
-                                if (saveProjectToPath(current_project_path, false)) running = false;
-                                quit_after_save = false;
-                            } else {
-                                file_dialogs.showSaveProjectDialog(window);
-                            }
-                        } else {
-                            running = false;
-                            quit_after_save = false;
-                        }
-                    } else if (!ok) {
-                        quit_after_save = false;
-                    }
-                    break;
-                }
-            }
+        dialogs.poll();
+        studio.jobs.poll();
+        renders.update();
+        hum_view.setMicrophone(audio.activeConfig().input_device_id);
+
+        const auto now = std::chrono::steady_clock::now();
+        const bool holding = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        if (unsaved() && !holding && now - last_save >= std::chrono::seconds(30)) {
+            if (masl_view.hasUnsavedScript() && !project.masl.script_path.empty()) masl_view.saveCurrentScript();
+            if (!project_path.empty() && project.revision() != saved_revision) writeProject(project_path, true);
+            last_save = now;
         }
 
-        // 2. Autosave every 30s if project or linked .masl has an existing save file and unsaved changes
-        const bool has_unsaved = (project.revision() != last_saved_revision) || masl_view.hasUnsavedScript();
-        if (has_unsaved && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            const auto now_tp = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_autosave_tp).count() >= 30) {
-                if (!current_project_path.empty()) {
-                    saveProjectToPath(current_project_path, true);
-                } else if (masl_view.hasUnsavedScript() && !project.masl.script_path.empty()) {
-                    masl_view.saveCurrentScript();
-                    last_autosave_tp = now_tp;
-                }
-            }
+        const std::string shown_name = project_path.empty() ? "Untitled" : fileName(project_path);
+        if (const std::string title = "Melovio Studio — " + shown_name + (unsaved() ? "*" : ""); title != window_title) {
+            SDL_SetWindowTitle(window, title.c_str());
+            window_title = title;
         }
 
-        // Update dynamic window title
-        {
-            const std::string display_name = current_project_path.empty()
-                ? "Untitled"
-                : std::filesystem::path(current_project_path).filename().string();
-            const bool dirty_flag = (project.revision() != last_saved_revision) || masl_view.hasUnsavedScript();
-            const std::string desired_title = "Melovio Studio — " + display_name + (dirty_flag ? "*" : "");
-            if (desired_title != last_window_title) {
-                SDL_SetWindowTitle(window, desired_title.c_str());
-                last_window_title = desired_title;
-            }
-        }
-
-        // 3. Trigger background synthesis for dirty VocalSynth & MIDI tracks
-        const std::uint32_t sr = engine.telemetry().sample_rate.load(std::memory_order_relaxed);
-        const double bpm = engine.telemetry().bpm.load(std::memory_order_relaxed);
-        for (auto& tr : project.tracks) {
-            if (tr.type == melovio::state::TrackType::VocalSynth &&
-                tr.vocal.content_version != tr.vocal.rendered_version &&
-                !vocal_worker.isTrackRendering(tr.id)) {
-                if (tr.vocal.notes.empty()) {
-                    if (tr.vocal.rendered_asset_id != 0u) {
-                        peak_worker.invalidate(tr.vocal.rendered_asset_id);
-                        project.releaseAsset(tr.vocal.rendered_asset_id);
-                        tr.vocal.rendered_asset_id = 0u;
-                    }
-                    tr.clips.clear();
-                    tr.vocal.rendered_version = tr.vocal.content_version;
-                    project.markEngineDirty();
-                } else {
-                    vocal_worker.requestTrackRender(tr.id, tr.vocal, bpm, sr);
-                }
-            } else if (tr.type == melovio::state::TrackType::Midi &&
-                       tr.midi.content_version != tr.midi.rendered_version &&
-                       !midi_worker.isTrackRendering(tr.id)) {
-                if (tr.midi.notes.empty()) {
-                    if (tr.midi.rendered_asset_id != 0u) {
-                        peak_worker.invalidate(tr.midi.rendered_asset_id);
-                        project.releaseAsset(tr.midi.rendered_asset_id);
-                        tr.midi.rendered_asset_id = 0u;
-                    }
-                    tr.clips.clear();
-                    tr.midi.rendered_version = tr.midi.content_version;
-                    project.markEngineDirty();
-                } else {
-                    midi_worker.requestTrackRender(tr.id, tr.midi, sr);
-                }
-            }
-        }
-
-        // 4. Poll completed background vocal & MIDI renders (release prior assets & preserve timeline clip positions)
-        auto attachRenderedAsset = [&](melovio::state::Track& tr,
-                                       std::uint64_t old_asset_id,
-                                       const std::shared_ptr<melovio::state::AudioAsset>& asset) {
-            const double new_dur = asset->durationSeconds();
-            bool updated_any = false;
-            for (auto& c : tr.clips) {
-                if (c.asset_id == old_asset_id || c.asset_id == 0u) {
-                    c.asset_id = asset->id;
-                    if (c.name.empty() || c.name == asset->display_name || tr.clips.size() == 1u) {
-                        c.name = asset->display_name;
-                    }
-                    if (tr.clips.size() == 1u && c.source_offset_sec <= 1e-6) {
-                        c.duration_sec = new_dur;
-                    } else {
-                        c.source_offset_sec = std::clamp(c.source_offset_sec, 0.0, std::max(0.0, new_dur - 0.01));
-                        c.duration_sec = std::clamp(c.duration_sec, 0.01, std::max(0.01, new_dur - c.source_offset_sec));
-                    }
-                    updated_any = true;
-                }
-            }
-            if (!updated_any) {
-                melovio::state::Clip nc;
-                nc.id = project.allocateId();
-                nc.name = asset->display_name;
-                nc.asset_id = asset->id;
-                nc.start_sec = 0.0;
-                nc.duration_sec = new_dur;
-                tr.clips.push_back(std::move(nc));
-            }
-        };
-
-        for (auto& vres : vocal_worker.pollCompleted()) {
-            if (vres.is_preview) {
-                if (vres.asset) engine.playPreviewAsset(vres.asset);
-            } else if (auto* tr = project.findTrack(vres.track_id)) {
-                tr->vocal.rendered_version = vres.content_version;
-                tr->vocal.last_diagnostics = std::move(vres.diagnostics);
-                if (vres.asset && vres.asset->numFrames() > 1u) {
-                    const std::uint64_t old_id = tr->vocal.rendered_asset_id;
-                    if (old_id != 0u) {
-                        peak_worker.invalidate(old_id);
-                        project.releaseAsset(old_id);
-                    }
-                    project.registerAsset(vres.asset);
-                    peak_worker.requestPeaks(vres.asset);
-                    tr->vocal.rendered_asset_id = vres.asset->id;
-                    attachRenderedAsset(*tr, old_id, vres.asset);
-                    project.markEngineDirty();
-                }
-            }
-        }
-        for (auto& mres : midi_worker.pollCompleted()) {
-            if (auto* tr = project.findTrack(mres.track_id)) {
-                tr->midi.rendered_version = mres.content_version;
-                if (mres.asset && mres.asset->numFrames() > 1u) {
-                    const std::uint64_t old_id = tr->midi.rendered_asset_id;
-                    if (old_id != 0u) {
-                        peak_worker.invalidate(old_id);
-                        project.releaseAsset(old_id);
-                    }
-                    project.registerAsset(mres.asset);
-                    peak_worker.requestPeaks(mres.asset);
-                    tr->midi.rendered_asset_id = mres.asset->id;
-                    attachRenderedAsset(*tr, old_id, mres.asset);
-                    project.markEngineDirty();
-                }
-            }
-        }
-
-        // 5. Feed lock-free audio analysis tap into LiveAnalyzers
-        const std::size_t popped = engine.popAnalysisSamples(tap_buf.data(), tap_buf.size());
-        if (popped >= 2u) {
+        if (const std::size_t popped = engine.popAnalysisSamples(tap_buf.data(), tap_buf.size()); popped >= 2u)
             live_analyzers.pushInterleaved(tap_buf.data(), popped / 2u);
-        }
 
-        // 6. Reclaim retired audio snapshots & push updated arrangement if engine state changed
+        // The engine follows the project. While a control is dragged it does so a dozen times a second, not at every frame.
         engine.reclaimRetired();
-        if (project.engineRevision() != last_synced_engine_rev) {
+        if (project.bpm != sent_bpm) engine.setBpm(sent_bpm = project.bpm);
+        if (project.time_sig_num != sent_num || project.time_sig_den != sent_den)
+            engine.setTimeSignature(sent_num = project.time_sig_num, sent_den = project.time_sig_den);
+        if (project.engineRevision() != synced_revision && (!holding || now - last_sync >= std::chrono::milliseconds(80))) {
+            synced_revision = project.engineRevision();
             engine.syncArrangement(project);
-            last_synced_engine_rev = project.engineRevision();
+            last_sync = now;
         }
 
-        // 7. Render ImGui frame
+        dockspace.beginFrame();
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
-        const bool dirty_now = (project.revision() != last_saved_revision) || masl_view.hasUnsavedScript();
-        const std::string menu_status = dirty_now
-            ? (current_project_path.empty()
-                   ? "Unsaved*"
-                   : (std::filesystem::path(current_project_path).filename().string() + "* (Autosave on)"))
-            : save_status_msg;
-
-        const auto dock_actions = dockspace.render(undo_stack, menu_status, dirty_now);
-        if (dock_actions.request_quit) requestQuit();
-        if (dock_actions.new_project) {
-            initDefaultTracks();
-            masl_view.syncFromProject();
-        }
-        if (dock_actions.open_project) file_dialogs.showOpenProjectDialog(window);
-        if (dock_actions.save_project) triggerSaveOrSaveAs(false);
-        if (dock_actions.save_project_as) triggerSaveOrSaveAs(true);
-        if (dock_actions.import_audio) file_dialogs.showImportAudioDialog(window);
-        if (dock_actions.import_midi) file_dialogs.showImportMidiDialog(window);
-        if (dock_actions.export_midi) file_dialogs.showExportMidiDialog(window);
-        if (dock_actions.export_audio) export_modal.open(spectral_view.masterSettings());
-        if (dock_actions.undo) undo_stack.undo();
-        if (dock_actions.redo) undo_stack.redo();
-
-        bool open_audio_settings = dock_actions.open_audio_settings;
-        transport_bar.render(open_audio_settings);
-        if (open_audio_settings) audio_modal.open();
+        run(dockspace.renderBars(shown_name, unsaved()));
+        if (transport_bar.render()) audio_modal.open();
+        dockspace.renderSpace();
         audio_modal.render();
+        export_modal.render();
 
-        const auto exp_actions = export_modal.render();
-        if (exp_actions.request_browse_output) file_dialogs.showExportAudioDialog(window);
-
-        using P = melovio::app::WorkspacePreset;
-        switch (dockspace.activePreset()) {
-            case P::Arrange: {
-                const auto tl_a = timeline_view.render();
-                if (tl_a.request_import_audio) file_dialogs.showImportAudioDialog(window);
-                if (tl_a.request_import_midi) file_dialogs.showImportMidiDialog(window);
-                if (!tl_a.dropped_sfx_id.empty()) {
-                    sound_design.dropSfxToTimeline(tl_a.dropped_sfx_id, tl_a.dropped_sfx_sec);
+        switch (dockspace.tab()) {
+            case Tab::Arrange: {
+                const auto a = timeline_view.render();
+                if (a.request_import_audio) run(Command::ImportAudio);
+                if (a.request_import_midi) run(Command::ImportMidi);
+                if (!a.dropped_sfx_id.empty()) sound_views.placeSound(a.dropped_sfx_id, a.dropped_sfx_sec);
+                if (a.open_vocal_track_id != 0u) {
+                    vocal_view.setActiveTrack(a.open_vocal_track_id);
+                    dockspace.go(Tab::Voice);
                 }
-                if (tl_a.open_vocal_track_id != 0u) {
-                    vocal_view.setActiveTrack(tl_a.open_vocal_track_id);
-                    dockspace.requestPreset(P::VocalSynth);
+                if (a.open_midi_track_id != 0u) {
+                    midi_view.setActiveTrack(a.open_midi_track_id);
+                    dockspace.go(Tab::Notes);
                 }
-                if (tl_a.open_midi_track_id != 0u) {
-                    midi_view.setActiveTrack(tl_a.open_midi_track_id);
-                    dockspace.requestPreset(P::MidiPianoRoll);
-                }
-                const auto sd_a = sound_design.renderInstrumentBrowser();
-                if (sd_a.request_load_sf2) file_dialogs.showOpenSoundFontDialog(window);
-                if (sd_a.created_midi_track_id != 0u) {
-                    midi_view.setActiveTrack(sd_a.created_midi_track_id);
-                    dockspace.requestPreset(P::MidiPianoRoll);
-                }
+                sound_views.renderBrowser();
                 mixer_view.renderMixer();
                 break;
             }
-            case P::MidiPianoRoll: {
-                const auto sd_a = sound_design.renderInstrumentBrowser();
-                if (sd_a.request_load_sf2) file_dialogs.showOpenSoundFontDialog(window);
-                if (sd_a.created_midi_track_id != 0u) midi_view.setActiveTrack(sd_a.created_midi_track_id);
-                const auto ma = midi_view.render();
-                if (ma.request_import_midi) file_dialogs.showImportMidiDialog(window);
-                if (ma.request_export_midi) file_dialogs.showExportMidiDialog(window);
-                if (!ma.dropped_sfx_id.empty()) {
-                    sound_design.dropSfxToTimeline(ma.dropped_sfx_id, ma.dropped_sfx_sec);
-                }
+            case Tab::Write:
+                score_view.render();
+                composer_view.render();
+                hum_view.render();
+                break;
+            case Tab::Notes: {
+                sound_views.renderBrowser();
+                const auto a = midi_view.render();
+                midi_view.renderInspector();
+                if (a.request_import_midi) run(Command::ImportMidi);
+                if (a.request_export_midi) run(Command::ExportMidi);
+                if (!a.dropped_sfx_id.empty()) sound_views.placeSound(a.dropped_sfx_id, a.dropped_sfx_sec);
                 break;
             }
-            case P::Mix:
+            case Tab::Voice: {
+                const auto a = vocal_view.render();
+                if (a.request_load_voicebank) dialogs.open(files::voices, [&](const std::string& p) { vocal_view.assignExternalVoicebank(p); });
+                if (a.request_import_vocal_midi) dialogs.open(files::midi, importVocalMidi);
+                if (a.request_import_lyrics_file) dialogs.open(files::lyrics, [&](const std::string& p) { vocal_view.loadLyricsFromFile(p); });
+                voice_creator.render();
+                break;
+            }
+            case Tab::Sound:
+                sound_views.renderDesigner();
+                sound_views.renderScenes();
+                break;
+            case Tab::Mix:
                 mixer_view.renderMixer();
                 mixer_view.renderFxRack();
+                mixer_view.renderRouting();
                 break;
-            case P::VocalSynth: {
-                const auto va = vocal_view.render();
-                if (va.request_load_voicebank) {
-                    voice_dialog_for_creator = false;
-                    file_dialogs.showOpenVoicebankDialog(window);
-                }
-                if (va.request_import_vocal_midi) file_dialogs.showImportVocalMidiDialog(window);
-                if (va.request_import_lyrics_file) file_dialogs.showImportLyricsDialog(window);
-                break;
-            }
-            case P::VoiceCreator: {
-                const auto ca = voice_creator.render();
-                if (ca.request_save_mvc) file_dialogs.showSaveMvcVoiceDialog(window);
-                if (ca.request_load_mvc) {
-                    voice_dialog_for_creator = true;
-                    file_dialogs.showOpenVoicebankDialog(window);
-                }
-                if (ca.request_convert_wvc_to_mvc) file_dialogs.showImportWvcToMvcDialog(window);
-                if (ca.request_export_wvc) file_dialogs.showExportWvcVoiceDialog(window);
-                if (ca.apply_to_active_vocal_track) {
-                    const auto tmp = std::filesystem::temp_directory_path() / "melovio_active_custom.mvc";
-                    if (voice_creator.saveMvcToFile(tmp.string())) {
-                        vocal_view.assignExternalVoicebank(tmp.string());
-                    }
-                }
-                break;
-            }
-            case P::SpectralMastering:
+            case Tab::Master:
                 spectral_view.render();
+                master_views.render();
                 break;
-            case P::SoundDesign:
-                sound_design.renderSfxDesigner();
-                sound_design.renderComposerStudio();
-                break;
-            case P::AnimationMasl: {
-                const auto ma = masl_view.render();
-                if (ma.request_open_masl) file_dialogs.showOpenMaslDialog(window);
-                if (ma.request_save_masl_as) file_dialogs.showSaveMaslDialog(window);
+            case Tab::Animate: {
+                const auto a = masl_view.render();
+                if (a.request_open_masl) dialogs.open(files::masl, [&](const std::string& p) { masl_view.openScriptFromFile(p); });
+                if (a.request_save_masl_as) dialogs.save(files::masl, [&](const std::string& p) { masl_view.saveScriptToFile(p); });
                 break;
             }
         }
 
-        // Unsaved Changes Confirmation Modal on Quit
-        if (open_quit_confirm_popup) {
-            ImGui::OpenPopup("Unsaved Changes");
-            open_quit_confirm_popup = false;
-        }
         const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+        if (after_question && !ImGui::IsPopupOpen("Unsaved changes")) ImGui::OpenPopup("Unsaved changes");
         ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal("Unsaved Changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextUnformatted("You have unsaved changes in your Melovio project or MASL script.");
-            ImGui::TextDisabled("Would you like to save before closing?");
+        if (ImGui::BeginPopupModal("Unsaved changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("The project has changes that are not saved yet.");
             ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
+            Then then;
+            if (melovio::ui::primaryButton("Save")) {
+                then = [&, next = after_question] { saveAll(next); };
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Don't save")) {
+                then = after_question;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            const bool cancel = ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape);
+            if (cancel) ImGui::CloseCurrentPopup();
+            if (then || cancel) after_question = {};
+            ImGui::EndPopup();
+            if (then) then();
+        }
 
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.54f, 0.40f, 1.0f));
-            if (ImGui::Button("Save & Quit", ImVec2(115.0f, 0.0f))) {
-                if (masl_view.hasUnsavedScript() && project.masl.script_path.empty()) {
-                    quit_after_save = true;
-                    file_dialogs.showSaveMaslDialog(window);
-                } else {
-                    if (masl_view.hasUnsavedScript()) masl_view.saveCurrentScript();
-                    if (project.revision() != last_saved_revision) {
-                        if (!current_project_path.empty()) {
-                            if (saveProjectToPath(current_project_path, false)) running = false;
-                        } else {
-                            quit_after_save = true;
-                            file_dialogs.showSaveProjectDialog(window);
-                        }
-                    } else {
-                        running = false;
-                    }
-                }
-                ImGui::CloseCurrentPopup();
+        if (!left_out.empty() && !ImGui::IsPopupOpen("Not everything fits")) ImGui::OpenPopup("Not everything fits");
+        ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(ImGui::GetFontSize() * 28.0f, 0.0f), ImVec2(ImGui::GetFontSize() * 28.0f, ImGui::GetFontSize() * 34.0f));
+        if (ImGui::BeginPopupModal("Not everything fits", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextWrapped("%s", left_out_title.c_str());
+            for (const auto& line : left_out) {
+                ImGui::Bullet();
+                ImGui::SameLine();
+                ImGui::TextWrapped("%s", line.c_str());
             }
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.24f, 0.24f, 1.0f));
-            if (ImGui::Button("Discard & Quit", ImVec2(120.0f, 0.0f))) {
-                running = false;
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel", ImVec2(90.0f, 0.0f))) {
+            ImGui::Spacing();
+            if (ImGui::Button("OK")) {
+                left_out.clear();
                 ImGui::CloseCurrentPopup();
             }
             ImGui::EndPopup();

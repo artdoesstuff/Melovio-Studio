@@ -1,5 +1,6 @@
 #include "MidiFileIO.hpp"
 
+#include "InstrumentFactory.hpp"
 #include "../state/ProjectCommands.hpp"
 
 #include <wauvio/midi.hpp>
@@ -157,6 +158,11 @@ bool importMidiFileToProject(const std::string& path,
                 ? ("MIDI Ch " + std::to_string(part.channel + 1))
                 : part.name;
             tr.color = melovio::state::defaultColorForTrackType(tr.type, color_idx++);
+            // Sounds, levels and curves as Wauvio plays the file itself.
+            tr.midi.source = melovio::state::MidiSource::GeneralMidi;
+            tr.midi.gm_program = std::clamp(part.gm_program, 0, 127);
+            tr.midi.percussion = part.is_percussion;
+            tr.midi.gm_levels = true;
             tr.midi.instrument_name = part.is_percussion ? "StudioKit" : "AcousticGrandPiano";
             tr.midi.notes.reserve(part.notes.size());
 
@@ -167,8 +173,15 @@ bool importMidiFileToProject(const std::string& path,
                 mn.start_sec = std::max(0.0, rn.t);
                 mn.duration_sec = std::max(0.02, rn.dur);
                 mn.midi_note = std::clamp(rn.midi_note, 0, 127);
-                const double dyn_vel = wauvio::music::dynamics_to_velocity(rn.dyn) * rn.expression;
-                mn.velocity = static_cast<float>(std::clamp(dyn_vel, 0.1, 1.0));
+                mn.velocity = static_cast<float>(std::clamp(wauvio::music::dynamics_to_velocity(rn.dyn) * rn.strength, 1.0 / 127.0, 1.0));
+                mn.expression = static_cast<float>(rn.expression);
+                mn.volume = static_cast<float>(rn.volume);
+                mn.pan = static_cast<float>(rn.pan);
+                mn.articulation = static_cast<int>(rn.articulation);
+                mn.glide_from = rn.glide_from_midi;
+                mn.bend = static_cast<float>(rn.pitch_bend_semitones);
+                mn.bend_curve = rn.pitch_bend_curve;
+                mn.level_curve = rn.level_curve;
                 tr.midi.notes.push_back(mn);
             }
             if (tr.midi.notes.empty()) continue;
@@ -184,6 +197,11 @@ bool importMidiFileToProject(const std::string& path,
 
         if (midi.initial_bpm > 20.0 && midi.initial_bpm < 400.0) {
             project.bpm = midi.initial_bpm;
+        }
+        if (!midi.time_signatures.empty()) {
+            project.time_sig_num = std::clamp(midi.time_signatures.front().numerator, 1, 32);
+            const int den = midi.time_signatures.front().denominator;
+            project.time_sig_den = (den == 2 || den == 8 || den == 16) ? den : 4;
         }
 
         for (auto& tr : tracks_to_add) {
@@ -302,7 +320,7 @@ bool importMidiFileToVocalTrack(const std::string& path,
             vn.start_sec = std::max(0.0, rn.t);
             vn.duration_sec = std::max(0.03, rn.dur);
             vn.midi_note = std::clamp(rn.midi_note, 36, 96);
-            const double dyn_vel = wauvio::music::dynamics_to_velocity(rn.dyn) * rn.expression;
+            const double dyn_vel = wauvio::music::dynamics_to_velocity(rn.dyn) * rn.strength * rn.expression;
             vn.velocity = static_cast<float>(std::clamp(dyn_vel, 0.2, 1.0));
             vn.lyric = "ら";
 
@@ -361,52 +379,67 @@ bool exportProjectToMidiFile(const melovio::state::Project& project,
             meta.add_track_name(0u, project.name);
             const auto us_per_q = static_cast<std::uint32_t>(std::llround(60000000.0 / bpm));
             meta.add_tempo(0u, us_per_q);
+            int den_log2 = 0;
+            for (int d = project.time_sig_den; d > 1; d /= 2) ++den_log2;
+            meta.add(0u, {0xFFu, 0x58u, 0x04u, static_cast<std::uint8_t>(std::clamp(project.time_sig_num, 1, 32)),
+                          static_cast<std::uint8_t>(den_log2), 24u, 8u});
             chunks.push_back(meta.serialize());
         }
 
-        int ch = 0;
+        const auto tickAt = [&](double seconds) {
+            return static_cast<std::uint64_t>(std::max<long long>(0LL, std::llround(seconds * ticks_per_sec)));
+        };
+        int next_channel = 0;
+        const auto freeChannel = [&] {   // 10 belongs to the drums
+            const int slot = next_channel++ % 15;
+            return slot < 9 ? slot : slot + 1;
+        };
+        const auto velocityOf = [](float v) { return std::clamp(static_cast<int>(std::lround(v * 127.0f)), 1, 127); };
+
         for (const auto& tr : project.tracks) {
             if (tr.type == melovio::state::TrackType::Midi && !tr.midi.notes.empty()) {
-                if ((ch % 16) == 9) ++ch;
-                const int cur_ch = ch % 16;
-                ++ch;
+                const bool drums = playsDrums(tr.midi);
+                const int ch = drums ? 9 : freeChannel();
+                auto notes = tr.midi.notes;
+                std::stable_sort(notes.begin(), notes.end(), [](const auto& a, const auto& b) { return a.start_sec < b.start_sec; });
 
                 MidiTrackBuilder tb;
                 tb.add_track_name(0u, tr.name);
-                for (const auto& n : tr.midi.notes) {
-                    const auto t0 = static_cast<std::uint64_t>(
-                        std::max<long long>(0LL, std::llround(n.start_sec * ticks_per_sec)));
-                    const auto t1 = static_cast<std::uint64_t>(
-                        std::max<long long>(static_cast<long long>(t0 + 1u),
-                                            std::llround((n.start_sec + n.duration_sec) * ticks_per_sec)));
-                    const int vel = std::clamp(static_cast<int>(std::llround(n.velocity * 127.0f)), 1, 127);
-                    tb.add_note_on(t0, cur_ch, std::clamp(n.midi_note, 0, 127), vel);
-                    tb.add_note_off(t1, cur_ch, std::clamp(n.midi_note, 0, 127));
+                if (!drums) tb.add_program_change(0u, ch, midiProgramOf(tr.midi));
+                NoteExpressionWriter moves(tb, ch);
+                double widest = 0.0;
+                for (const auto& n : notes) {
+                    if (n.bend_curve.empty()) widest = std::max(widest, std::fabs(static_cast<double>(n.bend)));
+                    for (const auto& p : n.bend_curve) widest = std::max(widest, std::fabs(p.second));
+                }
+                moves.set_bend_range(widest);
+                for (const auto& n : notes) {
+                    const auto on = tickAt(n.start_sec);
+                    const auto off = std::max(on + 1u, tickAt(n.start_sec + n.duration_sec));
+                    const auto within = [&](double sec) { return tickAt(n.start_sec + sec); };
+                    const double level = n.level_curve.empty() ? 1.0 : n.level_curve.front().second;
+                    moves.before_note(on, n.expression * level, n.pan, n.bend_curve.empty() ? n.bend : n.bend_curve.front().second, n.volume);
+                    tb.add_note_on(on, ch, n.midi_note, velocityOf(n.velocity));
+                    moves.bend_curve(n.bend_curve, n.duration_sec, within);
+                    moves.level_curve(n.level_curve, n.expression, n.duration_sec, within);
+                    tb.add_note_off(off, ch, std::clamp(n.midi_note, 0, 127));
                 }
                 chunks.push_back(tb.serialize());
             } else if (tr.type == melovio::state::TrackType::VocalSynth && !tr.vocal.notes.empty()) {
-                if ((ch % 16) == 9) ++ch;
-                const int cur_ch = ch % 16;
-                ++ch;
-
+                const int ch = freeChannel();
                 MidiTrackBuilder tb;
                 tb.add_track_name(0u, tr.name);
+                tb.add_program_change(0u, ch, 52);   // Choir Aahs
                 for (const auto& n : tr.vocal.notes) {
-                    const auto t0 = static_cast<std::uint64_t>(
-                        std::max<long long>(0LL, std::llround(n.start_sec * ticks_per_sec)));
-                    const auto t1 = static_cast<std::uint64_t>(
-                        std::max<long long>(static_cast<long long>(t0 + 1u),
-                                            std::llround((n.start_sec + n.duration_sec) * ticks_per_sec)));
-                    const int vel = std::clamp(static_cast<int>(std::llround(n.velocity * 127.0f)), 1, 127);
+                    const auto on = tickAt(n.start_sec);
                     if (!n.lyric.empty()) {
-                        // Emit standard SMF Lyric Meta Event (0xFF 0x05) at note onset
-                        std::vector<std::uint8_t> lyr_ev{0xFFu, 0x05u};
-                        write_vlq(lyr_ev, static_cast<std::uint32_t>(n.lyric.size()));
-                        lyr_ev.insert(lyr_ev.end(), n.lyric.begin(), n.lyric.end());
-                        tb.add(t0, std::move(lyr_ev));
+                        std::vector<std::uint8_t> lyric{0xFFu, 0x05u};
+                        write_vlq(lyric, static_cast<std::uint32_t>(n.lyric.size()));
+                        lyric.insert(lyric.end(), n.lyric.begin(), n.lyric.end());
+                        tb.add(on, std::move(lyric));
                     }
-                    tb.add_note_on(t0, cur_ch, std::clamp(n.midi_note, 0, 127), vel);
-                    tb.add_note_off(t1, cur_ch, std::clamp(n.midi_note, 0, 127));
+                    tb.add_note_on(on, ch, n.midi_note, velocityOf(n.velocity));
+                    tb.add_note_off(std::max(on + 1u, tickAt(n.start_sec + n.duration_sec)), ch, std::clamp(n.midi_note, 0, 127));
                 }
                 chunks.push_back(tb.serialize());
             }

@@ -1,15 +1,20 @@
 #include "VoiceCreatorView.hpp"
 #include "VoicebankEulaModal.hpp"
+#include "Widgets.hpp"
 
-#include <melovio/format/mvc_resolver.hpp>
+#include "../voice/VoicebankTools.hpp"
 #include <wauvio/vocal/v3.hpp>
 
+#include <SDL3/SDL.h>
 #include <imgui.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
 
 namespace melovio::ui {
 
@@ -18,10 +23,11 @@ constexpr const char* kVowelNames[5] = {"a (あ)", "i (い)", "u (う)", "e (え
 constexpr const char* kFxNames[5] = {"none", "natural", "pop", "intimate", "hall"};
 } // namespace
 
-VoiceCreatorView::VoiceCreatorView(melovio::engine::EngineBridge& engine,
-                                   melovio::engine::VocalRenderWorker& vocal_worker)
-    : engine_(engine)
+VoiceCreatorView::VoiceCreatorView(melovio::app::Studio& studio, melovio::engine::VocalRenderWorker& vocal_worker,
+                                   std::function<void(const std::string&)> apply)
+    : studio_(studio)
     , vocal_worker_(vocal_worker)
+    , apply_(std::move(apply))
     , voice_(melovio::format::makeMvcFromBase("yune")) {
     syncBuffersFromVoice();
 }
@@ -90,11 +96,39 @@ bool VoiceCreatorView::exportWvcToFile(const std::string& path) {
     return true;
 }
 
-VoiceCreatorActions VoiceCreatorView::render() {
-    VoiceCreatorActions actions{};
+/// The track keeps a file of its own for every version of the voice, so changing the voice here later doesn't change
+/// songs that already use it.
+void VoiceCreatorView::applyToTrack() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dir = fs::temp_directory_path(ec);
+    if (char* pref = SDL_GetPrefPath("Melovio", "Studio")) {
+        dir = fs::path(reinterpret_cast<const char8_t*>(pref));
+        SDL_free(pref);
+    }
+    dir /= "voices";
+    fs::create_directories(dir, ec);
+    const fs::path draft = dir / "draft.mvc";
+    if (!saveMvcToFile(draft.string())) return;
+    std::ifstream in(draft, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::string id;
+    for (char c : voice_.id) id += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+    char tag[24];
+    std::snprintf(tag, sizeof(tag), "-%08zx.mvc", std::hash<std::string>{}(bytes) & 0xffffffffu);
+    const fs::path file = dir / (id + tag);
+    fs::rename(draft, file, ec);
+    if (ec) { status_msg_ = "Apply failed: " + ec.message(); return; }
+    apply_(file.string());
+    status_msg_ = "The vocal track now sings with this voice.";
+}
+
+void VoiceCreatorView::render() {
+    namespace files = melovio::app::files;
     if (!ImGui::Begin("Melovio Voice Creator (.mvc)")) {
         ImGui::End();
-        return actions;
+        return;
     }
 
     // ---- Top Action Bar ----
@@ -126,18 +160,15 @@ VoiceCreatorActions VoiceCreatorView::render() {
     }
 
     ImGui::SameLine();
-    if (ImGui::Button("Save .mvc...")) actions.request_save_mvc = true;
+    if (ImGui::Button("Open...")) studio_.dialogs.open({{"Voices", "mvc;wvc"}}, [this](const std::string& p) { loadFromFile(p); });
+    hint("Opens a .mvc, or turns a .wvc of Wauvio into one.");
     ImGui::SameLine();
-    if (ImGui::Button("Load .mvc/.wvc...")) actions.request_load_mvc = true;
+    if (ImGui::Button("Save .mvc...")) studio_.dialogs.save(files::mvc, [this](const std::string& p) { saveMvcToFile(p); });
     ImGui::SameLine();
-    if (ImGui::Button("Convert .wvc -> .mvc...")) actions.request_convert_wvc_to_mvc = true;
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Import a Wauvio .wvc file, convert it to .mvc, and save as .mvc");
-    }
+    if (ImGui::Button("Export .wvc...")) studio_.dialogs.save(files::wvc, [this](const std::string& p) { exportWvcToFile(p); });
+    hint("For use in Wauvio.");
     ImGui::SameLine();
-    if (ImGui::Button("Export .wvc...")) actions.request_export_wvc = true;
-    ImGui::SameLine();
-    if (ImGui::Button("Apply to Vocal Track")) actions.apply_to_active_vocal_track = true;
+    if (primaryButton("Use on the vocal track")) applyToTrack();
     ImGui::SameLine();
     if (ImGui::Button("Voicebank EULA")) open_eula_modal_ = true;
 
@@ -156,7 +187,7 @@ VoiceCreatorActions VoiceCreatorView::render() {
     const bool busy = vocal_worker_.isPreviewRendering();
     ImGui::BeginDisabled(busy);
     if (ImGui::Button(busy ? "Synthesizing..." : "Audition Voice")) {
-        const auto& tel = engine_.telemetry();
+        const auto& tel = studio_.engine.telemetry();
         vocal_worker_.requestVoicePreview(
             voice_, test_lyric_buf_,
             tel.bpm.load(std::memory_order_relaxed),
@@ -244,7 +275,9 @@ VoiceCreatorActions VoiceCreatorView::render() {
             char lbl[48];
             std::snprintf(lbl, sizeof(lbl), "%s %.0f/%.0f", kVowelNames[v],
                           resolved.model.vowel[v].f1, resolved.model.vowel[v].f2);
-            dl->AddText(ImVec2(pts[v].x + 8.f, pts[v].y - 7.f), IM_COL32(230, 238, 250, 255), lbl);
+            const float label_w = ImGui::CalcTextSize(lbl).x;
+            const float label_x = pts[v].x + 8.f + label_w > p0.x + plot_sz.x ? pts[v].x - 8.f - label_w : pts[v].x + 8.f;
+            dl->AddText(ImVec2(label_x, pts[v].y - 7.f), IM_COL32(230, 238, 250, 255), lbl);
         }
         ImGui::Dummy(plot_sz);
 
@@ -294,7 +327,6 @@ VoiceCreatorActions VoiceCreatorView::render() {
     renderVoicebankEulaModal("Voicebank EULA (Voice Creator)", open_eula_modal_, cached_eula_text_);
 
     ImGui::End();
-    return actions;
 }
 
 } // namespace melovio::ui

@@ -1,7 +1,8 @@
 #include "MidiEditorView.hpp"
 
-#include "../state/ProjectCommands.hpp"
-#include <wauvio/ext/tools/instrument_catalog.hpp>
+#include "Widgets.hpp"
+
+#include <wauvio/ext.hpp>
 
 #include <imgui.h>
 
@@ -29,22 +30,18 @@ std::string midiNoteName(int midi) {
 const std::vector<std::string>& allInstrumentNames() {
     static const std::vector<std::string> names = [] {
         std::vector<std::string> v;
-#define MELOVIO_NAME_ONLY(fam, cls, base) v.emplace_back(#cls);
-        WAUVIO_CLASS_CATALOG(MELOVIO_NAME_ONLY)
-#undef MELOVIO_NAME_ONLY
+        for (const auto& e : melovio::engine::instrumentCatalog()) v.emplace_back(e.name);
         return v;
     }();
     return names;
 }
 } // namespace
 
-MidiEditorView::MidiEditorView(melovio::state::Project& project,
-                               melovio::state::UndoStack& undo_stack,
-                               melovio::engine::EngineBridge& engine,
-                               melovio::engine::MidiRenderWorker& midi_worker)
-    : project_(project)
-    , undo_stack_(undo_stack)
-    , engine_(engine)
+MidiEditorView::MidiEditorView(melovio::app::Studio& studio, melovio::engine::MidiRenderWorker& midi_worker)
+    : studio_(studio)
+    , project_(studio.project)
+    , undo_stack_(studio.undo)
+    , engine_(studio.engine)
     , midi_worker_(midi_worker) {}
 
 melovio::state::Track* MidiEditorView::resolveActiveMidiTrack() {
@@ -136,23 +133,7 @@ MidiEditorActions MidiEditorView::render() {
     if (ImGui::BeginCombo("##MidiTrackSel", tr->name.c_str())) {
         for (const auto& t : project_.tracks) {
             if (t.type != melovio::state::TrackType::Midi) continue;
-            if (ImGui::Selectable(t.name.c_str(), t.id == tr->id)) active_track_id_ = t.id;
-        }
-        ImGui::EndCombo();
-    }
-
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(150.0f);
-    if (ImGui::BeginCombo("Instrument", tr->midi.instrument_name.c_str())) {
-        for (const auto& nm : allInstrumentNames()) {
-            if (ImGui::Selectable(nm.c_str(), tr->midi.instrument_name == nm)) {
-                auto before = tr->midi;
-                auto after = tr->midi;
-                after.instrument_name = nm;
-                after.sf2_path.clear();
-                undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyMidiTrackCommand>(
-                    project_, tr->id, std::move(before), std::move(after), "Change Instrument"));
-            }
+            if (ImGui::Selectable((t.name + "##" + std::to_string(t.id)).c_str(), t.id == tr->id)) active_track_id_ = t.id;   // two tracks can have the same name
         }
         ImGui::EndCombo();
     }
@@ -239,13 +220,10 @@ MidiEditorActions MidiEditorView::render() {
         }
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MELOVIO_INST")) {
             const std::string inst_name(static_cast<const char*>(payload->Data));
-            auto before = tr->midi;
-            auto after = tr->midi;
-            after.instrument_name = inst_name;
-            after.sf2_path.clear();
-            tr->name = inst_name;
-            undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyMidiTrackCommand>(
-                project_, tr->id, std::move(before), std::move(after), "Drop Instrument"));
+            studio_.editMidi(*tr, "Change Instrument", [&](MidiData& m) {
+                m.source = melovio::state::MidiSource::Named;
+                m.instrument_name = inst_name;
+            });
         }
         ImGui::EndDragDropTarget();
     }
@@ -531,6 +509,234 @@ MidiEditorActions MidiEditorView::render() {
     ImGui::EndChild();
     ImGui::End();
     return actions;
+}
+
+// ---------------------------------------------------------------- The inspector
+
+template <typename T, typename Draw>
+void MidiEditorView::knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw) {
+    T now = value;
+    const bool changed = draw(now);
+    if (ImGui::IsItemActivated()) held_ = t.midi;
+    if (changed) {
+        value = now;
+        ++t.midi.content_version;
+        project_.markDirty();
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit())
+        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyMidiTrackCommand>(project_, t.id, held_, t.midi, what));
+}
+
+void MidiEditorView::renderInspector() {
+    if (ImGui::Begin("Sound & Note")) {
+        if (auto* t = resolveActiveMidiTrack()) {
+            ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.58f);
+            soundSettings(*t);
+            noteSettings(*t);
+            ImGui::PopItemWidth();
+        } else {
+            ImGui::TextDisabled("Add a MIDI track to choose its sound.");
+        }
+    }
+    ImGui::End();
+}
+
+void MidiEditorView::soundSettings(melovio::state::Track& t) {
+    using melovio::state::MidiSource;
+    auto& m = t.midi;
+    ImGui::SeparatorText("Sound");
+    static constexpr std::array<const char*, 5> kSources = {"Wauvio instrument", "SoundFont (.sf2)", "Preset file (.winst)", "Sampler", "General MIDI"};
+    int source = static_cast<int>(m.source);
+    if (combo("Plays with", source, kSources)) studio_.editMidi(t, "Change Sound", [&](MidiData& d) { d.source = static_cast<MidiSource>(source); });
+
+    const auto file = [&](const char* button, const std::string& path, const melovio::app::FileFilters& kind, std::function<void(MidiData&, const std::string&)> set) {
+        if (ImGui::Button(button)) {
+            studio_.dialogs.open(kind, [this, id = t.id, set](const std::string& f) {
+                if (auto* tr = project_.findTrack(id)) studio_.editMidi(*tr, "Load " + fileName(f), [&](MidiData& d) { set(d, f); });
+            });
+        }
+        if (!path.empty()) { flow(fileName(path).c_str()); ImGui::TextDisabled("%s", fileName(path).c_str()); }
+    };
+    switch (m.source) {
+        case MidiSource::Named: {
+            std::string name = m.instrument_name;
+            if (searchCombo("Instrument", name, allInstrumentNames())) studio_.editMidi(t, "Change Instrument", [&](MidiData& d) { d.instrument_name = name; });
+            break;
+        }
+        case MidiSource::SoundFont: {
+            file("Open SoundFont...", m.sf2_path, melovio::app::files::soundfont, [](MidiData& d, const std::string& f) { d.sf2_path = f; });
+            if (m.sf2_path != sf2_listed_) {
+                sf2_listed_ = m.sf2_path;
+                sf2_presets_.clear();
+                try { if (!m.sf2_path.empty()) sf2_presets_ = melovio::engine::soundFontPresets(m.sf2_path); } catch (const std::exception& e) { studio_.complain(e.what()); }
+            }
+            const auto same = [&](const auto& p) { return p.bank == m.sf2_bank && p.program == m.sf2_program; };
+            const auto now = std::find_if(sf2_presets_.begin(), sf2_presets_.end(), same);
+            if (ImGui::BeginCombo("Preset", now != sf2_presets_.end() ? now->name.c_str() : "Choose a preset", ImGuiComboFlags_HeightLarge)) {
+                int id = 0;
+                for (const auto& p : sf2_presets_) {
+                    ImGui::PushID(id++);
+                    char row[160];
+                    std::snprintf(row, sizeof(row), "%d:%d  %s", p.bank, p.program, p.name.c_str());
+                    if (ImGui::Selectable(row, same(p))) studio_.editMidi(t, "Change Preset", [&](MidiData& d) { d.sf2_bank = p.bank; d.sf2_program = p.program; });
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
+            break;
+        }
+        case MidiSource::PresetFile:
+            file("Open preset...", m.preset_path, melovio::app::files::preset, [](MidiData& d, const std::string& f) { d.preset_path = f; });
+            break;
+        case MidiSource::Sampler:
+            file("Open recording...", m.sampler.path, melovio::app::files::audio, [](MidiData& d, const std::string& f) { d.sampler.path = f; });
+            samplerSettings(t);
+            break;
+        case MidiSource::GeneralMidi: {
+            bool drums = m.percussion;
+            if (ImGui::Checkbox("Drums", &drums)) studio_.editMidi(t, "General MIDI Drums", [&](MidiData& d) { d.percussion = drums; });
+            if (!drums) {
+                const auto& names = melovio::engine::gmProgramNames();
+                std::string name = names[static_cast<std::size_t>(std::clamp(m.gm_program, 0, 127))];
+                if (searchCombo("Program", name, names))
+                    studio_.editMidi(t, "Change Program", [&](MidiData& d) { d.gm_program = std::atoi(name.c_str()) - 1; });
+            }
+            break;
+        }
+    }
+    bool levels = m.gm_levels;
+    if (ImGui::Checkbox("General MIDI loudness", &levels)) studio_.editMidi(t, "General MIDI Loudness", [&](MidiData& d) { d.gm_levels = levels; });
+    hint("Velocity and volume follow the curve that MIDI files are made for. Imported files switch it on.");
+    if (!melovio::engine::playsDrums(m)) genreSettings(t);
+}
+
+void MidiEditorView::samplerSettings(melovio::state::Track& t) {
+    auto& s = t.midi.sampler;
+    static constexpr std::array<const char*, 3> kSlices = {"The whole recording", "Equal slices", "Slices at every hit"};
+    int mode = s.slice_mode;
+    if (combo("Keys play", mode, kSlices)) studio_.editMidi(t, "Slice Recording", [&](MidiData& d) { d.sampler.slice_mode = mode; if (mode == 2) d.sampler.slices = 128; else if (mode == 1) d.sampler.slices = 8; });
+    const auto key = [&](const char* label, int& note) {
+        knob(t, label, note, [&](int& v) { return ImGui::SliderInt(label, &v, 0, 127, midiNoteName(note).c_str(), ImGuiSliderFlags_AlwaysClamp); });
+    };
+    if (s.slice_mode == 0) {
+        key("Recorded note", s.root_note);
+        hint("The key that plays the recording as it is");
+    } else {
+        knob(t, "Slices", s.slices, [](int& v) { return ImGui::SliderInt("Slices", &v, 1, 128, "%d", ImGuiSliderFlags_AlwaysClamp); });
+        key("First key", s.slice_base);
+        bool lock = s.pitch_lock;
+        if (ImGui::Checkbox("Slices keep their own pitch", &lock)) studio_.editMidi(t, "Slice Pitch", [&](MidiData& d) { d.sampler.pitch_lock = lock; });
+    }
+    bool reverse = s.reverse;
+    if (ImGui::Checkbox("Backwards", &reverse)) studio_.editMidi(t, "Reverse Recording", [&](MidiData& d) { d.sampler.reverse = reverse; });
+    ImGui::SameLine();
+    bool loop = s.loop;
+    if (ImGui::Checkbox("Loop", &loop)) studio_.editMidi(t, "Loop Recording", [&](MidiData& d) { d.sampler.loop = loop; });
+    const auto num = [&](const char* label, float& value, float lo, float hi, const char* format, int flags = 0) {
+        knob(t, label, value, [&](float& v) { return ImGui::SliderFloat(label, &v, lo, hi, format, flags | ImGuiSliderFlags_AlwaysClamp); });
+    };
+    if (loop) {
+        num("Loop from", s.loop_start, 0.0f, 20.0f, "%.3f s", ImGuiSliderFlags_Logarithmic);
+        num("Loop to", s.loop_end, 0.0f, 20.0f, s.loop_end > 0.0f ? "%.3f s" : "The end", ImGuiSliderFlags_Logarithmic);
+        num("Loop fade", s.loop_fade, 0.0f, 0.5f, "%.3f s");
+    }
+    if (ImGui::TreeNode("Tuning, envelope and filter")) {
+        num("Semitones", s.coarse, -24.0f, 24.0f, "%.0f");
+        num("Cents", s.fine, -100.0f, 100.0f, "%.0f");
+        num("Attack", s.attack, 0.0f, 4.0f, "%.3f s", ImGuiSliderFlags_Logarithmic);
+        num("Decay", s.decay, 0.0f, 8.0f, "%.3f s", ImGuiSliderFlags_Logarithmic);
+        num("Sustain", s.sustain, 0.0f, 1.0f, "%.2f");
+        num("Release", s.release, 0.0f, 8.0f, "%.3f s", ImGuiSliderFlags_Logarithmic);
+        num("Low pass", s.cutoff_hz, 60.0f, 20000.0f, s.cutoff_hz < 19500.0f ? "%.0f Hz" : "Off", ImGuiSliderFlags_Logarithmic);
+        num("Resonance", s.resonance, 0.3f, 12.0f, "%.2f");
+        ImGui::TreePop();
+    }
+}
+
+void MidiEditorView::genreSettings(melovio::state::Track& t) {
+    namespace genre = wauvio::music::genre;
+    auto& m = t.midi;
+    static const std::vector<std::string> kGenres = [] { auto v = genre::names(); std::sort(v.begin(), v.end()); return v; }();
+    std::string name = m.genre;
+    if (searchCombo("Genre", name, kGenres, "As it is")) studio_.editMidi(t, "Change Genre", [&](MidiData& d) { d.genre = name; });
+    hint("Gives the instrument the sound of a genre");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("...")) {
+        studio_.dialogs.open(melovio::app::files::genre, [this, id = t.id](const std::string& f) {
+            if (auto* tr = project_.findTrack(id)) studio_.editMidi(*tr, "Load Genre", [&](MidiData& d) { d.genre = f; });
+        });
+    }
+    hint("Open a genre file (.wgp)");
+    if (m.genre.empty()) return;
+    knob(t, "Genre Strength", m.genre_strength, [](float& v) { return ImGui::SliderFloat("Strength", &v, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp); });
+    bool bass = m.genre_bass;
+    if (ImGui::Checkbox("This is the bass", &bass)) studio_.editMidi(t, "Genre Bass", [&](MidiData& d) { d.genre_bass = bass; });
+}
+
+void MidiEditorView::noteSettings(melovio::state::Track& t) {
+    ImGui::Spacing();
+    ImGui::SeparatorText("Note");
+    const auto at = std::find_if(t.midi.notes.begin(), t.midi.notes.end(), [&](const auto& n) { return n.id == selected_note_id_; });
+    if (at == t.midi.notes.end()) {
+        ImGui::TextDisabled("Click a note to change how it is played.");
+        return;
+    }
+    auto& n = *at;
+    ImGui::TextColored(kGood, "%s", midiNoteName(n.midi_note).c_str());
+    ImGui::SameLine();
+    ImGui::TextDisabled("%.2f s, %.2f s long", n.start_sec, n.duration_sec);
+    const auto num = [&](const char* label, float& value, float lo, float hi, const char* format) {
+        knob(t, label, value, [&](float& v) { return ImGui::SliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); });
+    };
+    const auto edit = [&](const char* what, auto&& change) {
+        studio_.editMidi(t, what, [&, id = n.id](MidiData& d) { for (auto& x : d.notes) if (x.id == id) change(x); });
+    };
+    static const std::vector<std::string> kArticulations = [] {
+        std::vector<std::string> v;
+        for (int i = 0; i <= static_cast<int>(wauvio::music::Articulation::Humming); ++i) v.emplace_back(wauvio::music::to_string(static_cast<wauvio::music::Articulation>(i)));
+        return v;
+    }();
+    std::string played = kArticulations[static_cast<std::size_t>(std::clamp(n.articulation, 0, static_cast<int>(kArticulations.size()) - 1))];
+    if (searchCombo("Played", played, kArticulations)) {
+        const int a = static_cast<int>(std::find(kArticulations.begin(), kArticulations.end(), played) - kArticulations.begin());
+        edit("Change Articulation", [&](auto& x) { x.articulation = a; });
+        return;   // the notes are new ones now
+    }
+    num("Velocity", n.velocity, 0.01f, 1.0f, "%.2f");
+    num("Expression", n.expression, 0.0f, 1.5f, "%.2f");
+    hint("How hard the note is played, on top of its velocity");
+    num("Volume", n.volume, 0.0f, 2.0f, "%.2f");
+    hint("Turns the finished note up or down without changing how it is played");
+    num("Pan", n.pan, -1.0f, 1.0f, "%.2f");
+    num("Bend", n.bend, -12.0f, 12.0f, "%.2f semitones");
+    bool glide = n.glide_from >= 0;
+    if (ImGui::Checkbox("Slide in from", &glide)) {
+        edit("Slide", [&](auto& x) { x.glide_from = glide ? std::max(0, x.midi_note - 2) : -1; });
+        return;
+    }
+    if (glide) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        knob(t, "Slide", n.glide_from, [&](int& v) { return ImGui::SliderInt("##glide", &v, 0, 127, midiNoteName(n.glide_from).c_str(), ImGuiSliderFlags_AlwaysClamp); });
+    }
+    if (!n.bend_curve.empty() || !n.level_curve.empty()) {
+        ImGui::TextDisabled("This note has%s%s%s.", n.bend_curve.empty() ? "" : " a pitch curve", !n.bend_curve.empty() && !n.level_curve.empty() ? " and" : "",
+                            n.level_curve.empty() ? "" : " a loudness curve");
+        if (ImGui::Button("Remove curves")) { edit("Remove Curves", [](auto& x) { x.bend_curve.clear(); x.level_curve.clear(); }); return; }
+    }
+    if (ImGui::Button("Use these for all notes")) {
+        const auto like = n;
+        studio_.editMidi(t, "Set All Notes", [&](MidiData& d) {
+            for (auto& x : d.notes) {
+                x.articulation = like.articulation;
+                x.velocity = like.velocity;
+                x.expression = like.expression;
+                x.volume = like.volume;
+                x.pan = like.pan;
+            }
+        });
+    }
+    hint("Articulation, velocity, expression, volume and pan");
 }
 
 } // namespace melovio::ui

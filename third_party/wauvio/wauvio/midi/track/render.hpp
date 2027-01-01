@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
-#include <thread>
+#include <memory>
+#include <mutex>
 
 namespace wauvio {
     namespace midi {
@@ -38,40 +40,27 @@ namespace wauvio {
                 size_t total = music.total_samples(sample_rate);
                 const size_t n_parts = music.part_count();
 
-                std::vector<StereoBuffer> rendered(n_parts);
-                unsigned workers = wauvio::render_detail::resolve_worker_count(opts.worker_threads);
-
-                if (workers <= 1 || n_parts <= 1) {
-                    for (size_t i = 0; i < n_parts; ++i)
-                        rendered[i] = music.render_part(i, sample_rate, total);
-                } else {
-                    std::atomic<size_t> next{0};
-                    std::mutex err_mtx;
-                    std::exception_ptr err;
-                    std::vector<std::thread> pool;
-                    pool.reserve(workers);
-                    for (unsigned w = 0; w < workers; ++w) {
-                        pool.emplace_back([&]() {
-                            try {
-                                size_t idx;
-                                while ((idx = next.fetch_add(1)) < n_parts)
-                                    rendered[idx] = music.render_part(idx, sample_rate, total);
-                            } catch (...) {
-                                std::lock_guard<std::mutex> lk(err_mtx);
-                                if (!err) err = std::current_exception();
-                            }
-                        });
-                    }
-                    for (auto& th : pool) th.join();
-                    if (err) std::rethrow_exception(err);
-                }
-
                 StereoBuffer mix(total, 0.0f);
-                for (size_t i = 0; i < n_parts; ++i)
-                    for (size_t s = 0; s < rendered[i].size(); ++s) {
-                        mix.L[s] += rendered[i].L[s];
-                        mix.R[s] += rendered[i].R[s];
+                mix.sub_flags = SUB_MIDI;
+                StereoBuffer send(music.room > 0.0 ? total : 0, 0.0f);
+
+                // Parts are added in order as they finish and freed straight away, so memory use follows
+                // the number of threads, not the number of parts, and the result never depends on timing.
+                std::vector<std::unique_ptr<MidiMusic::PartAudio>> finished(n_parts);
+                std::mutex mix_mtx;
+                size_t next_to_mix = 0;
+                const unsigned workers = wauvio::render_detail::resolve_worker_count(opts.worker_threads);
+                wauvio::render_detail::parallel_for(n_parts, workers, opts.interpolation, [&](size_t i) {
+                    auto span = std::make_unique<MidiMusic::PartAudio>(music.render_part_span(i, sample_rate, total));
+                    std::lock_guard<std::mutex> lk(mix_mtx);
+                    finished[i] = std::move(span);
+                    for (; next_to_mix < n_parts && finished[next_to_mix]; ++next_to_mix) {
+                        finished[next_to_mix]->add_to(mix);
+                        finished[next_to_mix]->add_to(send, static_cast<float>(music.part(next_to_mix).room_send));
+                        finished[next_to_mix].reset();
                     }
+                });
+                music.add_room(mix, send, sample_rate);
 
                 return mix;
             }
@@ -96,40 +85,45 @@ namespace wauvio {
                 std::vector<std::string> written_paths(n_parts);
                 unsigned workers = wauvio::render_detail::resolve_worker_count(opts.worker_threads);
 
-                auto render_and_write = [&](size_t i) {
-                    StereoBuffer buf = music.render_part(i, sample_rate, total);
-                    apply_render_options(buf, stem_opts);
+                // Files cannot hold more than full scale. If any part goes over it, every stem is turned down by the same
+                // amount, so none is cut flat and they still add up to the song. That amount is known once every part has
+                // been rendered, so parts are kept until then; what does not fit in `room` is rendered again if it has to be.
+                std::vector<std::unique_ptr<MidiMusic::PartAudio>> kept(n_parts);
+                std::vector<float> peaks(n_parts, 0.0f);
+                std::atomic<size_t> room{ size_t(512) << 20 };   // bytes
+                std::atomic<bool> too_loud{ false };
+
+                auto write = [&](size_t i, const MidiMusic::PartAudio& part, float gain) {
+                    StereoBuffer buf(total, 0.0f);
+                    buf.sub_flags = SUB_MIDI;
+                    part.add_to(buf);
+                    if (gain != 1.0f) apply_gain(buf, gain);
                     const MidiPart& p = music.part(i);
                     std::string base = detail::sanitize_filename(p.name.empty() ? ("part" + std::to_string(i)) : p.name);
                     std::string filename = std::to_string(i) + "_" + base + ".wav";
                     std::string full_path = (std::filesystem::path(output_dir) / filename).string();
-                    render_detail::write_wav_custom(buf, full_path, sample_rate, opts.bit_depth, opts.dither,
-                                                     opts.seed, opts.deterministic_seed_enabled);
+                    RenderOptions stem_resolved = stem_opts;
+                    stem_resolved.sample_rate = sample_rate;
+                    wauvio::render(buf, full_path, stem_resolved);
                     written_paths[i] = full_path;
                 };
 
-                if (workers <= 1 || n_parts <= 1) {
-                    for (size_t i = 0; i < n_parts; ++i) render_and_write(i);
-                } else {
-                    std::atomic<size_t> next{0};
-                    std::mutex err_mtx;
-                    std::exception_ptr err;
-                    std::vector<std::thread> pool;
-                    pool.reserve(workers);
-                    for (unsigned w = 0; w < workers; ++w) {
-                        pool.emplace_back([&]() {
-                            try {
-                                size_t idx;
-                                while ((idx = next.fetch_add(1)) < n_parts) render_and_write(idx);
-                            } catch (...) {
-                                std::lock_guard<std::mutex> lk(err_mtx);
-                                if (!err) err = std::current_exception();
-                            }
-                        });
-                    }
-                    for (auto& th : pool) th.join();
-                    if (err) std::rethrow_exception(err);
-                }
+                wauvio::render_detail::parallel_for(n_parts, workers, opts.interpolation, [&](size_t i) {
+                    auto part = std::make_unique<MidiMusic::PartAudio>(music.render_part_span(i, sample_rate, total));
+                    peaks[i] = wauvio::render_detail::peak_of(part->audio);
+                    if (wauvio::render_detail::file_safe_gain(peaks[i]) < 1.0f) too_loud = true;
+                    const size_t bytes = part->audio.size() * 2 * sizeof(float);
+                    size_t left = room;
+                    while (left >= bytes && !room.compare_exchange_weak(left, left - bytes)) {}
+                    if (left >= bytes) kept[i] = std::move(part);
+                    else if (!too_loud) write(i, *part, 1.0f);
+                });
+
+                const float gain = n_parts ? wauvio::render_detail::file_safe_gain(*std::max_element(peaks.begin(), peaks.end())) : 1.0f;
+                wauvio::render_detail::parallel_for(n_parts, workers, opts.interpolation, [&](size_t i) {
+                    if (kept[i]) { write(i, *kept[i], gain); kept[i].reset(); }
+                    else if (gain != 1.0f) write(i, music.render_part_span(i, sample_rate, total), gain);
+                });
                 return written_paths;
             }
 
@@ -141,8 +135,6 @@ namespace wauvio {
         RenderOptions resolved = opts;
         resolved.sample_rate = sr;
         StereoBuffer buf = midi::track::render_to_buffer(music, resolved);
-        apply_render_options(buf, resolved);
-        render_detail::write_wav_custom(buf, path, sr, resolved.bit_depth, resolved.dither,
-                                         resolved.seed, resolved.deterministic_seed_enabled);
+        wauvio::render(buf, path, resolved);
     }
 }

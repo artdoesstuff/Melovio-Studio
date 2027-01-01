@@ -1,77 +1,19 @@
 #include "MidiRenderWorker.hpp"
 
-#include <wauvio/compose.hpp>
-#include <wauvio/ext.hpp>
-#include <wauvio/ext/tools/instrument_catalog.hpp>
-#include <wauvio/sf2.hpp>
+#include "InstrumentFactory.hpp"
+
+#include <wauvio/midi.hpp>
 
 #include <algorithm>
 #include <cmath>
-#include <filesystem>
-#include <functional>
-#include <type_traits>
-#include <unordered_map>
 
 namespace melovio::engine {
 
-namespace {
-
-template <typename T>
-wauvio::music::InstrumentPtr makeInstForCatalog() {
-    if constexpr (std::is_base_of_v<wauvio::music::Instrument, T>) {
-        return std::make_shared<T>();
-    } else if constexpr (std::is_base_of_v<wauvio::music::DrumKit, T>) {
-        return std::make_shared<wauvio::compose::DrumKitInstrument>(std::make_shared<T>());
-    } else {
-        return nullptr;
-    }
+MidiRenderWorker::MidiRenderWorker() {
+    // An imported file can have 16 parts or more; leave a core for the interface and one for playback.
+    const unsigned n = std::clamp(std::thread::hardware_concurrency(), 3u, 6u) - 2u;
+    for (unsigned i = 0u; i < n; ++i) workers_.emplace_back(&MidiRenderWorker::workerLoop, this);
 }
-
-wauvio::music::InstrumentPtr createNamedInstrument(const std::string& name) {
-    static const std::unordered_map<std::string, std::function<wauvio::music::InstrumentPtr()>> map = [] {
-        std::unordered_map<std::string, std::function<wauvio::music::InstrumentPtr()>> m;
-#define MELOVIO_MAP_INST(fam, cls, base) m[#cls] = &makeInstForCatalog<wauvio::instruments::cls>;
-        WAUVIO_CLASS_CATALOG(MELOVIO_MAP_INST)
-#undef MELOVIO_MAP_INST
-        return m;
-    }();
-    auto it = map.find(name);
-    if (it != map.end()) return it->second();
-    return std::make_shared<wauvio::instruments::AcousticGrandPiano>();
-}
-
-struct CachedSf2 {
-    std::filesystem::file_time_type mtime{};
-    std::shared_ptr<wauvio::sf2::SoundFont> sf;
-};
-
-std::shared_ptr<wauvio::sf2::SoundFont> loadCachedSoundFont(const std::string& path) {
-    static std::mutex cache_mtx;
-    static std::unordered_map<std::string, CachedSf2> cache;
-
-    std::error_code ec;
-    const auto mtime = std::filesystem::last_write_time(path, ec);
-    {
-        std::lock_guard<std::mutex> lk(cache_mtx);
-        auto it = cache.find(path);
-        if (it != cache.end() && !ec && it->second.mtime == mtime && it->second.sf) {
-            return it->second.sf;
-        }
-    }
-
-    auto loaded = std::make_shared<wauvio::sf2::SoundFont>(path);
-    {
-        std::lock_guard<std::mutex> lk(cache_mtx);
-        if (cache.size() >= 4u) cache.clear(); // Keep bounded memory footprint
-        cache[path] = CachedSf2{mtime, loaded};
-    }
-    return loaded;
-}
-
-} // namespace
-
-MidiRenderWorker::MidiRenderWorker()
-    : worker_(&MidiRenderWorker::workerLoop, this) {}
 
 MidiRenderWorker::~MidiRenderWorker() {
     {
@@ -79,7 +21,7 @@ MidiRenderWorker::~MidiRenderWorker() {
         stop_ = true;
     }
     cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    for (auto& w : workers_) w.join();
 }
 
 void MidiRenderWorker::requestTrackRender(std::uint64_t track_id,
@@ -130,33 +72,48 @@ MidiRenderResult MidiRenderWorker::renderTrackSync(std::uint64_t track_id,
     const int sr = (sample_rate > 0u) ? static_cast<int>(sample_rate) : 48000;
 
     try {
-        wauvio::music::InstrumentPtr inst;
-        if (!midi.sf2_path.empty()) {
-            if (auto sf = loadCachedSoundFont(midi.sf2_path)) {
-                inst = sf->create_instrument(midi.sf2_bank, 0, midi.sf2_program);
-            }
-        }
-        if (!inst) {
-            inst = createNamedInstrument(midi.instrument_name);
-        }
+        const TrackSound sound = makeTrackSound(midi);
+        res.warning = sound.problem;
 
-        wauvio::seq::MasterBus bus(sr);
+        // Wauvio's own MIDI renderer plays the track, so notes sound the same as in an imported file.
+        wauvio::midi::track::MidiMusic music;
+        music.gm_levels = midi.gm_levels;
+        music.parts.emplace_back();
+        auto& part = music.parts.back();
+        part.instrument = sound.instrument;
+        part.drum_kit = sound.kit;
+        part.is_percussion = sound.kit != nullptr;
+        part.notes.reserve(midi.notes.size());
         for (const auto& n : midi.notes) {
-            if (n.duration_sec <= 0.005) continue;
-            wauvio::music::Note wn(n.midi_note, n.duration_sec,
-                                   wauvio::music::velocity_to_dynamics(n.velocity));
-            wauvio::StereoBuffer nb = inst->play(wn, sr).audio;
-            bus.schedule(std::move(nb), std::max(0.0, n.start_sec), 1.0f);
+            if (n.duration_sec <= 0.005 || n.velocity <= 0.0f) continue;
+            wauvio::midi::track::ResolvedNote r;
+            r.t = std::max(0.0, n.start_sec);
+            r.dur = n.duration_sec;
+            r.midi_note = std::clamp(n.midi_note, 0, 127);
+            r.strength = wauvio::music::split_velocity(n.velocity, r.dyn);
+            r.expression = n.expression;
+            r.volume = n.volume;
+            r.pan = std::clamp(n.pan, -1.0f, 1.0f);
+            r.articulation = static_cast<wauvio::music::Articulation>(n.articulation);
+            r.glide_from_midi = n.glide_from;
+            r.pitch_bend_semitones = n.bend;
+            r.pitch_bend_curve = n.bend_curve;
+            r.level_curve = n.level_curve;
+            music.duration_seconds = std::max(music.duration_seconds, r.t + r.dur);
+            part.notes.push_back(std::move(r));
         }
-
-        wauvio::StereoBuffer mix = bus.mix_stereo();
-        if (mix.L.empty()) mix.resize(1u, 0.0f);
+        std::stable_sort(part.notes.begin(), part.notes.end(), [](const auto& a, const auto& b) { return a.t < b.t; });
+        // Sounds may ring on for a while after the last note is let go.
+        const std::size_t total = music.total_samples(sr) + static_cast<std::size_t>(4 * sr);
+        wauvio::StereoBuffer mix = music.render_part(0u, sr, total);
+        std::size_t end = mix.size();
+        while (end > 1u && std::fabs(mix.L[end - 1u]) < 1e-5f && std::fabs(mix.R[end - 1u]) < 1e-5f) --end;
+        mix.resize(end);
 
         auto asset = std::make_shared<melovio::state::AudioAsset>();
-        asset->display_name = midi.instrument_name + " (MIDI)";
+        asset->display_name = sound.name + " (MIDI)";
         asset->sample_rate = static_cast<std::uint32_t>(sr);
-        asset->left = std::move(mix.L);
-        asset->right = std::move(mix.R);
+        asset->assign(std::move(mix));
         res.asset = std::move(asset);
     } catch (const std::exception& e) {
         res.error = e.what();

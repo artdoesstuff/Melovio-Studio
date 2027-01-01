@@ -5,26 +5,11 @@
 #include <wauvio/fx.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <memory>
 #include <vector>
 
 namespace melovio::dsp {
-
-inline double safeParam(float v, double fallback, double lo, double hi) noexcept {
-    if (!std::isfinite(v)) return fallback;
-    return std::clamp(static_cast<double>(v), lo, hi);
-}
-
-inline double safeParamMin(float v, double fallback, double lo) noexcept {
-    if (!std::isfinite(v)) return fallback;
-    return std::max(lo, static_cast<double>(v));
-}
-
-inline double safeParamVal(float v, double fallback) noexcept {
-    return std::isfinite(v) ? static_cast<double>(v) : fallback;
-}
 
 /// Strictly zero-allocation RT peak limiter (replaces std::deque in wauvio::fx::Limiter during live playback).
 class RtLimiter final : public wauvio::fx::Effect {
@@ -107,184 +92,291 @@ public:
     }
 };
 
-/// Immutable prepared FX chain constructed off-thread and executed lock-free on the audio thread.
-struct RtFxChain {
-    std::vector<std::unique_ptr<wauvio::fx::Effect>> effects;
-
-    void processInPlace(float* L, float* R, size_t n) noexcept {
-        for (auto& fx : effects) {
-            if (fx && !fx->bypass) {
-                fx->process(L, R, n);
-            }
+/// The limiter Wauvio's composer puts on its songs (`softlimit` in scores).
+class RtSoftLimiter : public wauvio::fx::Effect {
+public:
+    float ceiling = 0.92f;
+    std::string name() const override { return "RtSoftLimiter"; }
+    void reset() override {}
+    using Effect::process;
+    void process(float* L, float* R, size_t n) override {
+        for (size_t i = 0; i < n; ++i) {
+            L[i] = wauvio::fx::basic::distortion::soft_limit(L[i], ceiling);
+            R[i] = wauvio::fx::basic::distortion::soft_limit(R[i], ceiling);
         }
     }
 };
 
-inline std::unique_ptr<wauvio::fx::Effect> buildPreparedFx(
-    const melovio::state::FxSlotState& slot, int sample_rate) {
+/// Largest block the effects are prepared for. Longer ones would make them allocate on the audio thread.
+inline constexpr std::size_t kMaxFxBlock = 4096u;
+
+/// Prepared FX chain, built off-thread and run lock-free on the audio thread.
+struct RtFxChain {
+    std::vector<std::unique_ptr<wauvio::fx::Effect>> effects;
+
+    /// Lines the effects that follow the beat up with the song, `seconds` after its start. Call it when playback begins or
+    /// jumps. Their other state (filters, delay lines) is left alone, and nothing is allocated.
+    void syncTo(double seconds) noexcept {
+        for (const auto& s : synced_) s.move(*s.effect, seconds, s.offset);
+    }
+
+    void processInPlace(float* L, float* R, size_t n) noexcept {
+        for (auto& fx : effects) {
+            if (!fx || fx->bypass) continue;
+            for (size_t done = 0; done < n; done += kMaxFxBlock) fx->process(L + done, R + done, std::min(kMaxFxBlock, n - done));
+        }
+    }
+
+    double tailSeconds() const {
+        double t = 0.0;
+        for (const auto& fx : effects) if (fx && !fx->bypass) t += fx->tail_seconds();
+        return t;
+    }
+
+    void add(std::unique_ptr<wauvio::fx::Effect> fx) {
+        using namespace wauvio::fx;
+        if (!fx) return;
+        if (auto* pump = dynamic_cast<Pump*>(fx.get())) {
+            synced_.push_back({pump, 0.0, [](Effect& e, double sec, double) {
+                auto& p = static_cast<Pump&>(e);
+                p.offset_sec = -sec;
+                p.reset();
+            }});
+        } else if (auto* duck = dynamic_cast<SidechainDuck*>(fx.get())) {
+            synced_.push_back({duck, duck->phase_beats, [](Effect& e, double sec, double offset) {
+                auto& d = static_cast<SidechainDuck&>(e);
+                const double every = std::max(0.0625, d.division_beats);
+                d.phase_beats = std::fmod(sec * d.bpm / 60.0 + std::fmod(offset, every), every);
+                d.reset();
+            }});
+        } else if (auto* mod = dynamic_cast<TempoSyncMod*>(fx.get())) {
+            synced_.push_back({mod, mod->phase, [](Effect& e, double sec, double offset) {
+                auto& m = static_cast<TempoSyncMod&>(e);
+                m.phase = std::fmod(sec * m.bpm / 60.0 / std::max(0.03125, m.division_beats) + offset, 1.0);
+                m.reset();
+            }});
+        }
+        effects.push_back(std::move(fx));
+    }
+
+private:
+    struct Synced {
+        wauvio::fx::Effect* effect;
+        double offset;   ///< the phase set by the user
+        void (*move)(wauvio::fx::Effect&, double seconds, double offset);
+    };
+    std::vector<Synced> synced_;
+};
+
+/// Builds one effect. `song_bpm` is used by the tempo effects whose own tempo is 0.
+inline std::unique_ptr<wauvio::fx::Effect> buildPreparedFx(const melovio::state::FxSlotState& slot, int sample_rate,
+                                                           double song_bpm = 120.0) {
     using namespace wauvio::fx;
     using T = melovio::state::FxType;
 
     const int safe_sr = (sample_rate > 0) ? sample_rate : 48000;
+    const auto& info = melovio::state::fxInfo(slot.type);
+    // A knob's value, kept inside the range the rack shows, so that a damaged project can't blow up an effect.
+    const auto p = [&](std::size_t i) -> double {
+        const auto& k = info.params[i];
+        const float v = slot.params[i];
+        return std::isfinite(v) ? std::clamp(static_cast<double>(v), static_cast<double>(k.min), static_cast<double>(k.max))
+                                : static_cast<double>(k.def);
+    };
+    const auto on = [&](std::size_t i) { return p(i) > 0.5; };
+    const auto pick = [&](std::size_t i) { return static_cast<int>(std::lround(p(i))); };
+    const auto bpm = [&](std::size_t i) { return p(i) >= 20.0 ? p(i) : std::clamp(song_bpm, 20.0, 999.0); };
     std::unique_ptr<Effect> fx;
-    const auto& p = slot.params;
 
     switch (slot.type) {
         case T::Utility: {
             auto e = std::make_unique<Utility>();
-            e->gain_db = safeParam(p[0], 0.0, -60.0, 24.0);
-            e->pan = safeParam(p[1], 0.0, -1.0, 1.0);
-            e->mono = (std::isfinite(p[2]) && p[2] > 0.5f);
-            e->invert_left = (std::isfinite(p[3]) && p[3] > 0.5f);
-            e->invert_right = (std::isfinite(p[4]) && p[4] > 0.5f);
-            e->remove_dc = (std::isfinite(p[5]) && p[5] > 0.5f);
+            e->gain_db = p(0); e->pan = p(1); e->mono = on(2);
+            e->invert_left = on(3); e->invert_right = on(4); e->remove_dc = on(5);
             fx = std::move(e);
             break;
         }
         case T::EQ: {
             auto e = std::make_unique<EQ>();
-            const double hp = safeParam(p[0], 20.0, 0.0, 1000.0);
-            if (hp > 20.0) e->highpass(hp, 12);
-            e->low_shelf(120.0, safeParam(p[1], 0.0, -24.0, 24.0), 0.707);
-            e->peak(safeParam(p[2], 1000.0, 60.0, 12000.0),
-                    safeParam(p[3], 0.0, -24.0, 24.0),
-                    safeParam(p[4], 1.0, 0.2, 12.0));
-            e->high_shelf(8000.0, safeParam(p[5], 0.0, -24.0, 24.0), 0.707);
+            if (std::isfinite(slot.params[0]) && slot.params[0] > 20.0f) e->highpass(p(0), 12);
+            if (p(8) < 19900.0) e->lowpass(p(8), 12);
+            e->low_shelf(p(6), p(1), 0.707);
+            e->peak(p(2), p(3), p(4));
+            e->high_shelf(p(7), p(5), 0.707);
             fx = std::move(e);
             break;
         }
         case T::Compressor: {
             auto e = std::make_unique<Compressor>();
-            e->threshold_db = safeParam(p[0], -18.0, -60.0, 0.0);
-            e->ratio = safeParam(p[1], 4.0, 1.0, 20.0);
-            e->attack_ms = safeParam(p[2], 10.0, 0.5, 200.0);
-            e->release_ms = safeParam(p[3], 120.0, 10.0, 2000.0);
-            e->makeup_db = safeParam(p[4], 0.0, -24.0, 24.0);
-            e->mix = safeParam(p[5], 1.0, 0.0, 1.0);
+            e->threshold_db = p(0); e->ratio = p(1); e->attack_ms = p(2); e->release_ms = p(3); e->makeup_db = p(4); e->mix = p(5);
             fx = std::move(e);
             break;
         }
         case T::Limiter: {
             auto e = std::make_unique<RtLimiter>();
-            e->ceiling_db = safeParam(p[0], -1.0, -12.0, 0.0);
-            e->input_gain_db = safeParam(p[1], 0.0, -12.0, 24.0);
-            e->release_ms = safeParam(p[2], 80.0, 10.0, 500.0);
+            e->ceiling_db = p(0); e->input_gain_db = p(1); e->release_ms = p(2);
             fx = std::move(e);
             break;
         }
         case T::Gate: {
             auto e = std::make_unique<Gate>();
-            e->threshold_db = safeParam(p[0], -40.0, -80.0, 0.0);
-            e->range_db = safeParam(p[1], -60.0, -96.0, 0.0);
-            e->attack_ms = safeParam(p[2], 2.0, 0.5, 100.0);
-            e->release_ms = safeParam(p[3], 120.0, 10.0, 2000.0);
+            e->threshold_db = p(0); e->range_db = p(1); e->attack_ms = p(2); e->release_ms = p(3);
             fx = std::move(e);
             break;
         }
         case T::Pump: {
             auto e = std::make_unique<Pump>();
-            e->bpm = safeParam(p[0], 120.0, 40.0, 300.0);
-            e->depth = safeParam(p[1], 0.7, 0.0, 1.0);
-            e->release_ms = safeParam(p[2], 200.0, 20.0, 1000.0);
-            e->shape = safeParam(p[3], 1.5, 0.3, 4.0);
+            e->bpm = bpm(0); e->depth = p(1); e->release_ms = p(2); e->shape = p(3);
             fx = std::move(e);
             break;
         }
         case T::MultibandCompressor: {
             auto e = std::make_unique<MultibandCompressor>();
-            e->low_freq = safeParam(p[0], 200.0, 40.0, 600.0);
-            e->high_freq = safeParam(p[1], 3000.0, 800.0, 10000.0);
-            e->low.threshold_db = safeParam(p[2], -18.0, -60.0, 0.0);
-            e->mid.threshold_db = safeParam(p[3], -18.0, -60.0, 0.0);
-            e->high.threshold_db = safeParam(p[4], -18.0, -60.0, 0.0);
-            e->mix = safeParam(p[5], 1.0, 0.0, 1.0);
+            e->low_freq = p(0); e->high_freq = p(1);
+            e->low.threshold_db = p(2); e->mid.threshold_db = p(3); e->high.threshold_db = p(4); e->mix = p(5);
             fx = std::move(e);
             break;
         }
         case T::Saturator: {
             auto e = std::make_unique<RtSaturator>();
-            e->mode = static_cast<int>(safeParam(p[0], 0.0, 0.0, 5.0));
-            e->drive_db = safeParam(p[1], 8.0, 0.0, 36.0);
-            e->bias = safeParam(p[2], 0.0, -1.0, 1.0);
-            e->mix = safeParam(p[3], 0.7, 0.0, 1.0);
-            e->output_db = safeParam(p[4], 0.0, -24.0, 12.0);
+            e->mode = pick(0); e->drive_db = p(1); e->bias = p(2); e->mix = p(3); e->output_db = p(4);
             fx = std::move(e);
             break;
         }
         case T::Bitcrusher: {
             auto e = std::make_unique<Bitcrusher>();
-            e->bits = safeParam(p[0], 8.0, 2.0, 24.0);
-            e->downsample = safeParam(p[1], 4.0, 1.0, 32.0);
-            e->mix = safeParam(p[2], 1.0, 0.0, 1.0);
+            e->bits = p(0); e->downsample = p(1); e->mix = p(2);
             fx = std::move(e);
             break;
         }
         case T::Tremolo: {
             auto e = std::make_unique<Tremolo>();
-            e->rate_hz = safeParam(p[0], 4.0, 0.1, 20.0);
-            e->depth = safeParam(p[1], 0.5, 0.0, 1.0);
-            e->stereo_phase_deg = safeParam(p[2], 90.0, 0.0, 360.0);
+            e->rate_hz = p(0); e->depth = p(1); e->stereo_phase_deg = p(2);
             fx = std::move(e);
             break;
         }
         case T::AutoPan: {
             auto e = std::make_unique<AutoPan>();
-            e->rate_hz = safeParam(p[0], 1.0, 0.05, 10.0);
-            e->depth = safeParam(p[1], 0.8, 0.0, 1.0);
+            e->rate_hz = p(0); e->depth = p(1);
             fx = std::move(e);
             break;
         }
         case T::StereoChorus: {
             auto e = std::make_unique<StereoChorus>();
-            e->rate_hz = safeParam(p[0], 0.8, 0.05, 6.0);
-            e->depth_ms = safeParam(p[1], 2.5, 0.1, 10.0);
-            e->delay_ms = safeParam(p[2], 12.0, 2.0, 40.0);
-            e->spread = safeParam(p[3], 0.8, 0.0, 1.0);
-            e->mix = safeParam(p[4], 0.5, 0.0, 1.0);
+            e->rate_hz = p(0); e->depth_ms = p(1); e->delay_ms = p(2); e->spread = p(3); e->mix = p(4);
             fx = std::move(e);
             break;
         }
         case T::StereoDelay: {
             auto e = std::make_unique<StereoDelay>();
-            e->time_ms = safeParam(p[0], 320.0, 10.0, 2000.0);
-            e->feedback = safeParam(p[1], 0.4, 0.0, 0.92);
-            e->ping_pong = (std::isfinite(p[2]) && p[2] > 0.5f);
-            e->highcut_hz = safeParam(p[3], 6000.0, 500.0, 18000.0);
-            e->mix = safeParam(p[4], 0.35, 0.0, 1.0);
+            e->time_ms = p(0); e->feedback = p(1); e->ping_pong = on(2); e->highcut_hz = p(3); e->mix = p(4);
             fx = std::move(e);
             break;
         }
         case T::StereoImager: {
             auto e = std::make_unique<StereoImager>();
-            e->width = safeParam(p[0], 1.0, 0.0, 2.0);
-            e->mid_gain_db = safeParam(p[1], 0.0, -24.0, 24.0);
-            e->side_gain_db = safeParam(p[2], 0.0, -24.0, 24.0);
-            e->mono_below_hz = safeParam(p[3], 120.0, 0.0, 500.0);
-            e->balance = safeParam(p[4], 0.0, -1.0, 1.0);
+            e->width = p(0); e->mid_gain_db = p(1); e->side_gain_db = p(2); e->mono_below_hz = p(3); e->balance = p(4);
             fx = std::move(e);
             break;
         }
         case T::FdnReverb: {
             auto e = std::make_unique<FdnReverb>();
-            e->decay_s = safeParam(p[0], 2.2, 0.1, 15.0);
-            e->predelay_ms = safeParam(p[1], 18.0, 0.0, 150.0);
-            e->size = safeParam(p[2], 1.0, 0.4, 2.5);
-            e->damping_hz = safeParam(p[3], 7000.0, 500.0, 18000.0);
-            e->lowcut_hz = safeParam(p[4], 120.0, 0.0, 500.0);
-            e->mix = safeParam(p[5], 0.3, 0.0, 1.0);
+            e->decay_s = p(0); e->predelay_ms = p(1); e->size = p(2); e->damping_hz = p(3); e->lowcut_hz = p(4); e->mix = p(5);
             fx = std::move(e);
             break;
         }
         case T::ConvolutionReverb: {
             auto e = std::make_unique<ConvolutionReverb>();
-            const int ir_idx = static_cast<int>(safeParam(p[0], 0.0, 0.0, 4.0));
-            if (ir_idx == 0) e->set_ir(ir::room());
-            else if (ir_idx == 1) e->set_ir(ir::chamber());
-            else if (ir_idx == 2) e->set_ir(ir::hall());
-            else if (ir_idx == 3) e->set_ir(ir::cathedral());
-            else e->set_ir(ir::plate());
-            e->predelay_ms = safeParam(p[1], 10.0, 0.0, 150.0);
-            e->mix = safeParam(p[2], 0.3, 0.0, 1.0);
+            bool from_file = false;
+            if (!slot.extra_path.empty()) {
+                try {
+                    e->load_ir(slot.extra_path);
+                    from_file = true;
+                } catch (const std::exception&) {}   // missing or damaged file: the built-in room plays instead
+            }
+            if (!from_file) {
+                switch (pick(0)) {
+                    case 0: e->set_ir(ir::room()); break;
+                    case 1: e->set_ir(ir::chamber()); break;
+                    case 2: e->set_ir(ir::hall()); break;
+                    case 3: e->set_ir(ir::cathedral()); break;
+                    default: e->set_ir(ir::plate()); break;
+                }
+            }
+            e->predelay_ms = p(1); e->mix = p(2);
+            fx = std::move(e);
+            break;
+        }
+        case T::Tape: {
+            auto e = std::make_unique<Tape>();
+            e->wow_cents = p(0); e->flutter_cents = p(1); e->drive_db = p(2); e->bump_db = p(3); e->tone_hz = p(4);
+            e->hiss_db = p(5) <= -89.5 ? -120.0 : p(5);
+            e->dropouts = p(6); e->mix = p(7); e->output_db = p(8);
+            fx = std::move(e);
+            break;
+        }
+        case T::Vinyl: {
+            auto e = std::make_unique<Vinyl>();
+            static constexpr double kSpeeds[3] = {33.333, 45.0, 78.0};
+            e->crackle = p(0); e->pops = p(1); e->scratch = p(2);
+            e->noise_db = p(3) <= -89.5 ? -120.0 : p(3);
+            e->rumble_db = p(4) <= -89.5 ? -120.0 : p(4);
+            e->warp_cents = p(5); e->drive_db = p(6); e->lowcut_hz = p(7); e->tone_hz = p(8); e->width = p(9);
+            e->rpm = kSpeeds[pick(10)]; e->mix = p(11); e->output_db = p(12);
+            fx = std::move(e);
+            break;
+        }
+        case T::ShimmerReverb: {
+            auto e = std::make_unique<ShimmerReverb>();
+            e->shimmer = p(0); e->octaves = pick(1); e->decay_s = p(2); e->size = p(3); e->predelay_ms = p(4);
+            e->damping_hz = p(5); e->tone_hz = p(6); e->lowcut_hz = p(7); e->width = p(8); e->mix = p(9);
+            fx = std::move(e);
+            break;
+        }
+        case T::DeEsser: {
+            auto e = std::make_unique<DeEsser>();
+            e->amount_db = p(0); e->freq_hz = p(1); e->threshold_db = p(2); e->attack_ms = p(3); e->release_ms = p(4); e->listen = on(5);
+            fx = std::move(e);
+            break;
+        }
+        case T::TransientShaper: {
+            auto e = std::make_unique<TransientShaper>();
+            e->attack_db = p(0); e->sustain_db = p(1); e->speed_ms = p(2); e->mix = p(3); e->output_db = p(4);
+            fx = std::move(e);
+            break;
+        }
+        case T::TempoDuck: {
+            auto e = std::make_unique<SidechainDuck>();
+            e->bpm = bpm(0); e->division_beats = p(1); e->phase_beats = p(2); e->depth_db = p(3); e->attack_ms = p(4);
+            e->hold_ms = p(5); e->release_ms = p(6); e->curve = p(7); e->mix = p(8);
+            fx = std::move(e);
+            break;
+        }
+        case T::TempoSyncMod: {
+            auto e = std::make_unique<TempoSyncMod>();
+            e->mode = static_cast<TempoSyncMod::Mode>(pick(0));
+            e->wave = static_cast<TempoSyncMod::Wave>(pick(1));
+            e->bpm = bpm(2); e->division_beats = p(3); e->depth = p(4); e->phase = p(5); e->stereo_spread = p(6);
+            e->base_cutoff_hz = p(7); e->sweep_hz = p(8); e->resonance = p(9); e->gate_duty = p(10); e->mix = p(11);
+            fx = std::move(e);
+            break;
+        }
+        case T::TempoSyncDelay: {
+            auto e = std::make_unique<TempoSyncDelay>();
+            e->bpm = bpm(0); e->left_beats = p(1); e->right_beats = p(2); e->feedback = p(3); e->damping_hz = p(4);
+            e->ping_pong = on(5); e->mix = p(6);
+            fx = std::move(e);
+            break;
+        }
+        case T::RoomReverb: {
+            auto e = std::make_unique<basic::Reverb>();
+            e->room_size = static_cast<float>(p(0)); e->wet = static_cast<float>(p(1)); e->damping = static_cast<float>(p(2));
+            fx = std::move(e);
+            break;
+        }
+        case T::SoftLimiter: {
+            auto e = std::make_unique<RtSoftLimiter>();
+            e->ceiling = static_cast<float>(p(0));
             fx = std::move(e);
             break;
         }
@@ -295,25 +387,26 @@ inline std::unique_ptr<wauvio::fx::Effect> buildPreparedFx(
     if (fx) {
         fx->bypass = slot.bypass;
         fx->prepare(safe_sr);
-        // Warm up with a full 512-sample zero block off-thread so lazy allocations
-        // inside EQ, MultibandCompressor, FdnReverb, and ConvolutionReverb (512-sample
-        // partitioned FFT block) happen here instead of on the RT audio thread.
-        std::array<float, 512u> dummy_l{};
-        std::array<float, 512u> dummy_r{};
-        fx->process(dummy_l.data(), dummy_r.data(), dummy_l.size());
+        // Run one full block of quiet noise here, so that whatever an effect allocates on first use happens now and not on
+        // the audio thread.
+        std::vector<float> l(kMaxFxBlock), r(kMaxFxBlock);
+        std::uint32_t noise = 0x9E3779B9u;
+        for (std::size_t i = 0; i < kMaxFxBlock; ++i) {
+            noise = noise * 1664525u + 1013904223u;
+            l[i] = r[i] = static_cast<float>(static_cast<std::int32_t>(noise)) * 1e-11f;
+        }
+        fx->process(l.data(), r.data(), kMaxFxBlock);
         fx->reset();
     }
     return fx;
 }
 
-inline RtFxChain buildPreparedFxChain(const std::vector<melovio::state::FxSlotState>& slots,
-                                      int sample_rate) {
+inline RtFxChain buildPreparedFxChain(const std::vector<melovio::state::FxSlotState>& slots, int sample_rate,
+                                      double song_bpm = 120.0) {
     RtFxChain chain;
     chain.effects.reserve(slots.size());
     for (const auto& s : slots) {
-        if (auto fx = buildPreparedFx(s, sample_rate)) {
-            chain.effects.push_back(std::move(fx));
-        }
+        if (!s.bypass) chain.add(buildPreparedFx(s, sample_rate, song_bpm));
     }
     return chain;
 }

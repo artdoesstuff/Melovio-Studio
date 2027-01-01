@@ -1,5 +1,6 @@
 #pragma once
 
+#include "realism.hpp"
 #include "japanese.hpp"
 #include "../../../wauvio.hpp"
 
@@ -43,6 +44,7 @@ namespace wauvio {
             struct VoiceModel {
                 std::string name = "Neutral Generic";
                 Tune tune;
+                Realism realism;              // Yune 3.11, see realism.hpp (not saved in voicebanks)
 
                 // Range (MIDI notes)
                 int range_low = 48, range_high = 84;
@@ -202,6 +204,29 @@ namespace wauvio {
                 float medial_vot     = 0.f;   // 0..1: 0 = sung (full VOT on every syllable onset), 1 = speech (shorter medial VOT; say() uses 1)
                 float vc_transition  = 0.35f; // 0..1: mild vowel->consonant anticipation before closure (say() uses 1)
                 float prevoice_initial = 0.65f; // 0..1: warm voicing murmur before word-initial voiced stops in singing (say() uses 0)
+
+                // ---- V3.6 (native Japanese connected singing & vocal elision) ----
+                float elision        = 0.55f; // 0..1: natural Japanese vocal elision (vowel hiatus gliding, intervocalic lenition, voiced [ɦ], liquid tap, soft i/u reduction); 0 = V3.5
+
+                // ---- V3.7 (phrase musicality, fast-passage clarity, fricative polish & vocal-body warmth) ----
+                float phrase_shaping   = 0.60f; // 0..1: phrase-aware effort/release shaping & smooth voice-adaptive passaggio (no fake breath samples); 0 = V3.6
+                float fast_clarity     = 0.65f; // 0..1: tempo-adaptive fast-passage articulation & vowel-core preservation (160-190+ BPM); 0 = V3.6
+                float fricative_polish = 0.65f; // 0..1: dual-band shaped sibilant/fricative polish & soft peak taming; 0 = V3.6
+                float body_warmth      = 0.55f; // 0..1: lightweight time-domain vocal-body warmth & Klatt-honk relief; 0 = V3.6
+
+                // ---- V3.8 (lower-register identity lock, seamless token bridging & glottal/formant micro-realism) ----
+                float low_reg_identity = 0.65f; // 0..1: range-adaptive lower-register character lock (keeps female upper-formant identity down low); 0 = V3.7
+                float transition_glue  = 0.60f; // 0..1: cross-mora glottal/tract bridging & bounded vowel-on-beat consonant pre-roll; 0 = V3.7
+                float glottal_realism  = 0.60f; // 0..1: voice-gated glottal aspiration modulation, effort/pitch vowel dynamics, clean <whisper> & real-take doubling; 0 = V3.7
+
+                // ---- V3.9 (open-tract de-stuffing, glottal source realism, coarticulated bursts, head-mix bloom & micro-prosody) ----
+                float open_tract       = 0.65f; // 0..1: cascade-vs-parallel phase alignment + register/velocity-adaptive nasal/F1/B1 relief; 0 = V3.8
+                float source_realism   = 0.60f; // 0..1: tracheal pole-zero, cycle-to-cycle Rd jitter, sustain Rd/tilt drift & formant-fused aspiration; 0 = V3.8
+                float coart_bursts     = 0.65f; // 0..1: F2-coarticulated consonant bursts + 8-15 ms breathy adduction onsets after unvoiced consonants; 0 = V3.8
+                float head_bloom       = 0.65f; // 0..1: open high-register head-mix bloom (> D5-F5, range-scaled); 0 = V3.8
+                float micro_prosody    = 0.60f; // 0..1: subtle upward-leap pitch overshoot/settle & vowel-body dynamic/brightness arc; 0 = V3.8
+                // ---- V3.10 (off by default: 0 renders exactly as V3.9) ----
+                float noise_blend      = 0.f;   // 0..1: turns part of the voiced sound above ~2.5 kHz into breath noise: less buzz, airier
             };
 
             // Per-note override container: the effective Style for the note is already
@@ -231,7 +256,7 @@ namespace wauvio {
                     {"bidakuon",&Style::bidakuon},{"n_nasalize",&Style::n_nasalize},{"mumble",&Style::mumble},
                     {"transition_speed",&Style::transition_speed},{"vv_glide",&Style::vv_glide},{"devoice_max",&Style::devoice_max},
                     {"mora_weighting",&Style::mora_weighting},{"glottal_final",&Style::glottal_final},{"grit",&Style::grit},{"natural",&Style::natural},{"human",&Style::natural},
-                    {"vib_am",&Style::vib_am},{"vib_shape",&Style::vib_shape},{"vib_accel",&Style::vib_accel},{"coarticulation",&Style::coarticulation},{"prevoice_initial",&Style::prevoice_initial},{"vc_transition",&Style::vc_transition},{"medial_vot",&Style::medial_vot} };
+                    {"vib_am",&Style::vib_am},{"vib_shape",&Style::vib_shape},{"vib_accel",&Style::vib_accel},{"coarticulation",&Style::coarticulation},{"prevoice_initial",&Style::prevoice_initial},{"vc_transition",&Style::vc_transition},{"medial_vot",&Style::medial_vot},{"elision",&Style::elision},{"phrase_shaping",&Style::phrase_shaping},{"fast_clarity",&Style::fast_clarity},{"fricative_polish",&Style::fricative_polish},{"body_warmth",&Style::body_warmth},{"low_reg_identity",&Style::low_reg_identity},{"transition_glue",&Style::transition_glue},{"glottal_realism",&Style::glottal_realism},{"open_tract",&Style::open_tract},{"source_realism",&Style::source_realism},{"coart_bursts",&Style::coart_bursts},{"head_bloom",&Style::head_bloom},{"micro_prosody",&Style::micro_prosody},{"noise_blend",&Style::noise_blend} };
                 auto it = m.find(k); return it == m.end() ? nullptr : it->second;
             }
 

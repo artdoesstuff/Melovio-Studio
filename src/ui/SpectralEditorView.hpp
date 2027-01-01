@@ -1,24 +1,22 @@
 #pragma once
 
 #include "../app/GlTexture2D.hpp"
+#include "../app/Studio.hpp"
 #include "../dsp/LiveAnalyzers.hpp"
-#include "../dsp/PeakCacheWorker.hpp"
 #include "../dsp/StftWorker.hpp"
-#include "../engine/EngineBridge.hpp"
-#include "../state/ProjectState.hpp"
-
-#include <wauvio/fx/mastering/master.hpp>
 
 #include <cstdint>
 #include <string>
 
 namespace melovio::ui {
 
+/// The audio that the Master tab works on: the selected clip, else the first one of the song.
+std::shared_ptr<melovio::state::AudioAsset> clipOnShow(melovio::state::Project& project, std::uint64_t* clip_id = nullptr);
+
+/// Spectrogram, waveform and meters.
 class SpectralEditorView {
 public:
-    SpectralEditorView(melovio::state::Project& project,
-                       melovio::engine::EngineBridge& engine,
-                       melovio::dsp::PeakCacheWorker& peak_worker,
+    SpectralEditorView(melovio::app::Studio& studio,
                        melovio::dsp::StftWorker& stft_worker,
                        melovio::dsp::LiveAnalyzers& live_analyzers);
 
@@ -27,19 +25,13 @@ public:
 
     void render();
 
-    const wauvio::fx::MasterSettings& masterSettings() const noexcept { return master_settings_; }
-    wauvio::fx::MasterSettings& masterSettings() noexcept { return master_settings_; }
-
 private:
     void renderSpectrogramAndWaveform();
     void renderLiveAnalyzers();
-    void renderMasteringConsole();
-    std::shared_ptr<melovio::state::AudioAsset> resolveActiveAsset(std::uint64_t* out_clip_id = nullptr);
-    void commitEditedAsset(std::shared_ptr<melovio::state::AudioAsset> edited, std::uint64_t clip_id);
+    void renderEditTools(const melovio::state::AudioAsset& asset, std::uint64_t clip_id);
 
+    melovio::app::Studio& studio_;
     melovio::state::Project& project_;
-    melovio::engine::EngineBridge& engine_;
-    melovio::dsp::PeakCacheWorker& peak_worker_;
     melovio::dsp::StftWorker& stft_worker_;
     melovio::dsp::LiveAnalyzers& live_analyzers_;
 
@@ -56,11 +48,6 @@ private:
     std::size_t sel_start_ = 0u;
     std::size_t sel_end_ = 0u;
     float gain_edit_db_ = 0.0f;
-
-    // Mastering Console state
-    wauvio::fx::MasterSettings master_settings_ = wauvio::fx::MasterSettings::for_preset(wauvio::fx::MasterPreset::Clean);
-    wauvio::fx::LoudnessReport last_loudness_{};
-    std::string status_msg_;
 };
 
 } // namespace melovio::ui

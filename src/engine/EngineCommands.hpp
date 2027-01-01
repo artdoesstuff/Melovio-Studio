@@ -8,6 +8,7 @@ namespace melovio::engine {
 
 struct ArrangementSnapshot;
 struct PreviewAudioHandle;
+struct DuckHandle;
 
 enum class CommandType : std::uint8_t {
     Play = 0,
@@ -26,7 +27,9 @@ enum class CommandType : std::uint8_t {
     SetMasterGain,
     ResetClipFlags,
     SwapArrangement,
-    PlayPreview
+    PlayPreview,
+    StopPreview,
+    SwapDuck
 };
 
 struct EngineCommand {
@@ -40,6 +43,7 @@ struct EngineCommand {
     bool flag = false;
     ArrangementSnapshot* snapshot_ptr = nullptr;
     PreviewAudioHandle* preview_ptr = nullptr;
+    DuckHandle* duck_ptr = nullptr;
 };
 
 struct EngineTelemetry {
@@ -48,6 +52,7 @@ struct EngineTelemetry {
     std::atomic<std::uint64_t> playhead_samples{0u};
     std::atomic<std::uint32_t> sample_rate{48000u};
     std::atomic<bool> is_playing{false};
+    std::atomic<bool> preview_playing{false};
     std::atomic<bool> loop_enabled{false};
     std::atomic<std::uint64_t> loop_start_samples{0u};
     std::atomic<std::uint64_t> loop_end_samples{48000u * 4u};

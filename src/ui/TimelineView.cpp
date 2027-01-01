@@ -14,7 +14,7 @@ namespace melovio::ui {
 
 namespace {
 constexpr const char* kSnapLabels[5] = {"1/1 (Bar)", "1/4 (Beat)", "1/8", "1/16", "Off"};
-constexpr float kHeaderWidth = 240.0f;
+constexpr float kHeaderWidth = 264.0f;
 constexpr float kRulerHeight = 28.0f;
 
 ImU32 toImU32(const std::array<float, 4>& c, float alpha_override = -1.0f) {
@@ -23,14 +23,12 @@ ImU32 toImU32(const std::array<float, 4>& c, float alpha_override = -1.0f) {
 }
 } // namespace
 
-TimelineView::TimelineView(melovio::state::Project& project,
-                           melovio::state::UndoStack& undo_stack,
-                           melovio::engine::EngineBridge& engine,
-                           melovio::dsp::PeakCacheWorker& peak_worker)
-    : project_(project)
-    , undo_stack_(undo_stack)
-    , engine_(engine)
-    , peak_worker_(peak_worker) {}
+TimelineView::TimelineView(melovio::app::Studio& studio)
+    : studio_(studio)
+    , project_(studio.project)
+    , undo_stack_(studio.undo)
+    , engine_(studio.engine)
+    , peak_worker_(studio.peaks) {}
 
 double TimelineView::secondsPerBeat(double bpm, int sig_den) const noexcept {
     const double safe_bpm = std::clamp(bpm, 20.0, 999.0);
@@ -63,45 +61,7 @@ bool TimelineView::importAudioPath(const std::string& path) {
         return false;
     }
 
-    project_.registerAsset(res.asset);
-    peak_worker_.requestPeaks(res.asset);
-
-    std::uint64_t target_track_id = 0;
-    if (auto* sel = project_.findTrack(project_.selected_track_id)) {
-        if (sel->type == melovio::state::TrackType::Audio) target_track_id = sel->id;
-    }
-    if (target_track_id == 0) {
-        for (const auto& t : project_.tracks) {
-            if (t.type == melovio::state::TrackType::Audio) {
-                target_track_id = t.id;
-                break;
-            }
-        }
-    }
-    if (target_track_id == 0) {
-        auto add_cmd = std::make_unique<melovio::state::AddTrackCommand>(
-            project_, melovio::state::TrackType::Audio);
-        target_track_id = add_cmd->createdTrackId();
-        undo_stack_.pushAndExecute(std::move(add_cmd));
-    }
-
-    const double playhead_sec =
-        static_cast<double>(engine_.telemetry().playhead_samples.load(std::memory_order_relaxed)) /
-        static_cast<double>(std::max<std::uint32_t>(1u, sr));
-
-    melovio::state::Clip clip;
-    clip.name = res.asset->display_name;
-    clip.asset_id = res.asset->id;
-    clip.start_sec = playhead_sec;
-    clip.duration_sec = std::max(0.05, res.asset->durationSeconds());
-    clip.source_offset_sec = 0.0;
-    clip.fade_in_sec = 0.0;
-    clip.fade_out_sec = 0.0;
-    clip.gain = 1.0f;
-
-    undo_stack_.pushAndExecute(
-        std::make_unique<melovio::state::AddClipCommand>(project_, target_track_id, std::move(clip)));
-
+    studio_.place(res.asset);
     status_msg_ = "Imported " + res.asset->display_name;
     return true;
 }
@@ -368,15 +328,7 @@ TimelineActions TimelineView::render() {
     if (ImGui::BeginDragDropTarget()) {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MELOVIO_INST")) {
             const std::string inst_name(static_cast<const char*>(payload->Data));
-            auto cmd = std::make_unique<melovio::state::AddTrackCommand>(
-                project_, melovio::state::TrackType::Midi, inst_name);
-            const std::uint64_t new_id = cmd->createdTrackId();
-            undo_stack_.pushAndExecute(std::move(cmd));
-            if (auto* nt = project_.findTrack(new_id)) {
-                nt->midi.instrument_name = inst_name;
-                ++nt->midi.content_version;
-                project_.markDirty();
-            }
+            const std::uint64_t new_id = studio_.addInstrumentTrack(inst_name);
             actions.open_midi_track_id = new_id;
             status_msg_ = "Added MIDI track: " + inst_name;
         }

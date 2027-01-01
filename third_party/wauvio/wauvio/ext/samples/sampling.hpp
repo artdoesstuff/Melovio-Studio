@@ -1,9 +1,8 @@
 #pragma once
 
 #include "../core/core.hpp"
+#include "../../core/wav_reader.hpp"
 
-#include <cstdio>
-#include <cstring>
 #include <unordered_map>
 #include <algorithm>
 
@@ -15,109 +14,18 @@ namespace wauvio {
             int          sample_rate = 44100;
         };
 
-        namespace wav_detail {
-
-            inline uint32_t read_u32(const unsigned char* p) {
-                return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-                       (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-            }
-            inline uint16_t read_u16(const unsigned char* p) {
-                return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-            }
-
-        }
-
+        /// Load a WAV file as stereo. Mono is copied to both sides; channels past the second are dropped.
         inline WavData load_wav(const std::string& path) {
-            FILE* f = std::fopen(path.c_str(), "rb");
-            if (!f) throw std::runtime_error("load_wav: cannot open " + path);
-
-            std::vector<unsigned char> raw;
-            std::fseek(f, 0, SEEK_END);
-            long sz = std::ftell(f);
-            std::fseek(f, 0, SEEK_SET);
-            if (sz <= 44) { std::fclose(f); throw std::runtime_error("load_wav: file too small: " + path); }
-            raw.resize(static_cast<size_t>(sz));
-            size_t got = std::fread(raw.data(), 1, raw.size(), f);
-            std::fclose(f);
-            if (got != raw.size()) throw std::runtime_error("load_wav: short read: " + path);
-
-            if (raw.size() < 12 || std::memcmp(raw.data(), "RIFF", 4) != 0 ||
-                std::memcmp(raw.data() + 8, "WAVE", 4) != 0)
-                throw std::runtime_error("load_wav: not a RIFF/WAVE file: " + path);
-
-            uint16_t format_tag = 1, channels = 1, bits_per_sample = 16;
-            uint32_t sample_rate = 44100;
-            bool has_fmt = false;
-            const unsigned char* data_ptr = nullptr;
-            uint32_t data_size = 0;
-
-            size_t pos = 12;
-            while (pos + 8 <= raw.size()) {
-                char id[5] = {0};
-                std::memcpy(id, &raw[pos], 4);
-                uint32_t chunk_size = wav_detail::read_u32(&raw[pos + 4]);
-                size_t body = pos + 8;
-                if (static_cast<size_t>(chunk_size) > raw.size() - body)
-                    chunk_size = static_cast<uint32_t>(raw.size() - body);
-
-                if (std::memcmp(id, "fmt ", 4) == 0 && chunk_size >= 16) {
-                    format_tag      = wav_detail::read_u16(&raw[body]);
-                    channels        = wav_detail::read_u16(&raw[body + 2]);
-                    sample_rate     = wav_detail::read_u32(&raw[body + 4]);
-                    bits_per_sample = wav_detail::read_u16(&raw[body + 14]);
-                    has_fmt         = true;
-                } else if (std::memcmp(id, "data", 4) == 0) {
-                    data_ptr  = &raw[body];
-                    data_size = chunk_size;
-                }
-                const size_t pad = chunk_size & 1u;
-                if (static_cast<size_t>(chunk_size) + pad > raw.size() - body) break;
-                pos = body + chunk_size + pad;
-            }
-
-            if (!has_fmt || !data_ptr || channels == 0 || sample_rate == 0)
-                throw std::runtime_error("load_wav: missing fmt/data chunk: " + path);
-            const bool valid_pcm = (format_tag == 1 && (bits_per_sample == 8 || bits_per_sample == 16 || bits_per_sample == 24 || bits_per_sample == 32));
-            const bool valid_flt = (format_tag == 3 && bits_per_sample == 32);
-            if (!valid_pcm && !valid_flt)
-                throw std::runtime_error("load_wav: unsupported WAV format/bit depth: " + path);
-
-            const size_t bytes_per_sample = bits_per_sample / 8;
-            const size_t frame_bytes      = bytes_per_sample * channels;
-            const size_t n_frames         = frame_bytes > 0 ? data_size / frame_bytes : 0;
-
+            wauvio::detail::WavContents w = wauvio::detail::read_wav_contents(path, "load_wav");
             WavData out;
-            out.sample_rate = static_cast<int>(sample_rate);
-            out.was_mono    = (channels == 1);
-            out.audio.resize(n_frames);
-
-            auto sample_at = [&](size_t frame, int ch) -> float {
-                const unsigned char* p = data_ptr + frame * frame_bytes + ch * bytes_per_sample;
-                if (format_tag == 3 && bits_per_sample == 32) {
-                    float v; std::memcpy(&v, p, 4); return v;
-                }
-                if (bits_per_sample == 8) {
-                    return (static_cast<int>(p[0]) - 128) / 128.0f;
-                } else if (bits_per_sample == 16) {
-                    int16_t v = static_cast<int16_t>(wav_detail::read_u16(p));
-                    return v / 32768.0f;
-                } else if (bits_per_sample == 24) {
-                    int32_t v = (p[0]) | (p[1] << 8) | (p[2] << 16);
-                    if (v & 0x800000) v |= ~0xFFFFFF;
-                    return v / 8388608.0f;
-                } else if (bits_per_sample == 32) {
-                    int32_t v = static_cast<int32_t>(wav_detail::read_u32(p));
-                    return v / 2147483648.0f;
-                }
-                return 0.0f;
-            };
-
-            for (size_t i = 0; i < n_frames; ++i) {
-                float l = sample_at(i, 0);
-                float r = (channels >= 2) ? sample_at(i, 1) : l;
-                out.audio.L[i] = l;
-                out.audio.R[i] = r;
-            }
+            out.sample_rate       = w.sample_rate;
+            out.was_mono          = (w.channels.size() == 1);
+            out.audio.provenance  = w.provenance;
+            out.audio.watermarked = w.watermarked;
+            out.audio.sub_flags   = w.sub_flags;
+            out.audio.singers     = std::move(w.singers);
+            out.audio.L           = std::move(w.channels[0]);
+            out.audio.R           = out.was_mono ? out.audio.L : std::move(w.channels[1]);
             return out;
         }
 
@@ -144,6 +52,7 @@ namespace wauvio {
             LoopMode loop_mode = LoopMode::None;
             size_t loop_start = 0, loop_end = 0;
             size_t loop_crossfade_samples = 0;
+            bool   loop_until_release = false;   ///< after note-off, leave the loop and play on to the end of the sample
 
             double coarse_tune_semitones = 0.0;
             double fine_tune_cents       = 0.0;
@@ -152,10 +61,13 @@ namespace wauvio {
             double filter_cutoff_hz      = 20000.0;
             double filter_q              = 0.7;
             double scale_tuning          = 1.0;
-            wauvio::env::DAHDSR envelope { 0.0, 0.0, 0.0, 0.0, 1.0, 0.005 };
+            wauvio::env::DAHDSR envelope { 0.0, 0.0, 0.0, 0.0, 1.0, 0.005 };   ///< the release starts at note-off and rings on after it
+            bool         decibel_envelope = false;   ///< decay and release fall evenly in dB, 100 dB in their full time (as SoundFonts define them)
 
+            /// Zones that match the same note and share a group take turns; zones in different groups
+            /// sound together (layers, or the left and right half of a stereo sample).
             int          round_robin_group = 0;
-            int          exclusive_class   = 0;
+            int          exclusive_class   = 0;   ///< read from SoundFonts for reference; playback does not cut other notes
             Articulation articulation      = Articulation::Sustain;
             bool         is_release_sample = false;
 
@@ -182,41 +94,68 @@ namespace wauvio {
             bool empty() const { return zones_.empty(); }
             size_t zone_count() const { return zones_.size(); }
 
-            const SampleZone* find_zone(int midi_note, double velocity01, Articulation art) const {
-                if (zones_.empty()) return nullptr;
+            /// Every zone to sound for a note: one per round_robin_group.
+            std::vector<const SampleZone*> find_zones(int midi_note, double velocity01, Articulation art) const {
+                std::vector<const SampleZone*> candidates;
+                if (zones_.empty()) return candidates;
                 const int vel127 = static_cast<int>(std::round(std::max(0.0, std::min(1.0, velocity01)) * 127.0));
 
-                std::vector<const SampleZone*> candidates;
-                for (auto& z : zones_)
-                    if (!z.is_release_sample && z.matches(midi_note, vel127, art))
-                        candidates.push_back(&z);
-
-                if (candidates.empty() && art != Articulation::Sustain) {
+                const auto collect = [&](Articulation a) {
                     for (auto& z : zones_)
-                        if (!z.is_release_sample && z.matches(midi_note, vel127, Articulation::Sustain))
-                            candidates.push_back(&z);
-                }
+                        if (!z.is_release_sample && z.matches(midi_note, vel127, a)) candidates.push_back(&z);
+                };
+                collect(art);
+                if (candidates.empty() && art != Articulation::Sustain) collect(Articulation::Sustain);
 
-                if (candidates.empty()) {
-                    const SampleZone* best = nullptr;
-                    int best_dist = INT32_MAX;
-                    for (auto& z : zones_) {
-                        if (z.is_release_sample) continue;
-                        int dist = (midi_note < z.low_note) ? z.low_note - midi_note
-                                 : (midi_note > z.high_note) ? midi_note - z.high_note : 0;
-                        if (dist < best_dist) { best_dist = dist; best = &z; }
-                    }
-                    return best;
-                }
-                if (candidates.size() == 1) return candidates[0];
+                if (candidates.empty()) return nearest_zones(midi_note, vel127);
+                if (candidates.size() == 1) return candidates;
 
                 const size_t bucket = static_cast<size_t>(
                     (static_cast<uint32_t>(midi_note) * 31u + static_cast<uint32_t>(art)) & 63u);
-                const uint32_t counter = rr_counters_.fetch_add(bucket);
-                return candidates[static_cast<size_t>(counter) % candidates.size()];
+                return one_per_group(candidates, rr_counters_.fetch_add(bucket));
+            }
+
+            /// The first zone of find_zones(), or nullptr.
+            const SampleZone* find_zone(int midi_note, double velocity01, Articulation art) const {
+                const auto zones = find_zones(midi_note, velocity01, art);
+                return zones.empty() ? nullptr : zones.front();
             }
 
         private:
+            /// Picks the `turn`-th zone (wrapping) of each group, keeping the groups in zone order.
+            static std::vector<const SampleZone*> one_per_group(const std::vector<const SampleZone*>& zones, size_t turn) {
+                std::vector<const SampleZone*> out;
+                for (size_t i = 0; i < zones.size(); ++i) {
+                    const int group = zones[i]->round_robin_group;
+                    const auto in_group = [group](const SampleZone* z) { return z->round_robin_group == group; };
+                    if (std::any_of(zones.begin(), zones.begin() + static_cast<std::ptrdiff_t>(i), in_group)) continue;
+                    size_t k = turn % static_cast<size_t>(std::count_if(zones.begin(), zones.end(), in_group));
+                    for (const SampleZone* z : zones)
+                        if (in_group(z) && k-- == 0) { out.push_back(z); break; }
+                }
+                return out;
+            }
+
+            /// For a note outside every key range: the zones closest to it, at its velocity if possible.
+            std::vector<const SampleZone*> nearest_zones(int midi_note, int vel127) const {
+                const auto distance = [midi_note](const SampleZone& z) {
+                    return (midi_note < z.low_note) ? z.low_note - midi_note
+                         : (midi_note > z.high_note) ? midi_note - z.high_note : 0;
+                };
+                int best = INT32_MAX;
+                for (auto& z : zones_)
+                    if (!z.is_release_sample) best = std::min(best, distance(z));
+                std::vector<const SampleZone*> nearest, at_velocity;
+                for (auto& z : zones_) {
+                    if (z.is_release_sample || distance(z) != best) continue;
+                    nearest.push_back(&z);
+                    if (vel127 >= z.low_vel && vel127 <= z.high_vel) at_velocity.push_back(&z);
+                }
+                if (!at_velocity.empty()) return one_per_group(at_velocity, 0);
+                if (nearest.size() > 1) nearest.resize(1);
+                return nearest;
+            }
+
             struct CopyableAtomicCounters {
                 using Arr = std::array<std::atomic<uint32_t>, 64>;
                 std::shared_ptr<Arr> v;
@@ -235,14 +174,31 @@ namespace wauvio {
 
         class SamplePlayer {
         public:
+            /// Equal-power pan gains, scaled so that the centre is exactly 1.
+            static std::pair<float, float> pan_gains(double pan) noexcept {
+                const double p = std::clamp(pan, -1.0, 1.0);
+                if (p == 0.0) return { 1.0f, 1.0f };
+                const double angle = (p + 1.0) * 0.25 * PI;
+                return { static_cast<float>(std::cos(angle) * 1.41421356237309505),
+                         static_cast<float>(std::sin(angle) * 1.41421356237309505) };
+            }
+            static void apply_pan(StereoBuffer& buf, double pan) noexcept {
+                const auto gains = pan_gains(pan);
+                if (gains.first == 1.0f && gains.second == 1.0f) return;
+                for (auto& v : buf.L) v *= gains.first;
+                for (auto& v : buf.R) v *= gains.second;
+            }
+
             static StereoBuffer render(const SampleZone& zone, const Note& note, int sample_rate,
                                         InterpolationQuality quality = InterpolationQuality::Linear)
             {
                 if (sample_rate <= 0) sample_rate = global_config().sample_rate;
-                const size_t n_out = static_cast<size_t>(std::max(0.0, note.duration) * sample_rate);
-                StereoBuffer out(n_out);
+                const size_t n_note = static_cast<size_t>(std::max(0.0, note.duration) * sample_rate);
                 const StereoBuffer& src = zone.buffer();
-                if (n_out == 0 || src.empty()) return out;
+                if (n_note == 0 || src.empty()) return StereoBuffer(n_note);
+                // The release follows the note, so what is returned rings on past note.duration
+                const size_t n_out = n_note + static_cast<size_t>(std::clamp(zone.envelope.release, 0.0, 30.0) * sample_rate);
+                StereoBuffer out(n_out);
 
                 const double sr_ratio  = static_cast<double>(zone.sample_rate) / static_cast<double>(sample_rate);
                 const double expr_gain = std::max(0.0, std::min(1.0, note.expression));
@@ -265,6 +221,12 @@ namespace wauvio {
                     size_t requested = zone.loop_crossfade_samples > 0 ? zone.loop_crossfade_samples : 32;
                     crossfade = std::min(requested, loop_len / 4);
                 }
+                // The end of the loop fades into what comes just before its start, so the jump back is seamless. A loop
+                // without anything before it fades into its own start instead, and jumps back to where that fade ended.
+                const size_t lead_in = loop_s > start ? loop_s - start : 0;
+                const bool fade_from_lead_in = lead_in >= std::min<size_t>(crossfade, 8);
+                if (fade_from_lead_in) crossfade = std::min(crossfade, lead_in);
+                const double loop_back = static_cast<double>(loop_e - std::min(loop_s, loop_e)) - (fade_from_lead_in ? 0.0 : static_cast<double>(crossfade));
 
                 const size_t zone_min = std::min(start, src.size() - 1);
                 const size_t zone_max = (end > start && end <= src.size()) ? (end - 1) : (src.size() - 1);
@@ -302,11 +264,12 @@ namespace wauvio {
                     }
                 };
 
+                bool looping = can_loop;
                 auto read_ch = [&](double pos, int ch) -> float {
-                    if (crossfade > 0 && pos >= static_cast<double>(loop_e) - static_cast<double>(crossfade) &&
+                    if (looping && crossfade > 0 && pos >= static_cast<double>(loop_e) - static_cast<double>(crossfade) &&
                         pos < static_cast<double>(loop_e)) {
                         double tail_pos = pos;
-                        double head_pos = static_cast<double>(loop_s) + (pos - (static_cast<double>(loop_e) - static_cast<double>(crossfade)));
+                        double head_pos = pos - loop_back;
                         double fade = (pos - (static_cast<double>(loop_e) - static_cast<double>(crossfade))) / static_cast<double>(crossfade);
                         float tail_v = interp_at(tail_pos, ch);
                         float head_v = interp_at(head_pos, ch);
@@ -328,12 +291,12 @@ namespace wauvio {
                     double t = static_cast<double>(i) / sample_rate;
                     double read_step = has_continuous_bend ? (base_step * std::pow(2.0, note.bend_at(t) / 12.0)) : const_step;
 
-                    if (can_loop) {
+                    // Leave the loop only outside its crossfade, which would jump otherwise
+                    if (looping && zone.loop_until_release && i >= n_note && pos < static_cast<double>(loop_e - crossfade)) looping = false;
+                    if (looping) {
                         if (loop_mode == LoopMode::Forward) {
-                            if (pos >= static_cast<double>(loop_e)) {
-                                double loop_len = static_cast<double>(loop_e - loop_s);
-                                pos = static_cast<double>(loop_s) + std::fmod(pos - static_cast<double>(loop_e), loop_len);
-                            }
+                            if (pos >= static_cast<double>(loop_e))
+                                pos = static_cast<double>(loop_e) - loop_back + std::fmod(pos - static_cast<double>(loop_e), loop_back);
                         } else if (loop_mode == LoopMode::PingPong) {
                             double loop_len = static_cast<double>(loop_e - loop_s);
                             if (forward_dir && pos >= static_cast<double>(loop_e)) {
@@ -347,6 +310,7 @@ namespace wauvio {
                             }
                         }
                     } else if (pos >= static_cast<double>(end)) {
+                        out.resize(std::max(i, n_note));
                         break;
                     }
 
@@ -363,10 +327,36 @@ namespace wauvio {
                     pos += step;
                 }
 
-                zone.envelope.apply(out.L, note.duration, -1.0, sample_rate);
-                zone.envelope.apply(out.R, note.duration, -1.0, sample_rate);
+                if (zone.decibel_envelope) {
+                    apply_decibel_envelope(out, zone.envelope, n_note, sample_rate);
+                } else {
+                    zone.envelope.apply(out.L, note.duration, note.duration, sample_rate);
+                    zone.envelope.apply(out.R, note.duration, note.duration, sample_rate);
+                }
                 fade_in(out, 0.002, sample_rate);
+                apply_pan(out, zone.pan);
+                out.provenance = static_cast<uint8_t>(out.provenance | src.provenance);
+                out.sub_flags  = static_cast<uint8_t>(out.sub_flags | src.sub_flags);
+                merge_singers(out.singers, src.singers);
                 return out;
+            }
+
+        private:
+            static void apply_decibel_envelope(StereoBuffer& buf, const wauvio::env::DAHDSR& e, size_t note_off, int sample_rate) {
+                const double sr = sample_rate;
+                const double attack_at = e.pre_delay * sr, hold_at = attack_at + e.attack * sr, decay_at = hold_at + e.hold * sr;
+                const auto falloff = [sr](double seconds) { return std::pow(10.0, -5.0 / std::max(1.0, seconds * sr)); };   // 100 dB in that time
+                const double decay = falloff(e.decay), release = falloff(e.release);
+                double level = 0.0;
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    const double at = static_cast<double>(i);
+                    if (i >= note_off)      level *= release;
+                    else if (at < attack_at) level = 0.0;
+                    else if (at < hold_at)  level = (at - attack_at) / (hold_at - attack_at);
+                    else if (at < decay_at) level = 1.0;
+                    else                    level = std::max(e.sustain, (at - 1.0 < decay_at ? 1.0 : level) * decay);
+                    buf.L[i] *= static_cast<float>(level); buf.R[i] *= static_cast<float>(level);
+                }
             }
         };
 
@@ -385,11 +375,18 @@ namespace wauvio {
 
                 if (!samples.empty()) {
                     double vel = dynamics_to_velocity(note.dynamics);
-                    if (const SampleZone* z = samples.find_zone(note.midi_note, vel, note.articulation))
-                        return SamplePlayer::render(*z, note, sample_rate, default_interpolation_quality());
+                    const auto zones = samples.find_zones(note.midi_note, vel, note.articulation);
+                    if (!zones.empty()) {
+                        StereoBuffer out = SamplePlayer::render(*zones[0], note, sample_rate, default_interpolation_quality());
+                        for (size_t i = 1; i < zones.size(); ++i)
+                            mix_into(out, SamplePlayer::render(*zones[i], note, sample_rate, default_interpolation_quality()));
+                        SamplePlayer::apply_pan(out, note.pan);
+                        return out;
+                    }
                 }
-                if (fallback_model) return fallback_model(note, sample_rate);
-                return render_fallback(note, sample_rate);
+                StereoBuffer out = fallback_model ? fallback_model(note, sample_rate) : render_fallback(note, sample_rate);
+                SamplePlayer::apply_pan(out, note.pan);
+                return out;
             }
 
         protected:

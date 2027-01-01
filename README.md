@@ -2,22 +2,37 @@
 
 C++20 Digital Audio Workstation built with **Wauvio-CPP**, **SDL3**, **Dear ImGui (docking)**, **Cask**, and **MASL** animation scripting.
 
-## Features
-- **Real-Time Audio Engine:** Lock-free SPSC command/telemetry bridge, 15 RT-safe insert FX, aux reverb/delay sends, sample-accurate loop wrapping, and BS.1770 LUFS / FFT / oscilloscope live metering.
-- **Vocal Synth (Yune V1 / V2 / V3 / V4) & Voice Creator:** Multi-generation Japanese/English vocal synthesis including Yune V4 Spectral HNM (`.wvb`), bulk Kana/Mora lyric assigner, UTF-8 & Shift-JIS `.mid` lyric import/export, scratch-built clean `.mvc` creation, and direct `.wvc` <-> `.mvc` conversion.
-- **MIDI Piano Roll & Sound Design:** 442 modeled instruments, cached `.sf2` SoundFont support, 369 SFX presets, and procedural composer.
-- **MASL Animation Tab:** Live OpenGL 3.3 Core animation viewport synced to the DAW audio playhead with `.masl` path persistence in `.mvp` v3.
-- **Lean `.mvp` v3 Project Format:** Disk-backed audio clips store path references (zero PCM bloat); generated/edited clips use compact 16-bit PCM.
+## The eight tabs
+| Tab | What it is for |
+| --- | --- |
+| **Arrange** | Timeline, mixer, and a browser with 445 instruments and 498 sounds to drag onto tracks |
+| **Write** | A `.wscore` editor that checks the score as you type; a composer that writes whole songs by key, mood and genre; and Hum, which turns a hummed tune into a song or lets Yune sing it. Everything arrives as tracks that can be edited |
+| **Notes** | Piano roll for MIDI tracks: Wauvio instruments, SoundFonts, `.winst` presets, General MIDI, or a recording played as a sampler. Every note has its own articulation, bend, slide, level and pan |
+| **Voice** | Yune V1 to V4 with 15 expression lanes, personas, phrasing, takes, doubles, harmonies and settings for single notes. The Voice Creator makes `.mvc` voices |
+| **Sound** | Sound designer with editable `.wsfx` recipes, the emoji sounds, and scenes made from a sentence ("rainy street at night") |
+| **Mix** | Effects with undo for every knob, sidechain, vocoder, and smart ducking that makes room for the voice |
+| **Master** | Audio editor, spectrogram, live meters, mastering, analysis (loudness, tempo, key, chords), and the check for Wauvio's watermark |
+| **Animate** | MASL animation in time with the music |
 
-## Repository Layout
-- `include/melovio/format/` — `.mvp` v3 & `.mvc` Cask schemas
-- `src/` — C++20 engine, DSP, state/undo, and Dear ImGui UI
-- `tests/` — Headless C++20 engine, timeline, and full integration test suites
-- `third_party/wauvio/` — Wauvio-CPP 2.11-release-r7 (vendored)
-- `VOICEBANK_EULA.md` — Official Wauvio / Melovio Voicebank End-User License Agreement
-- `third_party/cask/` — Cask single-header binary serializer (vendored)
-- `third_party/masl/` — MASL v0.3 animation engine (vendored)
-- *SDL3, Dear ImGui (`docking`), `stb`, and `miniaudio` are fetched automatically via CMake `FetchContent`.*
+Ctrl+1 to Ctrl+8 change the tab. Exports go through the same mixer as playback.
+
+## Files
+| File | |
+| --- | --- |
+| `.mvp` | Projects. Studio also opens those of older versions and of Wauvio, and leaves such files as they are: saving asks for a new name. File > Export for Wauvio writes a `.mvp` for Wauvio and lists what does not fit into it |
+| `.wscore`, `.mid` | Open, or export the project as one |
+| `.wav`, `.flac`, `.mp3`, `.ogg` | Export, with stems and mastering. Everything but WAV needs FFmpeg |
+| `.wsfx`, `.wscene`, `.winst`, `.wcp`, `.wgp`, `.sf2` | Wauvio's sound, scene, instrument, chord and genre files, and SoundFonts |
+
+Most of them can also be dropped onto the window.
+
+## Repository layout
+- `src/engine`, `src/dsp`: audio engine, mixer, renderers, export
+- `src/state`: project, undo, `.mvp` format (`ProjectFormat.hpp`)
+- `src/app`, `src/ui`: window and screens
+- `src/voice`: `.mvc` voices, and where voices are looked for
+- `tests/`: tests that need no window
+- `third_party/`: Wauvio 2.22.0, Cask and MASL v0.3 (vendored). SDL3, Dear ImGui, `stb` and `miniaudio` are fetched by CMake
 
 ## Building
 
@@ -37,9 +52,14 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\melovio_studio.exe
 ```
 
-## Yune V4 Voicebanks (`.wvb`) & Licensing
+## Yune's voices
+The releases contain the voices of Yune V2 and V3 (`.wvc`). They are not in this repository, so a build of your own gets them with
 
-Official Yune V4 `.wvb` voicebanks (`yune.wvb`, `akari.wvb`, `itsuki.wvb`, `koharu.wvb`, `mio.wvb`, `reiha.wvb`) are distributed separately from source code. Place them in `./voicebanks/` (next to the binary or repo root), set `MELOVIO_VOICEBANKS_DIR`, or load any `.wvb` directly inside the Vocal Synth inspector.
+```bash
+cmake -P cmake/fetch_voices.cmake
+```
+
+Without them a plain voice sings. Yune V4 voices (`.wvb`) are distributed separately, and V4 is no longer updated: put them into `voicebanks/` next to the program, set `MELOVIO_VOICEBANKS_DIR`, or open one on the Voice tab.
 
 **Voicebank Licensing:** All official Wauvio / Yune voicebanks across all formats and generations (`.wvb`, `.wvc`, `.mvc`, Yune V2/V3/V4) are proprietary assets governed exclusively by [`VOICEBANK_EULA.md`](VOICEBANK_EULA.md) (not GPL-3.0). Scratch-built `.mvc` voices created from scratch without official voicebank data are not governed by the EULA.
 

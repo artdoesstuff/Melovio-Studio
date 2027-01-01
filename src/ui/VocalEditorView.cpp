@@ -1,9 +1,10 @@
 #include "VocalEditorView.hpp"
 #include "VoicebankEulaModal.hpp"
+#include "Widgets.hpp"
 
 #include "../engine/LyricTokenizer.hpp"
 #include "../state/ProjectCommands.hpp"
-#include <melovio/format/mvc_resolver.hpp>
+#include "../voice/VoicebankTools.hpp"
 #include <wauvio/vocal/v2.hpp>
 #include <wauvio/vocal/v3.hpp>
 
@@ -21,11 +22,10 @@
 namespace melovio::ui {
 
 namespace {
-constexpr const char* kExprLabels[13] = {
-    "Volume (Dynamics)", "Brightness", "Breathiness", "Tension",
-    "Formant / Gender", "Mouth Open", "Growl", "Tremor",
-    "Vocal Fry", "Air", "Register", "Auto-Register", "Natural"
-};
+/// In the order of kExprLaneNames.
+constexpr std::array<const char*, melovio::state::VocalTrackData::kNumExprChannels> kExprLabels = {
+    "Volume", "Brightness", "Breath", "Tension", "Formants", "Mouth open", "Growl", "Tremor", "Vocal fry", "Air",
+    "Register", "Automatic register", "Natural", "Vibrato depth", "Vibrato speed"};
 constexpr const char* kOrnamentNames[9] = {
     "None", "fall", "doit", "shakuri", "scoop_in", "kobushi", "turn", "trill", "mordent"
 };
@@ -33,10 +33,10 @@ constexpr const char* kVocalFxNames[5] = {"none", "natural", "pop", "intimate", 
 constexpr const char* kSpeechKinds[5] = {"statement", "question", "flat", "trail", "emphatic"};
 constexpr const char* kSnapNames[4] = {"1/4", "1/8", "1/16", "Off"};
 constexpr const char* kGenNames[4] = {
-    "Yune V1 (Classic)",
-    "Yune V2 (5 Voices)",
-    "Yune V3 (7 Voices + .mvc)",
-    "Yune V4 (Spectral HNM .wvb)"
+    "Yune V1",
+    "Yune V2",
+    "Yune V3 (3.11, newest)",
+    "Yune V4 (no longer updated)"
 };
 constexpr const char* kV4Voices[6] = {
     "yune", "akari", "itsuki", "koharu", "mio", "reiha"
@@ -53,45 +53,6 @@ std::string midiName(int midi) {
     };
     const int oct = (midi / 12) - 1;
     return std::string(kNotes[midi % 12]) + std::to_string(oct);
-}
-
-void ensureV2VoicebankDirUi() {
-    namespace fs = std::filesystem;
-    if (!wauvio::vocal::v2::voicebank_dir_override().empty()) return;
-    const fs::path candidates[] = {
-        fs::path("wauvio") / "vocal" / "yune-v2" / "voicebanks",
-        fs::path("third_party") / "wauvio" / "wauvio" / "vocal" / "yune-v2" / "voicebanks",
-        fs::path("voicebanks") / "yune-v2",
-        fs::path("..") / "third_party" / "wauvio" / "wauvio" / "vocal" / "yune-v2" / "voicebanks"
-    };
-    for (const auto& d : candidates) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        for (const auto& entry : fs::directory_iterator(d, ec)) {
-            if (entry.is_regular_file(ec) && entry.path().extension() == ".wvc") {
-                wauvio::vocal::v2::set_voicebank_dir(d.string());
-                return;
-            }
-        }
-    }
-}
-
-std::vector<std::string> availableV2VoiceIds() {
-    ensureV2VoicebankDirUi();
-    auto ids = wauvio::vocal::v2::voice_ids();
-    if (ids.empty()) ids.push_back("neutral");
-    return ids;
-}
-
-wauvio::vocal::v2::VoiceProfile findV2Builtin(const std::string& id) {
-    ensureV2VoicebankDirUi();
-    if (!id.empty() && id != "neutral") {
-        wauvio::vocal::v2::VoiceProfile prof;
-        if (wauvio::vocal::v2::make_voice(id, prof)) return prof;
-    }
-    wauvio::vocal::v2::VoiceProfile yune;
-    if (id != "neutral" && wauvio::vocal::v2::make_voice("yune", yune)) return yune;
-    return wauvio::vocal::v2::default_profile();
 }
 
 /// Strips optional LRC timestamps like [01:23.45] from loaded lyric files.
@@ -113,13 +74,11 @@ std::string stripLrcTimestamps(const std::string& raw) {
 }
 } // namespace
 
-VocalEditorView::VocalEditorView(melovio::state::Project& project,
-                                 melovio::state::UndoStack& undo_stack,
-                                 melovio::engine::EngineBridge& engine,
-                                 melovio::engine::VocalRenderWorker& vocal_worker)
-    : project_(project)
-    , undo_stack_(undo_stack)
-    , engine_(engine)
+VocalEditorView::VocalEditorView(melovio::app::Studio& studio, melovio::engine::VocalRenderWorker& vocal_worker)
+    : studio_(studio)
+    , project_(studio.project)
+    , undo_stack_(studio.undo)
+    , engine_(studio.engine)
     , vocal_worker_(vocal_worker) {}
 
 melovio::state::Track* VocalEditorView::resolveActiveVocalTrack() {
@@ -348,7 +307,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         for (const auto& t : project_.tracks) {
             if (t.type != melovio::state::TrackType::VocalSynth) continue;
             const bool sel = (t.id == track.id);
-            if (ImGui::Selectable(t.name.c_str(), sel)) active_track_id_ = t.id;
+            if (ImGui::Selectable((t.name + "##" + std::to_string(t.id)).c_str(), sel)) active_track_id_ = t.id;   // two tracks can have the same name
         }
         ImGui::EndCombo();
     }
@@ -390,7 +349,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             if (mt.type != melovio::state::TrackType::Midi || mt.midi.notes.empty()) continue;
             any_midi = true;
             char mlabel[160];
-            std::snprintf(mlabel, sizeof(mlabel), "%s (%zu notes)", mt.name.c_str(), mt.midi.notes.size());
+            std::snprintf(mlabel, sizeof(mlabel), "%.100s (%zu notes)##%llu", mt.name.c_str(), mt.midi.notes.size(), static_cast<unsigned long long>(mt.id));
             if (ImGui::Selectable(mlabel)) {
                 auto before = track.vocal;
                 auto after = track.vocal;
@@ -444,7 +403,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         }
         ImGui::SameLine();
         ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.62f, 1.0f), "V%d | %zu notes",
-                           std::clamp(track.vocal.vocal_generation, 1, 3), track.vocal.notes.size());
+                           std::clamp(track.vocal.vocal_generation, 1, 4), track.vocal.notes.size());
     }
 
     renderBulkLyricModal(track, actions);
@@ -487,67 +446,6 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             sel_note = nullptr;
         }
 
-        if (sel_note) {
-            ImGui::SameLine();
-            int orn_idx = 0;
-            for (int i = 1; i < 9; ++i) {
-                if (sel_note->ornament == kOrnamentNames[i]) orn_idx = i;
-            }
-            ImGui::SetNextItemWidth(92.0f);
-            if (ImGui::Combo("Ornament", &orn_idx, kOrnamentNames, 9)) {
-                auto before = track.vocal;
-                auto after = track.vocal;
-                for (auto& n : after.notes) {
-                    if (n.id == sel_id) n.ornament = (orn_idx == 0) ? "" : kOrnamentNames[orn_idx];
-                }
-                undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-                    project_, track.id, std::move(before), std::move(after), "Set Pitch Ornament"));
-                sel_note = findSelNote();
-            }
-        }
-
-        if (sel_note) {
-            ImGui::SameLine();
-            float vib_d = (sel_note->vibrato_depth < 0.f) ? 0.32f : sel_note->vibrato_depth;
-            ImGui::SetNextItemWidth(68.0f);
-            if (ImGui::DragFloat("Vib", &vib_d, 0.02f, 0.0f, 2.0f, "%.2f st")) {
-                sel_note->vibrato_depth = vib_d;
-                ++track.vocal.content_version;
-                project_.markDirty();
-            }
-
-            ImGui::SameLine();
-            bool sp = sel_note->speech_mode;
-            if (ImGui::Checkbox("Speech", &sp)) {
-                auto before = track.vocal;
-                auto after = track.vocal;
-                for (auto& n : after.notes) {
-                    if (n.id == sel_id) n.speech_mode = sp;
-                }
-                undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-                    project_, track.id, std::move(before), std::move(after), "Toggle Speech Mode"));
-                sel_note = findSelNote();
-            }
-        }
-        if (sel_note && sel_note->speech_mode) {
-            ImGui::SameLine();
-            int sk_idx = 0;
-            for (int i = 0; i < 5; ++i) {
-                if (sel_note->speech_kind == kSpeechKinds[i]) sk_idx = i;
-            }
-            ImGui::SetNextItemWidth(86.0f);
-            if (ImGui::Combo("##SpKind", &sk_idx, kSpeechKinds, 5)) {
-                sel_note->speech_kind = kSpeechKinds[sk_idx];
-                ++track.vocal.content_version;
-                project_.markDirty();
-            }
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(52.0f);
-            if (ImGui::DragInt("Acc", &sel_note->speech_accent, 0.1f, -1, 12)) {
-                ++track.vocal.content_version;
-                project_.markDirty();
-            }
-        }
     }
 
     ImGui::Separator();
@@ -843,6 +741,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     // Pitch Pencil / Eraser interaction
     if (in_grid && (tool_ == Tool::PitchPencil || tool_ == Tool::PitchEraser) &&
         ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        startDrawing(track);
         const double t = xToSec(mouse.x);
         const auto* cur_sel = findSelNote();
         const double base_midi = cur_sel ? static_cast<double>(cur_sel->midi_note) : 69.0;
@@ -862,7 +761,9 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
                      pc.end());
         }
         ++track.vocal.content_version;
+        project_.markDirty();
     }
+    finishDrawing(track, "Draw Pitch");
 
     // Handle active note drag
     if (note_drag_ != NoteDrag::None) {
@@ -940,6 +841,18 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     ImGui::End();
 }
 
+/// A curve is drawn over many frames and is one undo step.
+void VocalEditorView::startDrawing(const melovio::state::Track& t) {
+    if (!drawing_) held_ = t.vocal;
+    drawing_ = true;
+}
+
+void VocalEditorView::finishDrawing(melovio::state::Track& t, const char* what) {
+    if (!drawing_ || ImGui::IsMouseDown(ImGuiMouseButton_Left)) return;
+    drawing_ = false;
+    undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(project_, t.id, held_, t.vocal, what));
+}
+
 void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
     if (!ImGui::Begin("Vocal Expression Lanes")) {
         ImGui::End();
@@ -947,7 +860,7 @@ void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
     }
 
     ImGui::SetNextItemWidth(180.0f);
-    ImGui::Combo("Channel", &active_expr_channel_, kExprLabels, 13);
+    combo("Channel", active_expr_channel_, kExprLabels);
     ImGui::SameLine();
     if (ImGui::Button("Clear Lane")) {
         auto before = track.vocal;
@@ -985,6 +898,7 @@ void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
 
     auto& lane = track.vocal.expr_lanes[static_cast<std::size_t>(active_expr_channel_)];
     if (hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left) && mouse.x >= origin.x + 54.0f) {
+        startDrawing(track);
         const double t = xToSec(mouse.x);
         const double val = std::clamp(1.0 - 2.0 * static_cast<double>(mouse.y - origin.y) / std::max(1.0f, size.y),
                                       -1.0, 1.0);
@@ -994,7 +908,9 @@ void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
         lane.push_back({t, val});
         std::sort(lane.begin(), lane.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         ++track.vocal.content_version;
+        project_.markDirty();
     }
+    finishDrawing(track, "Draw Expression");
 
     for (std::size_t i = 1u; i < lane.size(); ++i) {
         const float x0 = secToX(lane[i - 1u].first);
@@ -1009,199 +925,326 @@ void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
     ImGui::End();
 }
 
-void VocalEditorView::renderInspectorPanel(melovio::state::Track& track,
-                                           VocalEditorActions& actions) {
-    if (!ImGui::Begin("Voicebank & Persona Inspector")) {
-        ImGui::End();
+// ---------------------------------------------------------------- The inspector
+
+template <typename T, typename Draw>
+void VocalEditorView::knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw) {
+    T now = value;
+    const bool changed = draw(now);
+    if (ImGui::IsItemActivated()) held_ = t.vocal;
+    if (changed) {
+        value = now;
+        ++t.vocal.content_version;
+        project_.markDirty();
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit())
+        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(project_, t.id, held_, t.vocal, what));
+}
+
+void VocalEditorView::slider(melovio::state::Track& t, const char* label, float& value, float lo, float hi, const char* format) {
+    knob(t, label, value, [&](float& v) { return ImGui::SliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); });
+}
+
+void VocalEditorView::check(melovio::state::Track& t, const char* label, bool VocalData::*field) {
+    bool on = t.vocal.*field;
+    if (ImGui::Checkbox(label, &on)) studio_.editVocal(t, label, [&](VocalData& v) { v.*field = on; });
+}
+
+std::vector<std::string> VocalEditorView::personas(const VocalData& v) const {
+    static std::string known;
+    static std::vector<std::string> names;
+    const std::string key = std::to_string(v.vocal_generation) + "|" + v.voice_id + "|" + v.external_voicebank_path;
+    if (key == known) return names;
+    known = key;
+    if (v.vocal_generation == 2) {
+        names = melovio::format::v2VoiceOrYune(v.voice_id).personas.names();
+    } else {
+        wauvio::vocal::v3::VoiceProfile p;
+        if (v.external_voicebank_path.empty() || !melovio::format::loadAnyVoicebank(v.external_voicebank_path, p)) p = melovio::format::voiceOrYune(v.voice_id);
+        names = p.personas.names();
+    }
+    return names;
+}
+
+void VocalEditorView::renderInspectorPanel(melovio::state::Track& track, VocalEditorActions& actions) {
+    if (ImGui::Begin("Voice Settings")) {
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.55f);
+        // The sections get IDs of their own, because a setting inside can have the same name ("Voice").
+        const auto open = [](const char* name, bool from_start = false) {
+            return ImGui::CollapsingHeader((std::string(name) + "##section").c_str(), from_start ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+        };
+        const bool newer = track.vocal.vocal_generation >= 2, v3 = track.vocal.vocal_generation == 3;
+        if (open("Voice", true)) voiceChoice(track, actions);
+        if (open("Note", true)) noteSettings(track);
+        if (newer && open("Expression", true)) personaSettings(track);
+        if (v3 && open("Fine controls")) voiceControls(track);
+        if (newer && open("Microphone and effects")) soundSettings(track);
+        if (track.vocal.vocal_generation >= 3 && open("Doubles and harmonies")) ensembleSettings(track);
+        if (v3 && open("More style settings")) {
+            ImGui::PushID("track");
+            styleFields(track, track.vocal.style, "track");
+            ImGui::PopID();
+        }
+        if (!track.vocal.last_diagnostics.empty() && open("Remarks", true))
+            for (const auto& d : track.vocal.last_diagnostics) { ImGui::Bullet(); ImGui::TextWrapped("%s", d.c_str()); }
+        ImGui::PopItemWidth();
+        renderVoicebankEulaModal("Voicebank EULA (Vocal Editor)", open_eula_modal_, cached_eula_text_);
+    }
+    ImGui::End();
+}
+
+void VocalEditorView::voiceChoice(melovio::state::Track& t, VocalEditorActions& actions) {
+    const auto& v = t.vocal;
+    int gen_idx = std::clamp(v.vocal_generation, 1, 4) - 1;
+    const auto voicesOf = [](int gen) {
+        if (gen == 2) return melovio::format::availableV2VoiceIds();
+        if (gen == 3) return melovio::format::availableV3VoiceIds();
+        if (gen == 4) return std::vector<std::string>(std::begin(kV4Voices), std::end(kV4Voices));
+        return std::vector<std::string>{"yune"};
+    };
+    if (ImGui::Combo("Engine", &gen_idx, kGenNames, 4)) {
+        studio_.editVocal(t, "Switch Engine", [&](VocalData& d) {
+            d.vocal_generation = gen_idx + 1;
+            d.persona_name = "Normal";
+            const auto ids = voicesOf(d.vocal_generation);
+            if (std::find(ids.begin(), ids.end(), d.voice_id) == ids.end()) d.voice_id = ids.empty() || std::find(ids.begin(), ids.end(), "yune") != ids.end() ? "yune" : ids.front();
+            if (d.vocal_generation == 1 || (d.vocal_generation != 4 && melovio::format::isWvbPath(d.external_voicebank_path))) d.external_voicebank_path.clear();
+        });
+    }
+    const int gen = std::clamp(v.vocal_generation, 1, 4);
+    if (gen == 1) return;
+    static std::array<std::vector<std::string>, 5> ids;   // asking the folders in every frame would be slow
+    auto& list = ids[static_cast<std::size_t>(gen)];
+    if (list.empty()) list = voicesOf(gen);
+    const std::string shown = v.external_voicebank_path.empty() ? v.voice_id : fileName(v.external_voicebank_path);
+    if (ImGui::BeginCombo("Voice", shown.c_str())) {
+        for (const auto& id : list) {
+            if (ImGui::Selectable(id.c_str(), v.voice_id == id && v.external_voicebank_path.empty()))
+                studio_.editVocal(t, "Switch Voice", [&](VocalData& d) { d.voice_id = id; d.external_voicebank_path.clear(); });
+        }
+        ImGui::EndCombo();
+    }
+    if (gen == 4) {
+        const auto bank = melovio::format::resolveV4VoicebankPath(v.voice_id, v.external_voicebank_path);
+        if (bank.empty()) ImGui::TextColored(kWarn, "%s.wvb is missing, so V3 sings instead.", v.voice_id.c_str());
+        ImGui::TextDisabled("Kept for older projects. V3 sounds better.");
+    }
+    if (ImGui::Button("Open voice file...")) actions.request_load_voicebank = true;
+    hint("A .wvc or .mvc voice, or a .wvb bank for V4");
+    flow("License");
+    if (ImGui::Button("License")) open_eula_modal_ = true;
+    if (!v.external_voicebank_path.empty()) {
+        flow("Close file");
+        if (ImGui::Button("Close file")) studio_.editVocal(t, "Close Voice File", [](VocalData& d) { d.external_voicebank_path.clear(); });
+    }
+}
+
+void VocalEditorView::personaSettings(melovio::state::Track& t) {
+    auto& v = t.vocal;
+    const auto names = personas(v);
+    std::string persona = v.persona_name == "Normal" ? "" : v.persona_name;
+    if (searchCombo("Persona", persona, names, "Normal")) studio_.editVocal(t, "Change Persona", [&](VocalData& d) { d.persona_name = persona.empty() ? "Normal" : persona; });
+    if (!persona.empty()) {
+        slider(t, "Persona amount", v.persona_amount);
+        if (v.vocal_generation == 3) {
+            std::string second = v.persona_b;
+            if (searchCombo("Blend with", second, names, "Nothing")) studio_.editVocal(t, "Blend Personas", [&](VocalData& d) { d.persona_b = second; if (d.persona_blend <= 0.0f) d.persona_blend = 0.5f; });
+            if (!second.empty()) slider(t, "Blend", v.persona_blend);
+        }
+    }
+    slider(t, "Natural", v.natural_amount);
+    hint("How much the voice moves by itself");
+    check(t, "Automatic expression", &VocalData::auto_expression);
+    check(t, "Humanize", &VocalData::humanize_on);
+    if (v.vocal_generation != 3) return;
+    knob(t, "Take", v.take, [](int& n) { return ImGui::SliderInt("Take", &n, 1, 20, "%d", ImGuiSliderFlags_AlwaysClamp); });
+    hint("Another take of the small irregularities");
+    static constexpr std::array<const char*, 8> kPhrasing = {"", "jpop", "ballad", "fast_rock", "intimate", "classic_v36", "classic_v37", "classic_v38"};
+    static constexpr std::array<const char*, 8> kPhrasingNames = {"As the voice does", "J-pop", "Ballad", "Fast rock", "Intimate", "Yune 3.6", "Yune 3.7", "Yune 3.8"};
+    int preset = 0;
+    for (int i = 0; i < 8; ++i) if (v.phrasing_preset == kPhrasing[static_cast<std::size_t>(i)]) preset = i;
+    if (combo("Phrasing", preset, kPhrasingNames)) studio_.editVocal(t, "Change Phrasing", [&](VocalData& d) { d.phrasing_preset = kPhrasing[static_cast<std::size_t>(preset)]; });
+    if (preset > 0) slider(t, "Phrasing amount", v.phrasing_amount);
+}
+
+void VocalEditorView::voiceControls(melovio::state::Track& t) {
+    using namespace melovio::state;
+    auto& v = t.vocal;
+    check(t, "Realism (Yune 3.11)", &VocalData::realism_on);
+    hint("Breath, small irregularities and consonants closer to a recorded singer");
+    if (v.realism_on && ImGui::TreeNode("Parts of realism")) {
+        for (std::size_t i = 0u; i < kRealismParts; ++i) {
+            slider(t, kRealismInfo[i].label, v.realism[i], 0.0f, 2.0f);
+            hint(kRealismInfo[i].help);
+        }
+        if (ImGui::Button("Tuned values")) studio_.editVocal(t, "Reset Realism", [](VocalData& d) { d.realism = VocalData::tunedRealism(); });
+        ImGui::TreePop();
+    }
+    slider(t, "Noise blend", v.noise_blend);
+    hint("Yune 3.10: a smoother mix of voice and noise. 0 is off.");
+    check(t, "Set the controls below myself", &VocalData::controls_custom);
+    ImGui::BeginDisabled(!v.controls_custom);
+    for (std::size_t i = 0u; i < kVoiceControls; ++i) {
+        slider(t, kVoiceControlInfo[i].label, v.controls[i]);
+        hint(kVoiceControlInfo[i].help);
+    }
+    if (ImGui::Button("Yune's values")) studio_.editVocal(t, "Reset Fine Controls", [](VocalData& d) { d.controls = VocalData::defaultControls(); });
+    ImGui::EndDisabled();
+}
+
+void VocalEditorView::soundSettings(melovio::state::Track& t) {
+    auto& v = t.vocal;
+    int fx_idx = 1;
+    for (int i = 0; i < 5; ++i) if (v.vocal_fx_preset == kVocalFxNames[i]) fx_idx = i;
+    if (ImGui::Combo("Effects", &fx_idx, kVocalFxNames, 5)) studio_.editVocal(t, "Change Vocal Effects", [&](VocalData& d) { d.vocal_fx_preset = kVocalFxNames[fx_idx]; });
+    slider(t, "Close to the mic", v.mic_proximity);
+    slider(t, "Mic air", v.mic_air);
+    slider(t, "De-esser", v.mic_de_ess);
+    slider(t, "Mouth noise", v.mic_mouth_noise);
+}
+
+void VocalEditorView::ensembleSettings(melovio::state::Track& t) {
+    auto& v = t.vocal;
+    const auto semitones = [&](int& value) {
+        knob(t, "Harmony", value, [](int& n) { return ImGui::SliderInt("Semitones", &n, -12, 12, n == 0 ? "Off" : "%+d", ImGuiSliderFlags_AlwaysClamp); });
+    };
+    knob(t, "Doubles", v.ensemble_doubles, [](int& n) { return ImGui::SliderInt("Doubles", &n, 0, 2, "%d", ImGuiSliderFlags_AlwaysClamp); });
+    ImGui::TextDisabled("Harmony");
+    semitones(v.ensemble_harmony_semitones);
+    if (v.ensemble_harmony_semitones != 0) {
+        slider(t, "Loudness", v.ensemble_harmony_gain, 0.0f, 1.0f);
+        slider(t, "Pan", v.ensemble_harmony_pan, -1.0f, 1.0f);
+    }
+    if (v.vocal_generation != 3) return;
+    int remove = -1;
+    for (std::size_t i = 0u; i < v.more_harmonies.size(); ++i) {
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::TextDisabled("Harmony %zu", i + 2u);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Remove")) remove = static_cast<int>(i);
+        semitones(v.more_harmonies[i].semitones);
+        slider(t, "Loudness", v.more_harmonies[i].gain, 0.0f, 1.0f);
+        slider(t, "Pan", v.more_harmonies[i].pan, -1.0f, 1.0f);
+        ImGui::PopID();
+    }
+    if (remove >= 0) studio_.editVocal(t, "Remove Harmony", [&](VocalData& d) { d.more_harmonies.erase(d.more_harmonies.begin() + remove); });
+    if (ImGui::Button("Add harmony")) studio_.editVocal(t, "Add Harmony", [](VocalData& d) { d.more_harmonies.push_back({}); });
+}
+
+/// Settings of Wauvio's voice that have no control of their own, chosen by name.
+void VocalEditorView::styleFields(melovio::state::Track& t, std::vector<std::pair<std::string, float>>& fields, const char* id) {
+    static const std::vector<std::string> kNames = {
+        "brightness", "breathiness", "tension", "softness", "power", "resonance", "femininity", "vibrato_depth", "vibrato_rate", "vibrato_delay",
+        "vibrato_fade", "portamento", "pitch_response", "overshoot", "undershoot", "scoop", "exit_fall", "exit_fall_min", "drift", "micro",
+        "consonant_strength", "consonant_duration", "vowel_clarity", "legato", "attack_sharpness", "release", "volume", "velocity_response",
+        "compression", "dynamic_timbre", "formant_shift", "mouth_open", "growl", "tremor", "tremor_rate", "fry", "air", "register", "reg_auto",
+        "glottal_onset", "glottal_final", "pitch_loud", "pitch_snap", "porta_interval", "bidakuon", "n_nasalize", "mumble", "transition_speed",
+        "vv_glide", "devoice_max", "mora_weighting", "grit", "vib_am", "vib_shape", "vib_accel", "coarticulation", "prevoice_initial",
+        "vc_transition", "medial_vot"};
+    int remove = -1;
+    for (std::size_t i = 0u; i < fields.size(); ++i) {
+        ImGui::PushID(static_cast<int>(i));
+        const std::string label = fields[i].first;
+        knob(t, "Style", fields[i].second, [&](float& v) { return ImGui::DragFloat(label.c_str(), &v, 0.01f, 0.0f, 0.0f, "%.3f"); });
+        ImGui::SameLine();
+        if (ImGui::SmallButton("x")) remove = static_cast<int>(i);
+        ImGui::PopID();
+    }
+    const bool of_note = std::string(id) == "note";
+    const auto edit = [&](const char* what, auto&& change) {
+        studio_.editVocal(t, what, [&](VocalData& d) {
+            if (!of_note) { change(d.style); return; }
+            for (auto& n : d.notes) if (n.id == selected_note_id_) change(n.style);
+        });
+    };
+    if (remove >= 0) { edit("Remove Style Setting", [&](auto& f) { f.erase(f.begin() + remove); }); return; }
+    std::string add;
+    if (searchCombo("Add a setting", add, kNames)) {
+        const auto voice = wauvio::vocal::v3::Singer(melovio::format::voiceOrYune(t.vocal.voice_id)).style();
+        const float now = voice.*wauvio::vocal::v3::style_field(add);
+        edit("Add Style Setting", [&](auto& f) {
+            if (std::none_of(f.begin(), f.end(), [&](const auto& x) { return x.first == add; })) f.push_back({add, now});
+        });
+    }
+}
+
+void VocalEditorView::noteSettings(melovio::state::Track& t) {
+    const auto at = std::find_if(t.vocal.notes.begin(), t.vocal.notes.end(), [&](const auto& n) { return n.id == selected_note_id_; });
+    if (at == t.vocal.notes.end()) {
+        ImGui::TextDisabled("Click a note to change how it is sung.");
         return;
     }
+    ImGui::PushID("note");
+    auto& n = *at;
+    const bool v3 = t.vocal.vocal_generation == 3;
+    const auto edit = [&](const char* what, auto&& change) {
+        studio_.editVocal(t, what, [&](VocalData& d) { for (auto& x : d.notes) if (x.id == selected_note_id_) change(x); });
+    };
+    slider(t, "Velocity", n.velocity, 0.05f, 1.0f);
 
-    int gen_idx = std::clamp(track.vocal.vocal_generation, 1, 4) - 1;
-    if (ImGui::Combo("Generation", &gen_idx, kGenNames, 4)) {
-        auto before = track.vocal;
-        auto after = track.vocal;
-        after.vocal_generation = gen_idx + 1;
-        after.persona_name = "Normal";
-        if (after.vocal_generation == 1) {
-            after.voice_id = "yune";
-            after.external_voicebank_path.clear();
-        } else if (after.vocal_generation == 2) {
-            const auto v2b = availableV2VoiceIds();
-            const bool found = std::find(v2b.begin(), v2b.end(), after.voice_id) != v2b.end();
-            if (!found) after.voice_id = v2b.empty() ? "yune" : v2b.front();
-            if (melovio::format::isWvbPath(after.external_voicebank_path)) after.external_voicebank_path.clear();
-        } else if (after.vocal_generation == 3) {
-            const auto v3b = melovio::format::availableV3VoiceIds();
-            const bool found = std::find(v3b.begin(), v3b.end(), after.voice_id) != v3b.end();
-            if (!found) after.voice_id = v3b.empty() ? "yune" : v3b.front();
-            if (melovio::format::isWvbPath(after.external_voicebank_path)) after.external_voicebank_path.clear();
-        } else {
-            bool found = false;
-            for (const char* vid : kV4Voices) {
-                if (after.voice_id == vid) { found = true; break; }
-            }
-            if (!found) after.voice_id = "yune";
-        }
-        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-            project_, track.id, std::move(before), std::move(after), "Switch Yune Generation"));
-    }
-
-    const int gen = std::clamp(track.vocal.vocal_generation, 1, 4);
-
-    if (gen == 1) {
-        ImGui::TextDisabled("Voice: Classic Yune V1 (Single Formant Voice)");
-    } else if (gen == 2) {
-        const auto v2_ids = availableV2VoiceIds();
-        if (ImGui::BeginCombo("Voicebank (V2)", track.vocal.voice_id.c_str())) {
-            for (const auto& vid : v2_ids) {
-                const bool sel = (track.vocal.voice_id == vid && track.vocal.external_voicebank_path.empty());
-                if (ImGui::Selectable(vid.c_str(), sel)) {
-                    auto before = track.vocal;
-                    auto after = track.vocal;
-                    after.voice_id = vid;
-                    after.external_voicebank_path.clear();
-                    undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-                        project_, track.id, std::move(before), std::move(after), "Switch V2 Voice"));
-                }
-            }
-            ImGui::EndCombo();
-        }
-    } else if (gen == 3) {
-        const auto v3_ids = melovio::format::availableV3VoiceIds();
-        if (ImGui::BeginCombo("Voicebank (V3)", track.vocal.voice_id.c_str())) {
-            for (const auto& vid : v3_ids) {
-                const bool sel = (track.vocal.voice_id == vid && track.vocal.external_voicebank_path.empty());
-                if (ImGui::Selectable(vid.c_str(), sel)) {
-                    auto before = track.vocal;
-                    auto after = track.vocal;
-                    after.voice_id = vid;
-                    after.external_voicebank_path.clear();
-                    undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-                        project_, track.id, std::move(before), std::move(after), "Switch V3 Voice"));
-                }
-            }
-            ImGui::EndCombo();
-        }
-    } else {
-        if (ImGui::BeginCombo("Yune V4 Voice (.wvb)", track.vocal.voice_id.c_str())) {
-            for (const char* vid : kV4Voices) {
-                const bool sel = (track.vocal.voice_id == vid && track.vocal.external_voicebank_path.empty());
-                if (ImGui::Selectable(vid, sel)) {
-                    auto before = track.vocal;
-                    auto after = track.vocal;
-                    after.voice_id = vid;
-                    after.external_voicebank_path.clear();
-                    undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-                        project_, track.id, std::move(before), std::move(after), "Switch V4 Voice"));
-                }
-            }
-            ImGui::EndCombo();
-        }
-        const std::string resolved_wvb =
-            melovio::format::resolveV4VoicebankPath(track.vocal.voice_id, track.vocal.external_voicebank_path);
-        if (!resolved_wvb.empty()) {
-            ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.62f, 1.0f), "WVB2 Ready: %s",
-                               std::filesystem::path(resolved_wvb).filename().string().c_str());
-        } else {
-            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.30f, 1.0f),
-                               "Missing %s.wvb (place in voicebanks/ or Load .wvb)",
-                               track.vocal.voice_id.c_str());
-        }
-    }
-
-    if (gen >= 2) {
-        if (ImGui::Button("Load .wvb / .mvc / .wvc...")) {
-            actions.request_load_voicebank = true;
-        }
+    /// For values where less than 0 means "as the voice does".
+    using Note = melovio::state::VocalNoteData;
+    const auto orVoice = [&](const char* label, float Note::*field, float usual, float lo, float hi, const char* format) {
+        float& value = n.*field;
+        ImGui::PushID(label);
+        bool own = value >= 0.0f;
+        if (ImGui::Checkbox("##own", &own)) edit(label, [&](Note& x) { x.*field = own ? usual : -1.0f; });
         ImGui::SameLine();
-        if (ImGui::Button("Voicebank EULA")) {
-            open_eula_modal_ = true;
-        }
-        if (!track.vocal.external_voicebank_path.empty()) {
-            ImGui::TextWrapped("Bank: %s", track.vocal.external_voicebank_path.c_str());
-            if (ImGui::SmallButton("Clear External Bank")) {
-                track.vocal.external_voicebank_path.clear();
-                ++track.vocal.content_version;
-            }
-        }
+        ImGui::BeginDisabled(value < 0.0f);
+        ImGui::SetNextItemWidth(ImGui::CalcItemWidth() - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
+        if (value < 0.0f) { float shown = 0.0f; ImGui::SliderFloat(label, &shown, 0.0f, 1.0f, "As the voice does"); }
+        else slider(t, label, value, lo, hi, format);
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    };
+    orVoice("Glide", &Note::portamento, 0.06f, 0.0f, 0.5f, "%.3f s");
+    orVoice("Vibrato", &Note::vibrato_depth, 0.32f, 0.0f, 2.0f, "%.2f semitones");
+    if (n.vibrato_depth >= 0.0f) {
+        orVoice("Vibrato speed", &Note::vibrato_rate, 5.7f, 0.5f, 12.0f, "%.1f Hz");
+        orVoice("Vibrato starts", &Note::vibrato_delay, 0.25f, 0.0f, 2.0f, "%.2f s");
+        orVoice("Vibrato fades in", &Note::vibrato_fade, 0.2f, 0.0f, 2.0f, "%.2f s");
     }
 
-    if (gen >= 2) {
-        ImGui::Separator();
-        ImGui::TextUnformatted("Expression & Persona");
-        if (ImGui::SliderFloat("Natural", &track.vocal.natural_amount, 0.0f, 1.0f)) {
-            ++track.vocal.content_version;
-        }
-        if (ImGui::Checkbox("Auto-Expression", &track.vocal.auto_expression)) {
-            ++track.vocal.content_version;
-        }
-        if (ImGui::Checkbox("Humanize", &track.vocal.humanize_on)) {
-            ++track.vocal.content_version;
-        }
+    int ornament = 0;
+    for (int i = 1; i < 9; ++i) if (n.ornament == kOrnamentNames[i]) ornament = i;
+    if (ImGui::Combo("Ornament", &ornament, kOrnamentNames, 9)) edit("Change Ornament", [&](auto& x) { x.ornament = ornament ? kOrnamentNames[ornament] : ""; });
+    if (ornament) slider(t, "Ornament depth", n.ornament_depth, 0.0f, 2.0f);
 
-        std::vector<std::string> pnames;
-        if (gen == 2) {
-            pnames = findV2Builtin(track.vocal.voice_id).personas.names();
-        } else {
-            pnames = melovio::format::findBuiltinVoiceProfile(track.vocal.voice_id).personas.names();
-        }
-        if (ImGui::BeginCombo("Persona", track.vocal.persona_name.c_str())) {
-            if (ImGui::Selectable("Normal", track.vocal.persona_name == "Normal")) {
-                track.vocal.persona_name = "Normal";
-                ++track.vocal.content_version;
-            }
-            for (const auto& pn : pnames) {
-                if (ImGui::Selectable(pn.c_str(), track.vocal.persona_name == pn)) {
-                    track.vocal.persona_name = pn;
-                    ++track.vocal.content_version;
-                }
-            }
-            ImGui::EndCombo();
-        }
-        if (track.vocal.persona_name != "Normal") {
-            if (ImGui::SliderFloat("Persona Mix", &track.vocal.persona_amount, 0.0f, 1.0f)) {
-                ++track.vocal.content_version;
-            }
-        }
+    if (v3) {
+        static constexpr std::array<const char*, 7> kPhrasing = {"", "shakuri", "breathy_onset", "glottal_catch", "fall_off", "emotional_peak", "whisper_tail"};
+        static constexpr std::array<const char*, 7> kPhrasingNames = {"As the voice does", "Shakuri", "Breathy start", "Glottal catch", "Fall off", "Emotional peak", "Whispered end"};
+        int phrasing = 0;
+        for (int i = 0; i < 7; ++i) if (n.phrasing_preset == kPhrasing[static_cast<std::size_t>(i)]) phrasing = i;
+        if (combo("Phrasing", phrasing, kPhrasingNames)) edit("Change Note Phrasing", [&](auto& x) { x.phrasing_preset = kPhrasing[static_cast<std::size_t>(phrasing)]; });
+        if (phrasing) slider(t, "Phrasing amount", n.phrasing_amount);
 
-        ImGui::Separator();
-        ImGui::TextUnformatted("Vocal FX & MicModel");
-        int fx_idx = 1;
-        for (int i = 0; i < 5; ++i) {
-            if (track.vocal.vocal_fx_preset == kVocalFxNames[i]) fx_idx = i;
-        }
-        if (ImGui::Combo("Vocal FX", &fx_idx, kVocalFxNames, 5)) {
-            track.vocal.vocal_fx_preset = kVocalFxNames[fx_idx];
-            ++track.vocal.content_version;
-        }
-        if (ImGui::SliderFloat("Proximity", &track.vocal.mic_proximity, 0.0f, 1.0f)) ++track.vocal.content_version;
-        if (ImGui::SliderFloat("Mic Air", &track.vocal.mic_air, 0.0f, 1.0f)) ++track.vocal.content_version;
-        if (ImGui::SliderFloat("De-Esser", &track.vocal.mic_de_ess, 0.0f, 1.0f)) ++track.vocal.content_version;
-        if (ImGui::SliderFloat("Mouth Noise", &track.vocal.mic_mouth_noise, 0.0f, 1.0f)) ++track.vocal.content_version;
+        static constexpr std::array<const char*, 8> kPlayed = {"Sustain", "Legato", "Staccato", "Marcato", "Accent", "Soft", "Hard", "Whisper"};
+        static constexpr std::array<int, 8> kPlayedValue = {0, 1, 2, 3, 4, 5, 6, 20};
+        int played = 0;
+        for (int i = 0; i < 8; ++i) if (n.articulation == kPlayedValue[static_cast<std::size_t>(i)]) played = i;
+        if (combo("Sung", played, kPlayed)) edit("Change Articulation", [&](auto& x) { x.articulation = kPlayedValue[static_cast<std::size_t>(played)]; });
+
+        std::string persona = n.persona;
+        if (searchCombo("Persona", persona, personas(t.vocal), "The track's")) edit("Change Note Persona", [&](auto& x) { x.persona = persona; });
+        if (!persona.empty()) slider(t, "Persona amount", n.persona_amount);
     }
-
-    if (gen >= 3) {
-        ImGui::Separator();
-        ImGui::TextUnformatted(gen == 4 ? "Ensemble (V4)" : "Ensemble (V3)");
-        if (ImGui::SliderInt("Doubles", &track.vocal.ensemble_doubles, 0, 2)) ++track.vocal.content_version;
-        if (ImGui::SliderInt("Harmony (st)", &track.vocal.ensemble_harmony_semitones, -12, 12)) ++track.vocal.content_version;
-        if (track.vocal.ensemble_harmony_semitones != 0) {
-            if (ImGui::SliderFloat("Harmony Gain", &track.vocal.ensemble_harmony_gain, 0.1f, 1.0f)) ++track.vocal.content_version;
+    if (t.vocal.vocal_generation >= 2) {
+        bool speech = n.speech_mode;
+        if (ImGui::Checkbox("Speak instead of singing", &speech)) edit("Speech", [&](auto& x) { x.speech_mode = speech; });
+        if (speech) {
+            int kind = 0;
+            for (int i = 0; i < 5; ++i) if (n.speech_kind == kSpeechKinds[i]) kind = i;
+            if (ImGui::Combo("Melody of speech", &kind, kSpeechKinds, 5)) edit("Change Speech", [&](auto& x) { x.speech_kind = kSpeechKinds[kind]; });
+            knob(t, "Accent", n.speech_accent, [](int& v) { return ImGui::SliderInt("Accent", &v, -1, 12, v < 0 ? "None" : "%d", ImGuiSliderFlags_AlwaysClamp); });
+            hint("The mora after which the pitch falls");
         }
     }
-
-    if (!track.vocal.last_diagnostics.empty()) {
-        ImGui::Separator();
-        ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.28f, 1.0f), "Diagnostics (%zu):",
-                           track.vocal.last_diagnostics.size());
-        for (const auto& d : track.vocal.last_diagnostics) {
-            ImGui::BulletText("%s", d.c_str());
-        }
+    if (!n.pitch_bend.empty() && ImGui::Button("Remove pitch curve")) edit("Remove Pitch Curve", [](auto& x) { x.pitch_bend.clear(); });
+    if (v3 && ImGui::TreeNode("More style settings for this note")) {
+        styleFields(t, n.style, "note");
+        ImGui::TreePop();
     }
-
-    renderVoicebankEulaModal("Voicebank EULA (Vocal Editor)", open_eula_modal_, cached_eula_text_);
-
-    ImGui::End();
+    ImGui::PopID();
 }
 
 } // namespace melovio::ui

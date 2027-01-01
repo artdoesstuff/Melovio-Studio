@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "watermark.hpp"
 
 namespace wauvio {
     // =============================================================================
@@ -11,42 +12,147 @@ namespace wauvio {
         /// Write a standard 16-bit PCM WAV header and samples to an open file.
         /// `channels` must be 1 (mono) or 2 (stereo).
         inline void write_wav_impl(FILE* f, const std::vector<int16_t>& pcm,
-                                    int sample_rate, int channels)
+                                    int sample_rate, int channels,
+                                    const std::vector<uint8_t>* meta_chunks = nullptr)
         {
-            if (pcm.size() > (std::numeric_limits<uint32_t>::max() - 36u) / 2u)
+            const uint32_t meta_sz = (meta_chunks != nullptr) ? static_cast<uint32_t>(meta_chunks->size()) : 0u;
+            if (pcm.size() > (std::numeric_limits<uint32_t>::max() - 36u - meta_sz) / 2u)
                 throw std::overflow_error("write_wav_impl: audio exceeds 4 GiB WAV limit");
             const uint32_t dsz   = static_cast<uint32_t>(pcm.size() * 2u);
-            const uint32_t chksz = 36u + dsz;
+            const uint32_t chksz = 36u + dsz + meta_sz;
             const uint16_t ch    = static_cast<uint16_t>(channels);
             const uint16_t ba    = static_cast<uint16_t>(ch * 2u);   // block align
             const uint32_t abps  = static_cast<uint32_t>(sample_rate) * ba;
 
-            auto w4 = [&](uint32_t v){ std::fwrite(&v, 4, 1, f); };
-            auto w2 = [&](uint16_t v){ std::fwrite(&v, 2, 1, f); };
-            auto ws = [&](const char* s, size_t n){ std::fwrite(s, 1, n, f); };
+            bool ok = true;
+            auto ws = [&](const void* p, size_t n){ ok = ok && std::fwrite(p, 1, n, f) == n; };
+            auto w4 = [&](uint32_t v){ ws(&v, 4); };
+            auto w2 = [&](uint16_t v){ ws(&v, 2); };
 
             ws("RIFF", 4);  w4(chksz);  ws("WAVE", 4);
             ws("fmt ",  4);  w4(16u);   w2(1u);  w2(ch);
             w4(static_cast<uint32_t>(sample_rate));  w4(abps);  w2(ba);  w2(16u);
             ws("data",  4);  w4(dsz);
-            if (std::fwrite(pcm.data(), 2, pcm.size(), f) != pcm.size())
-                throw std::runtime_error("write_wav_impl: short write to WAV file");
+            ws(pcm.data(), pcm.size() * 2u);
+            if (meta_chunks != nullptr && !meta_chunks->empty()) ws(meta_chunks->data(), meta_chunks->size());
+            if (!ok) throw std::runtime_error("write_wav_impl: short write to WAV file");
         }
+
+        /// Output file that closes itself. Call finish() after the last write: it reports data that
+        /// could not be flushed to disk, which a plain fclose() would hide.
+        class OutputFile {
+        public:
+            OutputFile(const std::string& path, const char* who) : who_(who), path_(path) {
+#ifdef WAUVIO_WINDOWS
+                if (fopen_s(&f_, path.c_str(), "wb") != 0) f_ = nullptr;
+#else
+                f_ = std::fopen(path.c_str(), "wb");
+#endif
+                if (!f_) throw std::runtime_error(who_ + ": cannot open " + path_);
+            }
+            ~OutputFile() { if (f_) std::fclose(f_); }
+            OutputFile(const OutputFile&) = delete;
+            OutputFile& operator=(const OutputFile&) = delete;
+
+            FILE* get() const noexcept { return f_; }
+            void finish() {
+                FILE* f = f_;
+                f_ = nullptr;
+                const bool ok = std::ferror(f) == 0;
+                if (std::fclose(f) != 0 || !ok) throw std::runtime_error(who_ + ": could not write " + path_);
+            }
+
+        private:
+            std::string who_, path_;
+            FILE*       f_ = nullptr;
+        };
+
+        inline void save_pcm16(const std::vector<int16_t>& pcm, const std::string& path, int sample_rate,
+                               int channels, const std::vector<uint8_t>& meta_chunks, const char* who)
+        {
+            OutputFile f(path, who);
+            write_wav_impl(f.get(), pcm, sample_rate, channels, meta_chunks.empty() ? nullptr : &meta_chunks);
+            f.finish();
+        }
+
+        inline std::vector<wauvio::watermark::SingerInfo> to_watermark_singers(
+            const std::vector<SingerTag>& tags)
+        {
+            std::vector<wauvio::watermark::SingerInfo> out;
+            out.reserve(tags.size());
+            for (const auto& t : tags) {
+                if (t.id.empty() || t.gen == 1u) continue;
+                wauvio::watermark::SingerInfo s;
+                s.id       = t.id;
+                s.gen      = t.gen;
+                s.official = t.official || wauvio::watermark::is_official_singer(t.id);
+                out.push_back(std::move(s));
+            }
+            return out;
+        }
+
+        inline wauvio::watermark::EmbedConfig make_default_embed_cfg(
+            uint8_t provenance_flags,
+            uint8_t sub_flags = SUB_NONE,
+            const std::vector<SingerTag>& singers = {})
+        {
+            const auto& g = global_config();
+            wauvio::watermark::EmbedConfig ecfg{};
+            ecfg.origin    = wauvio::watermark::origin_from_flags(provenance_flags);
+            ecfg.sub_flags = sub_flags;
+            ecfg.singers   = to_watermark_singers(singers);
+            if (ecfg.sub_flags != wauvio::watermark::kSubNone || !ecfg.singers.empty()) {
+                ecfg.payload = wauvio::watermark::pack_extended_payload(
+                    wauvio::watermark::kDefaultEngineVersion, ecfg.sub_flags, ecfg.singers,
+                    g.watermark_creator_id);
+            } else {
+                ecfg.payload = wauvio::watermark::pack_payload(
+                    wauvio::watermark::kDefaultEngineVersion, g.watermark_creator_id);
+            }
+            if (g.watermark_use_custom_key) {
+                ecfg.key = wauvio::watermark::Key::from_uint64(g.watermark_key64);
+            }
+            return ecfg;
+        }
+
+        inline wauvio::watermark::MetadataConfig make_default_meta_cfg(
+            const wauvio::watermark::EmbedConfig& ecfg, int sample_rate, bool dsp_embedded)
+        {
+            wauvio::watermark::MetadataConfig mcfg{};
+            mcfg.payload        = ecfg.payload;
+            mcfg.engine_version = ecfg.engine_version;
+            mcfg.key            = ecfg.key;
+            mcfg.sample_rate    = static_cast<uint32_t>(sample_rate);
+            mcfg.dsp_embedded   = dsp_embedded;
+            mcfg.origin         = ecfg.origin;
+            mcfg.sub_flags      = ecfg.sub_flags;
+            mcfg.singers        = ecfg.singers;
+            return mcfg;
+        }
+    }
+
+    /// Save a mono buffer as a 16-bit PCM WAV file with explicit subsystem & singer provenance tags.
+    inline void save_wav_tagged(const Buffer& buf, const std::string& path,
+                                uint8_t sub_flags, const std::vector<SingerTag>& singers = {},
+                                int sample_rate = 0)
+    {
+        if (sample_rate <= 0) sample_rate = global_config().sample_rate;
+        Buffer work = buf;
+        std::vector<uint8_t> meta_chunks;
+        const bool mandatory_vocal = ((sub_flags & SUB_VOCAL) != 0u) || !singers.empty();
+        if (mandatory_vocal || global_config().watermark_enabled) {
+            const auto ecfg = detail::make_default_embed_cfg(PROVENANCE_USER, sub_flags, singers);
+            const bool embedded = wauvio::watermark::embed_interleaved(
+                work.data(), work.size(), static_cast<uint32_t>(sample_rate), 1u, ecfg);
+            const auto mcfg = detail::make_default_meta_cfg(ecfg, sample_rate, embedded);
+            meta_chunks = wauvio::watermark::build_wav_metadata_chunks(mcfg);
+        }
+        detail::save_pcm16(to_pcm16(work), path, sample_rate, 1, meta_chunks, "save_wav");
     }
 
     /// Save a mono buffer as a 16-bit PCM WAV file.
     inline void save_wav(const Buffer& buf, const std::string& path, int sample_rate = 0) {
-        if (sample_rate <= 0) sample_rate = global_config().sample_rate;
-        const auto pcm = to_pcm16(buf);
-        FILE* f = nullptr;
-#ifdef WAUVIO_WINDOWS
-        fopen_s(&f, path.c_str(), "wb");
-#else
-        f = std::fopen(path.c_str(), "wb");
-#endif
-        if (!f) throw std::runtime_error("save_wav: cannot open " + path);
-        detail::write_wav_impl(f, pcm, sample_rate, 1);
-        std::fclose(f);
+        save_wav_tagged(buf, path, SUB_NONE, {}, sample_rate);
     }
 
     /// Save a stereo buffer as an interleaved L/R 16-bit PCM WAV file.
@@ -54,16 +160,19 @@ namespace wauvio {
                                  int sample_rate = 0)
     {
         if (sample_rate <= 0) sample_rate = global_config().sample_rate;
-        const auto pcm = to_pcm16(buf.interleave());
-        FILE* f = nullptr;
-#ifdef WAUVIO_WINDOWS
-        fopen_s(&f, path.c_str(), "wb");
-#else
-        f = std::fopen(path.c_str(), "wb");
-#endif
-        if (!f) throw std::runtime_error("save_wav_stereo: cannot open " + path);
-        detail::write_wav_impl(f, pcm, sample_rate, 2);
-        std::fclose(f);
+        Buffer il = buf.interleave();
+        std::vector<uint8_t> meta_chunks;
+        const bool mandatory_vocal = ((buf.sub_flags & SUB_VOCAL) != 0u) || !buf.singers.empty();
+        if (mandatory_vocal || global_config().watermark_enabled) {
+            const auto ecfg = detail::make_default_embed_cfg(buf.provenance, buf.sub_flags, buf.singers);
+            const bool embedded = buf.watermarked
+                ? true
+                : wauvio::watermark::embed_interleaved(
+                      il.data(), buf.size(), static_cast<uint32_t>(sample_rate), 2u, ecfg);
+            const auto mcfg = detail::make_default_meta_cfg(ecfg, sample_rate, embedded);
+            meta_chunks = wauvio::watermark::build_wav_metadata_chunks(mcfg);
+        }
+        detail::save_pcm16(to_pcm16(il), path, sample_rate, 2, meta_chunks, "save_wav_stereo");
     }
 
     // =============================================================================
@@ -147,8 +256,9 @@ namespace wauvio {
                 const size_t frames = static_cast<size_t>(
                     std::max(0.0, seconds) * sample_rate_);
                 const size_t target = frames * static_cast<size_t>(std::max(1, channels_));
-                position_.store(std::min(target, pcm_.size()), std::memory_order_relaxed);
-                seek_pending_.store(true, std::memory_order_release);
+                const size_t clamped = std::min(target, pcm_.size());
+                position_.store(clamped, std::memory_order_relaxed);
+                seek_target_.store(clamped, std::memory_order_release);
             }
 
             // ---- Worker entry point ----
@@ -175,7 +285,14 @@ namespace wauvio {
             std::atomic<bool>   playing_;
             std::atomic<float>  volume_;
             std::atomic<size_t> position_{0};       ///< Current read position (in PCM samples)
-            std::atomic<bool>   seek_pending_{false}; ///< Worker re-reads position_ when true
+            static constexpr size_t NO_SEEK = static_cast<size_t>(-1);
+            std::atomic<size_t> seek_target_{NO_SEEK}; ///< Set by seek(), taken by the worker between chunks
+
+            // Kept apart from position_, which the worker overwrites after every chunk.
+            void take_seek(size_t& pos) noexcept {
+                const size_t target = seek_target_.exchange(NO_SEEK, std::memory_order_acq_rel);
+                if (target != NO_SEEK) pos = target;
+            }
 
             // Pause mechanism
             std::mutex              pause_mtx_;
@@ -209,21 +326,51 @@ namespace wauvio {
 
             static constexpr size_t CHUNK_FRAMES = 4096; // frames per write
 
+            /// Blocks SIGPIPE on this thread only, and discards one that arrived in the meantime.
+            struct SigpipeGuard {
+                sigset_t pipe_set{}, old_set{};
+                bool     was_pending = false;
+                SigpipeGuard() {
+                    sigemptyset(&pipe_set);
+                    sigaddset(&pipe_set, SIGPIPE);
+                    sigset_t pending;
+                    sigpending(&pending);
+                    was_pending = sigismember(&pending, SIGPIPE) == 1;
+                    pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set);
+                }
+                ~SigpipeGuard() {
+                    sigset_t pending;
+                    sigpending(&pending);
+                    if (!was_pending && sigismember(&pending, SIGPIPE) == 1) {
+                        int sig = 0;
+                        sigwait(&pipe_set, &sig);
+                    }
+                    pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
+                }
+                SigpipeGuard(const SigpipeGuard&) = delete;
+                SigpipeGuard& operator=(const SigpipeGuard&) = delete;
+            };
+
             void run_linux() {
                 const std::string sr  = std::to_string(sample_rate_);
                 const std::string ach = std::to_string(channels_);
+                const std::string raw = "-f s16le -ar " + sr + " -ac " + ach;
+                // Try each output with a moment of silence first. Chaining the real players with ||
+                // would let a failing one swallow the start of the audio on the shared stdin.
+                const std::string probe =
+                    "ffmpeg -hide_banner -loglevel quiet -f lavfi -i anullsrc -t 0.01 ";
                 const std::string cmd =
-                    "ffmpeg -hide_banner -loglevel error "
-                    "-f s16le -ar " + sr + " -ac " + ach + " -i pipe:0 "
-                    "-f alsa default 2>/dev/null || "
-                    "ffmpeg -hide_banner -loglevel error "
-                    "-f s16le -ar " + sr + " -ac " + ach + " -i pipe:0 "
-                    "-f pulse default 2>/dev/null || "
-                    "ffplay -hide_banner -loglevel error "
-                    "-f s16le -ar " + sr + " -ac " + ach + " -";
+                    "if " + probe + "-f alsa default </dev/null >/dev/null 2>&1; then "
+                    "exec ffmpeg -hide_banner -loglevel error " + raw + " -i pipe:0 -f alsa default 2>/dev/null; "
+                    "elif " + probe + "-f pulse default </dev/null >/dev/null 2>&1; then "
+                    "exec ffmpeg -hide_banner -loglevel error " + raw + " -i pipe:0 -f pulse default 2>/dev/null; "
+                    "else exec ffplay -hide_banner -loglevel error -nodisp -autoexit " + raw + " -; fi";
 
                 FILE* pipe = popen(cmd.c_str(), "w");
                 if (!pipe) { playing_.store(false, std::memory_order_release); return; }
+
+                // A player that exits early must end this stream, not the whole program.
+                const SigpipeGuard sigpipe;
 
                 const size_t chunk_samples = CHUNK_FRAMES * static_cast<size_t>(channels_);
                 std::vector<int16_t> chunk(chunk_samples);
@@ -240,10 +387,7 @@ namespace wauvio {
                     }
 
                     // Honour seek
-                    if (seek_pending_.load(std::memory_order_acquire)) {
-                        pos = position_.load(std::memory_order_relaxed);
-                        seek_pending_.store(false, std::memory_order_release);
-                    }
+                    take_seek(pos);
 
                     const size_t remaining = pcm_.size() - pos;
                     const size_t n         = remaining < chunk_samples ? remaining : chunk_samples;
@@ -313,10 +457,7 @@ namespace wauvio {
                     }
 
                     // Honour seek
-                    if (seek_pending_.load(std::memory_order_acquire)) {
-                        pos = position_.load(std::memory_order_relaxed);
-                        seek_pending_.store(false, std::memory_order_release);
-                    }
+                    take_seek(pos);
 
                     WAVEHDR& hdr = hdrs[slot];
 
@@ -511,7 +652,13 @@ namespace wauvio {
     /// Returns immediately; audio runs on a background thread.
     inline PlaybackHandle play_async(const Buffer& buf, int sample_rate = 0) {
         if (sample_rate <= 0) sample_rate = global_config().sample_rate;
-        auto pcm = to_pcm16(buf);
+        Buffer work = buf;
+        if (global_config().watermark_enabled) {
+            const auto ecfg = detail::make_default_embed_cfg(PROVENANCE_USER);
+            wauvio::watermark::embed_interleaved(
+                work.data(), work.size(), static_cast<uint32_t>(sample_rate), 1u, ecfg);
+        }
+        auto pcm = to_pcm16(work);
         auto inst = detail::PlaybackRuntime::instance().launch(
                 std::move(pcm), sample_rate, 1);
         return PlaybackHandle(std::move(inst));
@@ -522,6 +669,12 @@ namespace wauvio {
     inline PlaybackHandle play_async(const StereoBuffer& buf, int sample_rate = 0) {
         if (sample_rate <= 0) sample_rate = global_config().sample_rate;
         Buffer il  = buf.interleave();
+        const bool mandatory_vocal = ((buf.sub_flags & SUB_VOCAL) != 0u) || !buf.singers.empty();
+        if (!buf.watermarked && (mandatory_vocal || global_config().watermark_enabled)) {
+            const auto ecfg = detail::make_default_embed_cfg(buf.provenance, buf.sub_flags, buf.singers);
+            wauvio::watermark::embed_interleaved(
+                il.data(), buf.size(), static_cast<uint32_t>(sample_rate), 2u, ecfg);
+        }
         auto pcm   = to_pcm16(il);
         auto inst  = detail::PlaybackRuntime::instance().launch(
                 std::move(pcm), sample_rate, 2);

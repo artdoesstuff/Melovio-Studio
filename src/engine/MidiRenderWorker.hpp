@@ -19,9 +19,10 @@ struct MidiRenderResult {
     std::uint64_t content_version = 0;
     std::shared_ptr<melovio::state::AudioAsset> asset;
     std::string error;
+    std::string warning;   ///< e.g. a missing SoundFont that a piano plays for
 };
 
-/// Asynchronous background renderer for MIDI tracks using Wauvio's 442 modeled instruments & .sf2 SoundFonts.
+/// Renders MIDI tracks in the background. See InstrumentFactory for what they can play with.
 class MidiRenderWorker {
 public:
     MidiRenderWorker();
@@ -58,7 +59,7 @@ private:
     std::unordered_map<std::uint64_t, std::uint64_t> latest_version_;
     std::unordered_map<std::uint64_t, bool> track_busy_;
     std::vector<MidiRenderResult> completed_;
-    std::thread worker_;
+    std::vector<std::thread> workers_;
 };
 
 } // namespace melovio::engine

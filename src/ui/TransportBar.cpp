@@ -3,6 +3,7 @@
 #include "../engine/Transport.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cmath>
@@ -49,18 +50,19 @@ void drawStereoBarMeter(float norm_l, float norm_r, bool clip, float width, floa
 }
 } // namespace
 
-TransportBar::TransportBar(melovio::state::Project& project, melovio::engine::EngineBridge& engine)
-    : project_(project), engine_(engine) {
-    engine_.setMasterGain(master_gain_);
+TransportBar::TransportBar(melovio::app::Studio& studio)
+    : studio_(studio), project_(studio.project), engine_(studio.engine) {
     engine_.setMetronomeEnabled(metronome_enabled_);
     engine_.setMetronomeGain(metronome_gain_);
 }
 
-void TransportBar::render(bool& open_audio_settings) {
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
-    if (!ImGui::Begin("Transport", nullptr, flags)) {
+bool TransportBar::render() {
+    bool open_audio_settings = false;
+    constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings;
+    const float height = ImGui::GetFrameHeight() + ImGui::GetStyle().WindowPadding.y * 2.0f;
+    if (!ImGui::BeginViewportSideBar("##Transport", ImGui::GetMainViewport(), ImGuiDir_Up, height, flags)) {
         ImGui::End();
-        return;
+        return false;
     }
 
     const auto& tel = engine_.telemetry();
@@ -72,13 +74,6 @@ void TransportBar::render(bool& open_audio_settings) {
     const std::int32_t sig_den = tel.time_sig_den.load(std::memory_order_relaxed);
     const std::uint64_t loop_end = tel.loop_end_samples.load(std::memory_order_relaxed);
     loop_enabled_ = tel.loop_enabled.load(std::memory_order_relaxed);
-
-    // Keep UI controls in sync when BPM/time-signature change via .mvp/.mid load
-    bpm_ = static_cast<float>(cur_bpm);
-    time_sig_num_ = sig_num;
-    for (int i = 0; i < 4; ++i) {
-        if (kDenValues[i] == sig_den) time_sig_den_idx_ = i;
-    }
 
     // ---- Transport Pill Buttons ----
     if (ImGui::Button("|<")) engine_.returnToZero();
@@ -132,7 +127,7 @@ void TransportBar::render(bool& open_audio_settings) {
     ImGui::SameLine(0.0f, 14.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.045f, 0.052f, 0.068f, 1.0f));
     ImGui::BeginChild("##LCD", ImVec2(195.0f, 26.0f), true, ImGuiWindowFlags_NoScrollbar);
-    ImGui::SetCursorPosY(3.0f);
+    ImGui::SetCursorPosY((ImGui::GetWindowHeight() - ImGui::GetFontSize()) * 0.5f);
     ImGui::TextColored(ImVec4(0.36f, 0.92f, 0.84f, 1.0f), " %s", bbt.c_str());
     ImGui::SameLine(0.0f, 10.0f);
     ImGui::TextColored(ImVec4(0.76f, 0.82f, 0.92f, 1.0f), "%s", tc.c_str());
@@ -142,26 +137,24 @@ void TransportBar::render(bool& open_audio_settings) {
     // ---- BPM & Time Signature ----
     ImGui::SameLine(0.0f, 14.0f);
     ImGui::SetNextItemWidth(74.0f);
-    if (ImGui::DragFloat("BPM", &bpm_, 0.25f, 20.0f, 360.0f, "%.2f")) {
-        project_.bpm = static_cast<double>(bpm_);
-        engine_.setBpm(project_.bpm);
+    float shown_bpm = static_cast<float>(project_.bpm);
+    if (ImGui::DragFloat("BPM", &shown_bpm, 0.25f, 20.0f, 360.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+        project_.bpm = static_cast<double>(shown_bpm);
         project_.markDirty();
     }
 
     ImGui::SameLine(0.0f, 10.0f);
     ImGui::SetNextItemWidth(40.0f);
-    if (ImGui::DragInt("##SigNum", &time_sig_num_, 0.1f, 1, 16)) {
-        project_.time_sig_num = time_sig_num_;
-        engine_.setTimeSignature(time_sig_num_, kDenValues[time_sig_den_idx_]);
-        project_.markDirty();
-    }
+    if (ImGui::DragInt("##SigNum", &project_.time_sig_num, 0.1f, 1, 16, "%d", ImGuiSliderFlags_AlwaysClamp)) project_.markDirty();
     ImGui::SameLine(0.0f, 2.0f);
+    ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("/");
     ImGui::SameLine(0.0f, 2.0f);
-    ImGui::SetNextItemWidth(44.0f);
-    if (ImGui::Combo("##SigDen", &time_sig_den_idx_, kDenLabels, 4)) {
-        project_.time_sig_den = kDenValues[time_sig_den_idx_];
-        engine_.setTimeSignature(time_sig_num_, kDenValues[time_sig_den_idx_]);
+    ImGui::SetNextItemWidth(48.0f);
+    int den = 1;
+    for (int i = 0; i < 4; ++i) if (kDenValues[i] == project_.time_sig_den) den = i;
+    if (ImGui::Combo("##SigDen", &den, kDenLabels, 4)) {
+        project_.time_sig_den = kDenValues[den];
         project_.markDirty();
     }
 
@@ -173,7 +166,7 @@ void TransportBar::render(bool& open_audio_settings) {
     if (ImGui::SliderFloat("##ClickVol", &metronome_gain_, 0.0f, 1.2f, "%.2f")) engine_.setMetronomeGain(metronome_gain_);
 
     ImGui::SameLine(0.0f, 10.0f);
-    if (ImGui::Checkbox("Sine", &test_tone_enabled_)) engine_.setTestToneEnabled(test_tone_enabled_);
+    if (ImGui::Checkbox("Test tone", &test_tone_enabled_)) engine_.setTestToneEnabled(test_tone_enabled_);
 
     // ---- Stereo dB Meter + CPU + Audio Settings ----
     ImGui::SameLine(0.0f, 14.0f);
@@ -185,12 +178,14 @@ void TransportBar::render(bool& open_audio_settings) {
     if (clip && ImGui::IsItemClicked()) engine_.resetClipFlags();
 
     ImGui::SameLine(0.0f, 10.0f);
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%.1f%% | %u Hz", tel.cpu_load_pct.load(std::memory_order_relaxed), sr);
 
     ImGui::SameLine(0.0f, 10.0f);
     if (ImGui::Button("Audio...")) open_audio_settings = true;
 
     ImGui::End();
+    return open_audio_settings;
 }
 
 } // namespace melovio::ui
