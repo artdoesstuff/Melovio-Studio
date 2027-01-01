@@ -66,6 +66,12 @@ inline const FileFilters scene{{"Wauvio Scene", "wscene"}};
 inline const FileFilters score{{"Wauvio Score", "wscore"}};
 inline const FileFilters chords{{"Wauvio Chords and Motifs", "wcp"}};
 inline const FileFilters masl{{"MASL Animation", "masl"}};
+inline const FileFilters masl_all{{"MASL Suite", "masl;mssl;msobj;msscene;msvsm"}, {"MASL Animation", "masl"}, {"MSSL Shader", "mssl"}, {"3D SDF Object", "msobj"}, {"3D SDF Scene", "msscene"}, {"Visual Node Graph", "msvsm"}};
+inline const FileFilters mssl{{"MSSL Shader", "mssl"}};
+inline const FileFilters msobj{{"3D SDF Object", "msobj"}};
+inline const FileFilters msscene{{"3D SDF Scene", "msscene"}};
+inline const FileFilters msvsm{{"Visual Node Graph", "msvsm"}};
+inline const FileFilters mp4{{"MP4 Video", "mp4"}};
 } // namespace files
 
 } // namespace melovio::app

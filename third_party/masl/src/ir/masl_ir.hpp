@@ -265,6 +265,15 @@ struct FramePacket {
     uint32_t          path_seg_capacity;
     const char* const* custom_shaders;
     uint32_t           custom_shader_count;
+
+    // MASL 1.0: live audio envelopes & optional per-DrawCmd 1-based source line map
+    float             audio_level;
+    float             audio_bass;
+    float             audio_mid;
+    float             audio_high;
+    float             audio_beat;
+    const uint32_t*   command_lines;
+    uint32_t          command_line_count;
 };
 
 } // namespace masl

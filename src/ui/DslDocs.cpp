@@ -94,7 +94,7 @@ const std::vector<DocSection>& wauvioScoreSections() {
 
 const std::vector<DocSection>& maslSections() {
     static const std::vector<DocSection> kSections = {
-        {"1. Canvas, BPM & Top-Level", "MASL v0.7.1 scripts compile deterministically to bytecode and render via OpenGL 3.3 SDF.", {
+        {"1. Canvas, BPM & Top-Level", "MASL v1.0 scripts compile deterministically to bytecode and render via OpenGL 3.3 SDF.", {
             {"Script header", "Define canvas size, frame rate, tempo clock, palette, assets, and fonts.",
              "canvas 1920x1080 @ 60fps\nbpm 128\n\npalette {\n  bg:     #0B0D14\n  accent: #48E8D2\n  ink:    #F2F5FA\n}\n\nassets {\n  logo: \"logo.png\"\n}"},
             {"Template variables", "Top-level var values can be overridden by hosts via masl_set_var().",
@@ -160,6 +160,72 @@ const std::vector<DocSection>& maslSections() {
     return kSections;
 }
 
+const std::vector<DocSection>& msslSections() {
+    static const std::vector<DocSection> kSections = {
+        {"1. Shader Structure (.mssl)", "Plain-text MASL-style shader language that transpiles cleanly to GLSL 330 for shader_rect() and post { shader(...) }.", {
+            {"Draw shader template", "Shares MASL syntax: // comments, let, #RRGGBB, key: value, and { } blocks. Named params map automatically to p0..p15 / c0..c7 / tex0..tex3.",
+             "shader \"neon_waves\" (draw) {\n  param speed: 1.8\n  param density: 12.0\n  color glow: #38D9C8\n  color deep: #131418\n\n  pixel {\n    let wave = sin(uv.x * density + time * speed) * 0.5 + 0.5\n    out mix(deep, glow, wave)\n  }\n}"},
+            {"Post-FX shader template", "Use (post) mode to process the current layer or whole shot using sample(uv).",
+             "shader \"chroma_pulse\" (post) {\n  param shift: 0.006\n  pixel {\n    let r = sample(uv + vec2(shift * bass, 0.0)).r\n    let g = sample(uv).g\n    let b = sample(uv - vec2(shift * bass, 0.0)).b\n    out vec4(r, g, b, sample(uv).a)\n  }\n}"},
+        }},
+        {"2. Built-in Uniforms & Audio Sync", "Automatically injected by the .mssl transpiler.", {
+            {"Coordinates & time", "uv (0..1), pos (pixel coords), resolution (vec2), time / global_time, frame.",
+             "let p = (pos - resolution * 0.5) / resolution.y\nlet d = length(p) - (0.3 + beat * 0.08)"},
+            {"Audio-reactive values", "audio_level, bass, mid, high, and beat envelope bindings from MASL/Melovio.",
+             "let pulse = 0.5 + 0.5 * clamp(bass, 0.0, 1.0)"},
+        }},
+        {"3. Helper Functions & Palette", "MASL-compatible math, color, and 2D SDF helpers.", {
+            {"Colors & SDF helpers", "rgb(), rgba(), hsv(), with_alpha(), sdf_circle(), sdf_box(), sdf_ring(), ease(), noise(), fbm().",
+             "let ring = sdf_ring(uv - vec2(0.5, 0.5), r: 0.25, width: 0.02)\nlet col = with_alpha(#9678FF, smoothstep(0.02, 0.0, ring))"},
+        }},
+    };
+    return kSections;
+}
+
+const std::vector<DocSection>& msObj3DSections() {
+    static const std::vector<DocSection> kSections = {
+        {"1. Procedural 3D Objects (.msobj)", "Plain-text MASL-style 3D SDF objects. No FBX or .blend meshes — built from primitives, transforms, and CSG booleans.", {
+            {"Object & material block", "Define reusable objects with material presets (pbr, toon, emissive, glass, matte, metal).",
+             "object \"crystal_totem\" {\n  material accent { color: #9678FF, style: toon, glow: 0.45 }\n\n  smooth_union(k: 0.18) {\n    box(size: (0.8, 1.2, 0.8), round: 0.12)\n    translate(0.0, 0.85, 0.0) {\n      sphere(r: 0.45)\n    }\n  }\n}"},
+        }},
+        {"2. Primitives & Booleans", "Exact and smooth SDF operations inspired by MASL block syntax.", {
+            {"Primitives", "box, rounded_box, sphere, cylinder, torus, cone, capsule, plane, ellipsoid, octahedron, extrude, revolve.",
+             "torus(major: 1.0, minor: 0.22)\ncapsule(h: 1.2, r: 0.25)"},
+            {"CSG & domain ops", "union, smooth_union, subtract, smooth_subtract, intersect, repeat, mirror, twist, bend, displace.",
+             "subtract {\n  sphere(r: 0.9)\n  box(size: (0.7, 0.7, 1.6))\n}\nrotate(0, time * 45, 0) {\n  octahedron(r: 0.6)\n}"},
+        }},
+    };
+    return kSections;
+}
+
+const std::vector<DocSection>& msScene3DSections() {
+    static const std::vector<DocSection> kSections = {
+        {"1. 3D SDF Scenes (.msscene)", "Compose .msobj objects, camera3d, lights, sky, and fog using MASL-style syntax.", {
+            {"Scene template", "Import .msobj modules and place animated instances driven by time, beat, or keyframes().",
+             "import \"crystal_totem.msobj\"\n\nscene \"stage_01\" {\n  sky { top: #0B0C0F, bottom: #1A1C22 }\n  fog { color: #131418, density: 0.06 }\n\n  camera3d main { pos: (0, 1.6, 4.5), target: (0, 0.4, 0), fov: 50 }\n  light key { kind: directional, dir: (-0.5, 0.8, 0.4), color: #ECEFF5 }\n  light rim { kind: point, pos: (2.2, 1.4, -1.8), color: #38D9C8 }\n\n  place crystal_totem {\n    pos: (0, sin(time * 2.0) * 0.15, 0)\n    rot: (0, time * 30, 0)\n  }\n}"},
+        }},
+        {"2. Using in .masl", "Composite any .msscene inside a MASL 1.0 layer with normal blend modes, clip {}, and post {}.", {
+            {"scene3d() layer call", "Renders the raymarched SDF scene directly inside the shot pipeline.",
+             "layer backdrop3d {\n  scene3d(0, 0, width, height, \"stage_01.msscene\")\n  post { bloom(threshold: 0.75, intensity: 0.35) }\n}"},
+        }},
+    };
+    return kSections;
+}
+
+const std::vector<DocSection>& msVsmSections() {
+    static const std::vector<DocSection> kSections = {
+        {"1. Visual Node Graph Format (.msvsm)", "Saved as forward-compatible Cask v1 binary data (atomic writes, CRC-32 checksum, LZ77 compression).", {
+            {"Schema (stable across future node packs)", "Generic Node/Param/Link records let Melovio Studio add new node types without breaking existing .msvsm files.",
+             "// Logical Cask v1 schema stored inside .msvsm:\nstruct VisualGraph {\n  uint32_t version = 1;\n  string   graph_kind;    // \"shader_draw\", \"shader_post\", \"audio_mod\", \"sdf3d\"\n  vector<Node> nodes;     // id, type_id, x, y, vector<Param>\n  vector<Link> links;     // from_node, from_pin, to_node, to_pin\n  string   compiled_mssl; // ready-to-compile MASL-style shader output\n}"},
+        }},
+        {"2. Why Cask + compiled_mssl?", "Fast binary persistence for node layouts plus instant text shader interop.", {
+            {"Eject to .mssl", "Visual graphs compile straight to plain-text .mssl (Git-friendly). Edit the graph visually in the Node Graph panel or eject to .mssl code anytime.",
+             "// .msvsm -> compiles to .mssl -> transpiles to GLSL 330\n// Phase 2 adds interactive pin wiring, search palette & live preview."},
+        }},
+    };
+    return kSections;
+}
+
 bool entryMatches(const DocSection& sec, const DocEntry& e, const std::string& filter) {
     if (filter.empty()) return true;
     return containsNoCase(sec.title, filter) ||
@@ -169,22 +235,34 @@ bool entryMatches(const DocSection& sec, const DocEntry& e, const std::string& f
            containsNoCase(e.code, filter);
 }
 
-} // namespace
+const std::vector<DocSection>& sectionsForLang(DslDocLang lang) {
+    switch (lang) {
+        case DslDocLang::WauvioScore: return wauvioScoreSections();
+        case DslDocLang::Mssl:        return msslSections();
+        case DslDocLang::MsObj3D:     return msObj3DSections();
+        case DslDocLang::MsScene3D:   return msScene3DSections();
+        case DslDocLang::MsVsm:       return msVsmSections();
+        case DslDocLang::Masl:
+        default:                      return maslSections();
+    }
+}
 
-void renderDslDocs(const char* id,
-                   DslDocLang lang,
-                   ImVec2 size,
-                   std::string& search_filter,
-                   std::function<void(const char*)> on_insert) {
-    const auto& sections = (lang == DslDocLang::WauvioScore) ? wauvioScoreSections() : maslSections();
-    const char* title = (lang == DslDocLang::WauvioScore) ? "Wauvio Score Reference (.wscore)" : "MASL v0.7.1 Reference (.masl)";
+const char* titleForLang(DslDocLang lang) {
+    switch (lang) {
+        case DslDocLang::WauvioScore: return "Wauvio Score Reference (.wscore)";
+        case DslDocLang::Mssl:        return "MSSL Shader Reference (.mssl)";
+        case DslDocLang::MsObj3D:     return "3D SDF Object Reference (.msobj)";
+        case DslDocLang::MsScene3D:   return "3D SDF Scene Reference (.msscene)";
+        case DslDocLang::MsVsm:       return "Visual Graph Reference (.msvsm · Cask)";
+        case DslDocLang::Masl:
+        default:                      return "MASL v1.0 Reference (.masl)";
+    }
+}
 
-    ImGui::BeginChild(id, size, ImGuiChildFlags_Borders);
-    ImGui::TextColored(ImVec4(0.45f, 0.86f, 0.90f, 1.0f), "%s", title);
-    ImGui::SetNextItemWidth(-1.0f);
-    inputText("##DocSearch", search_filter, "Filter docs (e.g. reverb, shader, strum, clip)...");
-    ImGui::Separator();
-
+void renderDocEntries(DslDocLang lang,
+                      std::string& search_filter,
+                      const std::function<void(const char*)>& on_insert) {
+    const auto& sections = sectionsForLang(lang);
     ImFont* mono = melovio::app::codeFont();
     int entry_uid = 0;
     bool any_shown = false;
@@ -208,10 +286,10 @@ void renderDslDocs(const char* id,
                 if (!entryMatches(sec, e, search_filter)) continue;
                 ImGui::PushID(entry_uid++);
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.52f, 1.0f), "%s", e.heading);
+                ImGui::TextColored(melovio::app::palette::kAccentKeyframe, "%s", e.heading);
                 if (e.summary && e.summary[0]) ImGui::TextWrapped("%s", e.summary);
 
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.045f, 0.052f, 0.070f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.059f, 0.075f, 1.0f));
                 ImGui::BeginChild("##code", ImVec2(-1.0f, 0.0f),
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
                                   ImGuiWindowFlags_HorizontalScrollbar);
@@ -235,6 +313,59 @@ void renderDslDocs(const char* id,
     }
 
     if (!any_shown) ImGui::TextDisabled("No documentation entries match \"%s\".", search_filter.c_str());
+}
+
+} // namespace
+
+void renderDslDocs(const char* id,
+                   DslDocLang lang,
+                   ImVec2 size,
+                   std::string& search_filter,
+                   std::function<void(const char*)> on_insert) {
+    ImGui::BeginChild(id, size, ImGuiChildFlags_Borders);
+    ImGui::TextColored(melovio::app::palette::kAccentPrimary, "%s", titleForLang(lang));
+    ImGui::SetNextItemWidth(-1.0f);
+    inputText("##DocSearch", search_filter, "Filter docs (e.g. reverb, shader, sdf, cask)...");
+    ImGui::Separator();
+    renderDocEntries(lang, search_filter, on_insert);
+    ImGui::EndChild();
+}
+
+void renderUnifiedDslDocs(const char* id,
+                          DslDocLang& active_lang,
+                          ImVec2 size,
+                          std::string& search_filter,
+                          std::function<void(const char*)> on_insert) {
+    struct Pill { DslDocLang lang; const char* label; };
+    static constexpr Pill kPills[] = {
+        {DslDocLang::Masl,        "MASL 1.0"},
+        {DslDocLang::Mssl,        "MSSL"},
+        {DslDocLang::MsObj3D,     ".msobj"},
+        {DslDocLang::MsScene3D,   ".msscene"},
+        {DslDocLang::MsVsm,       ".msvsm"},
+        {DslDocLang::WauvioScore, "Score"},
+    };
+
+    ImGui::BeginChild(id, size, ImGuiChildFlags_Borders);
+    for (int i = 0; i < static_cast<int>(sizeof(kPills) / sizeof(kPills[0])); ++i) {
+        if (i > 0) flow(kPills[i].label, 4.0f);
+        const bool sel = (active_lang == kPills[i].lang);
+        const ImVec4 acc = (kPills[i].lang == DslDocLang::WauvioScore)
+            ? melovio::app::palette::kAccentPrimary
+            : melovio::app::palette::kAccentAnimate;
+        ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImVec4(acc.x * 0.35f, acc.y * 0.35f, acc.z * 0.35f, 1.0f)
+                                                   : ImVec4(0.137f, 0.149f, 0.184f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.95f, 0.96f, 0.98f, 1.0f)
+                                                 : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        if (ImGui::SmallButton(kPills[i].label)) active_lang = kPills[i].lang;
+        ImGui::PopStyleColor(2);
+    }
+    ImGui::Spacing();
+    ImGui::TextColored(melovio::app::palette::kAccentPrimary, "%s", titleForLang(active_lang));
+    ImGui::SetNextItemWidth(-1.0f);
+    inputText("##UnifiedDocSearch", search_filter, "Filter docs (e.g. shader, torus, cask, clip)...");
+    ImGui::Separator();
+    renderDocEntries(active_lang, search_filter, on_insert);
     ImGui::EndChild();
 }
 

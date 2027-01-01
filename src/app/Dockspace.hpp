@@ -16,6 +16,9 @@ enum class Command {
     ExportAudio, ExportMidi, ExportScore, ExportWauvio, AudioSettings, Undo, Redo, Quit
 };
 
+/// Presets for the 4-zone Animate studio layout.
+enum class AnimateLayout { Stage, Code, Nodes, Scene3D };
+
 /// The frame around the screens: menus, the eight tabs, the line of messages, and where each screen sits in its tab.
 class Dockspace {
 public:
@@ -23,6 +26,9 @@ public:
 
     Tab tab() const noexcept { return tab_; }
     void go(Tab tab) noexcept { next_ = tab; }
+
+    AnimateLayout animateLayout() const noexcept { return animate_layout_; }
+    void setAnimateLayout(AnimateLayout layout);
 
     /// Call before ImGui::NewFrame(): changes the tab. Every tab keeps the sizes that its screens were given.
     void beginFrame();
@@ -39,6 +45,7 @@ private:
     Studio& studio_;
     Tab tab_ = Tab::Arrange;
     Tab next_ = Tab::Arrange;
+    AnimateLayout animate_layout_ = AnimateLayout::Stage;
     bool build_ = true;
     int raise_ = 0;                     ///< frames until front_ is brought to the front
     std::vector<std::string> front_;

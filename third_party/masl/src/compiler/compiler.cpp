@@ -1,4 +1,6 @@
 #include "compiler.hpp"
+#include "mssl.hpp"
+#include "sdf3d.hpp"
 #include "../audio/masl_audio.hpp"
 #include "../ir/masl_ir.hpp"
 #include "stb_image.h"
@@ -517,6 +519,7 @@ private:
     std::unordered_map<std::string, uint32_t> palette_;
     std::unordered_map<std::string, uint32_t> assets_;
     std::unordered_map<std::string, uint16_t> shader_ids_;
+    std::unordered_map<uint16_t, MsslCompileResult> mssl_meta_;
     std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> asset_dims_;
     struct LoopContext {
         bool                is_for        = false;
@@ -1914,7 +1917,7 @@ private:
         error("Unknown post option '" + key_name + "'");
     }
 
-    // Loads a GLSL file once per use kind; repeated uses share a program.
+    // Loads a GLSL or MSSL (.mssl) file once per use kind; repeated uses share a program.
     uint16_t add_custom_shader(const std::string& spath, bool is_draw) {
         fs::path full_p = current_file_.empty() ? fs::path(spath) : (current_file_.parent_path() / spath);
         const std::string key = (is_draw ? "draw:" : "post:") + full_p.lexically_normal().string();
@@ -1926,7 +1929,22 @@ private:
         std::stringstream sss; sss << sf.rdbuf();
         if (prog_.custom_shaders.size() >= 65535u) error("Custom shader pool overflow (max 65535)");
         const auto sidx = static_cast<uint16_t>(prog_.custom_shaders.size());
-        prog_.custom_shaders.push_back(is_draw ? wrap_draw_shader(sss.str()) : sss.str());
+        std::string raw_src = sss.str();
+        if (is_mssl_path(spath)) {
+            MsslCompileResult mr = compile_mssl(raw_src, is_draw, false);
+            if (!mr.ok) {
+                error("MSSL error in " + spath + ": " + mr.error);
+            }
+            if (is_draw && mr.is_post) {
+                error("MSSL shader '" + spath + "' is declared (post) and cannot be used in shader_rect()");
+            }
+            if (!is_draw && !mr.is_post) {
+                error("MSSL shader '" + spath + "' is declared (draw) and cannot be used in post { shader(...) }");
+            }
+            raw_src = std::move(mr.glsl);
+            mssl_meta_[sidx] = std::move(mr);
+        }
+        prog_.custom_shaders.push_back(is_draw ? wrap_draw_shader(raw_src) : raw_src);
         shader_ids_[key] = sidx;
         return sidx;
     }
@@ -1963,7 +1981,7 @@ void main() {
 )GLSL";
     }
 
-    // shader_rect(x, y, w, h, "bg.frag", tex0..tex3: asset, p0..p15: number, c0..c7: color)
+    // shader_rect(x, y, w, h, "bg.frag|bg.mssl", tex0..tex3: asset, p0..p15: number, c0..c7: color, or named MSSL args)
     void parse_shader_rect() {
         TempScope temp_scope(*this);
         uint8_t slots[4 + 4 + 16 + 8];
@@ -1973,7 +1991,7 @@ void main() {
         uint8_t* c_s   = slots + 24;
         for (int i = 0; i < 4; ++i) {
             parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(slots[i]);
-            expect(TokKind::Comma, "Expected ',' in shader_rect(x, y, w, h, \"file.frag\", ...)");
+            expect(TokKind::Comma, "Expected ',' in shader_rect(x, y, w, h, \"file.frag|file.mssl\", ...)");
         }
         for (int i = 4; i < 24; ++i) {
             emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(slots[i]);
@@ -1982,10 +2000,25 @@ void main() {
             emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(c_s[i]);
         }
         const uint16_t sidx = add_custom_shader(
-            expect_string_or_var("Expected GLSL fragment shader path"), true);
+            expect_string_or_var("Expected GLSL/MSSL shader path"), true);
+
+        const MsslCompileResult* meta = nullptr;
+        if (auto mit = mssl_meta_.find(sidx); mit != mssl_meta_.end()) {
+            meta = &mit->second;
+            for (const auto& mp : meta->params) {
+                if (mp.slot >= 0 && mp.slot < 16) {
+                    emit_f32(mp.default_val); emit_op(OpCode::STORE_LOCAL); emit_u8(p_s[mp.slot]);
+                }
+            }
+            for (const auto& mc : meta->colors) {
+                if (mc.slot >= 0 && mc.slot < 8) {
+                    emit_u32(mc.rgba_u32); emit_op(OpCode::STORE_LOCAL); emit_u8(c_s[mc.slot]);
+                }
+            }
+        }
 
         while (match(TokKind::Comma)) {
-            const std::string key = expect(TokKind::Ident, "Expected shader_rect option (tex0..tex3, p0..p15, c0..c7)").text;
+            const std::string key = expect(TokKind::Ident, "Expected shader_rect option (tex0..tex3, p0..p15, c0..c7, or MSSL param/color/tex name)").text;
             expect(TokKind::Colon, "Expected ':'");
             auto index_after = [&](const char* prefix, int count) -> int {
                 const std::string pre(prefix);
@@ -1995,8 +2028,7 @@ void main() {
                 }
                 return -1;
             };
-            int i = -1;
-            if ((i = index_after("tex", 4)) >= 0) {
+            auto parse_tex_arg = [&](int slot) {
                 auto ait = check(TokKind::Ident) ? assets_.find(peek().text) : assets_.end();
                 if (ait != assets_.end()) {
                     advance();
@@ -2004,16 +2036,113 @@ void main() {
                 } else {
                     parse_expr();
                 }
-                emit_op(OpCode::STORE_LOCAL); emit_u8(tex_s[i]);
+                emit_op(OpCode::STORE_LOCAL); emit_u8(tex_s[slot]);
+            };
+            int i = -1;
+            bool matched = false;
+            if ((i = index_after("tex", 4)) >= 0) {
+                parse_tex_arg(i); matched = true;
             } else if ((i = index_after("p", 16)) >= 0) {
-                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(p_s[i]);
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(p_s[i]); matched = true;
             } else if ((i = index_after("c", 8)) >= 0) {
-                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(c_s[i]);
-            } else {
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(c_s[i]); matched = true;
+            } else if (meta) {
+                for (const auto& mp : meta->params) {
+                    if (mp.name == key && mp.slot >= 0 && mp.slot < 16) {
+                        parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(p_s[mp.slot]);
+                        matched = true; break;
+                    }
+                }
+                if (!matched) {
+                    for (const auto& mc : meta->colors) {
+                        if (mc.name == key && mc.slot >= 0 && mc.slot < 8) {
+                            parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(c_s[mc.slot]);
+                            matched = true; break;
+                        }
+                    }
+                }
+                if (!matched) {
+                    for (const auto& mt : meta->textures) {
+                        if (mt.name == key && mt.slot >= 0 && mt.slot < 4) {
+                            parse_tex_arg(mt.slot);
+                            matched = true; break;
+                        }
+                    }
+                }
+            }
+            if (!matched) {
                 error("Unknown shader_rect option: " + key);
             }
         }
         expect(TokKind::RParen, "Expected ')' closing shader_rect()");
+        for (uint8_t s : slots) { emit_op(OpCode::LOAD_LOCAL); emit_u8(s); }
+        emit_op(OpCode::DRAW_SHADER_RECT);
+        emit_u16(sidx);
+    }
+
+    // scene3d(x, y, w, h, "stage.msscene|obj.msobj", grid: 0|1, shading: 0|1|2, p0..p15: expr)
+    void parse_scene3d() {
+        TempScope temp_scope(*this);
+        uint8_t slots[4 + 4 + 16 + 8];
+        for (uint8_t& s : slots) s = alloc_temp_local();
+        uint8_t* p_s = slots + 8;
+        uint8_t* c_s = slots + 24;
+        for (int i = 0; i < 4; ++i) {
+            parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(slots[i]);
+            expect(TokKind::Comma, "Expected ',' in scene3d(x, y, w, h, \"file.msscene|file.msobj\", ...)");
+        }
+        for (int i = 4; i < 24; ++i) {
+            emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(slots[i]);
+        }
+        for (int i = 0; i < 8; ++i) {
+            emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(c_s[i]);
+        }
+
+        const std::string spath = expect_string_or_var("Expected .msscene or .msobj path");
+        const fs::path full_p = current_file_.empty() ? fs::path(spath) : (current_file_.parent_path() / spath);
+        const std::string key = "sdf3d:" + full_p.lexically_normal().string();
+        uint16_t sidx = 0;
+        if (auto it = shader_ids_.find(key); it != shader_ids_.end()) {
+            sidx = it->second;
+        } else {
+            std::ifstream sf(full_p);
+            if (!sf) error("Cannot open 3D SDF file: " + full_p.string());
+            track_external_file(full_p);
+            std::stringstream sss; sss << sf.rdbuf();
+            const std::string raw = sss.str();
+            const bool is_scene = is_msscene_path(spath);
+            const Sdf3DCompileResult sr = compile_sdf3d(raw, is_scene, full_p.parent_path().string());
+            if (!sr.ok) {
+                error("3D SDF error in " + spath + ": " + sr.error);
+            }
+            for (const auto& imp : sr.imported_files) {
+                track_external_file(fs::path(imp));
+            }
+            if (prog_.custom_shaders.size() >= 65535u) error("Custom shader pool overflow (max 65535)");
+            sidx = static_cast<uint16_t>(prog_.custom_shaders.size());
+            prog_.custom_shaders.push_back(wrap_draw_shader(sr.glsl));
+            shader_ids_[key] = sidx;
+        }
+
+        while (match(TokKind::Comma)) {
+            const std::string opt = expect(TokKind::Ident, "Expected scene3d option (grid, shading, p0..p15)").text;
+            expect(TokKind::Colon, "Expected ':'");
+            if (opt == "grid") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(p_s[8]); // uParams[2].x
+            } else if (opt == "shading") {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(p_s[9]); // uParams[2].y
+            } else {
+                bool matched = false;
+                for (int i = 0; i < 16; ++i) {
+                    if (opt == "p" + std::to_string(i)) {
+                        parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(p_s[i]);
+                        matched = true; break;
+                    }
+                }
+                if (!matched) error("Unknown scene3d option: " + opt);
+            }
+        }
+        expect(TokKind::RParen, "Expected ')' closing scene3d()");
         for (uint8_t s : slots) { emit_op(OpCode::LOAD_LOCAL); emit_u8(s); }
         emit_op(OpCode::DRAW_SHADER_RECT);
         emit_u16(sidx);
@@ -2043,18 +2172,35 @@ void main() {
             else if (fn.text == "trail")           op_type = PostOpType::Trail;
             else if (fn.text == "refract")         op_type = PostOpType::Refract;
             else if (fn.text == "shader") {
-                std::string spath = expect_string_or_var("Expected GLSL fragment shader path");
+                std::string spath = expect_string_or_var("Expected GLSL/MSSL shader path");
                 const uint16_t sidx = add_custom_shader(spath, false);
                 uint8_t sp_slots[4];
                 for (int i = 0; i < 4; ++i) {
                     sp_slots[i] = alloc_temp_local();
                     emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(sp_slots[i]);
                 }
+                const MsslCompileResult* meta = nullptr;
+                if (auto mit = mssl_meta_.find(sidx); mit != mssl_meta_.end()) {
+                    meta = &mit->second;
+                    for (const auto& mp : meta->params) {
+                        if (mp.slot >= 0 && mp.slot < 4) {
+                            emit_f32(mp.default_val); emit_op(OpCode::STORE_LOCAL); emit_u8(sp_slots[mp.slot]);
+                        }
+                    }
+                }
                 int sp_pos = 0;
                 while (match(TokKind::Comma)) {
                     if (check(TokKind::Ident) && idx_ + 1 < toks_.size() && toks_[idx_ + 1].kind == TokKind::Colon) {
                         const Token& key = advance(); advance();
-                        int t_idx = map_post_named_arg(PostOpType::CustomShader, key.text);
+                        int t_idx = -1;
+                        if (meta) {
+                            for (const auto& mp : meta->params) {
+                                if (mp.name == key.text && mp.slot >= 0 && mp.slot < 4) {
+                                    t_idx = mp.slot; break;
+                                }
+                            }
+                        }
+                        if (t_idx < 0) t_idx = map_post_named_arg(PostOpType::CustomShader, key.text);
                         parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(sp_slots[t_idx]);
                     } else {
                         parse_expr();
@@ -2296,50 +2442,38 @@ void main() {
             }
             expect(TokKind::RParen, "Expected ')'");
             emit_op(OpCode::SKEW);
-        } else if (id.text == "rect") {
-            parse_rect_like(false);
-        } else if (id.text == "gradient_rect") {
-            parse_gradient_rect();
-        } else if (id.text == "radial_gradient") {
-            parse_radial_gradient();
-        } else if (id.text == "rounded_rect") {
-            parse_rect_like(true);
-        } else if (id.text == "circle") {
-            parse_circle();
-        } else if (id.text == "line") {
-            parse_line();
-        } else if (id.text == "polygon") {
-            parse_polygon();
-        } else if (id.text == "bezier") {
-            parse_bezier();
-        } else if (id.text == "text") {
-            parse_text();
-        } else if (id.text == "blit") {
-            parse_blit();
-        } else if (id.text == "shader_rect") {
-            parse_shader_rect();
-        } else if (id.text == "mist") {
-            parse_mist();
-        } else if (id.text == "sunburst") {
-            parse_pattern(0);
-        } else if (id.text == "stripes") {
-            parse_pattern(1);
-        } else if (id.text == "halftone") {
-            parse_pattern(2);
-        } else if (id.text == "grid_pattern") {
-            parse_pattern(3);
-        } else if (id.text == "scanlines") {
-            parse_pattern(4);
-        } else if (id.text == "rings_pattern") {
-            parse_pattern(5);
-        } else if (id.text == "star") {
-            parse_star();
-        } else if (id.text == "poly") {
-            parse_poly();
-        } else if (id.text == "arc") {
-            parse_arc();
-        } else if (id.text == "particles") {
-            parse_particles();
+        } else if (id.text == "rect" || id.text == "gradient_rect" || id.text == "radial_gradient" ||
+                   id.text == "rounded_rect" || id.text == "circle" || id.text == "line" ||
+                   id.text == "polygon" || id.text == "bezier" || id.text == "text" ||
+                   id.text == "blit" || id.text == "shader_rect" || id.text == "scene3d" || id.text == "mist" ||
+                   id.text == "sunburst" || id.text == "stripes" || id.text == "halftone" ||
+                   id.text == "grid_pattern" || id.text == "scanlines" || id.text == "rings_pattern" ||
+                   id.text == "star" || id.text == "poly" || id.text == "arc" || id.text == "particles") {
+            emit_op(OpCode::SET_SOURCE_LINE);
+            emit_u16(static_cast<uint16_t>(std::clamp(id.line, 0, 65535)));
+            if (id.text == "rect")                 parse_rect_like(false);
+            else if (id.text == "gradient_rect")   parse_gradient_rect();
+            else if (id.text == "radial_gradient") parse_radial_gradient();
+            else if (id.text == "rounded_rect")    parse_rect_like(true);
+            else if (id.text == "circle")          parse_circle();
+            else if (id.text == "line")            parse_line();
+            else if (id.text == "polygon")         parse_polygon();
+            else if (id.text == "bezier")          parse_bezier();
+            else if (id.text == "text")            parse_text();
+            else if (id.text == "blit")            parse_blit();
+            else if (id.text == "shader_rect")     parse_shader_rect();
+            else if (id.text == "scene3d")         parse_scene3d();
+            else if (id.text == "mist")            parse_mist();
+            else if (id.text == "sunburst")        parse_pattern(0);
+            else if (id.text == "stripes")         parse_pattern(1);
+            else if (id.text == "halftone")        parse_pattern(2);
+            else if (id.text == "grid_pattern")    parse_pattern(3);
+            else if (id.text == "scanlines")       parse_pattern(4);
+            else if (id.text == "rings_pattern")   parse_pattern(5);
+            else if (id.text == "star")            parse_star();
+            else if (id.text == "poly")            parse_poly();
+            else if (id.text == "arc")             parse_arc();
+            else if (id.text == "particles")       parse_particles();
         } else if (in_path_ && id.text == "move_to") {
             parse_expr(); expect(TokKind::Comma, "Expected ','"); parse_expr();
             expect(TokKind::RParen, "Expected ')'");
@@ -4015,7 +4149,7 @@ void main() {
             uint8_t count = 0;
 
             while (!check(TokKind::RParen) && !check(TokKind::End)) {
-                if (count >= 32) error("keyframes() supports up to 32 stops");
+                if (count >= 255) error("keyframes() supports up to 255 stops");
                 parse_comparison();
                 expect(TokKind::Colon, "Expected ':' after keyframe timestamp");
                 parse_comparison();
@@ -4059,6 +4193,15 @@ void main() {
         }
         if (check(TokKind::Ident)) {
             const Token& id = advance();
+            if (id.text == "cubic_bezier" && match(TokKind::LParen)) {
+                for (int ai = 0; ai < 5; ++ai) {
+                    parse_expr();
+                    if (ai < 4) expect(TokKind::Comma, "Expected ',' in cubic_bezier(t, x1, y1, x2, y2)");
+                }
+                expect(TokKind::RParen, "Expected ')' closing cubic_bezier()");
+                emit_op(OpCode::CUBIC_BEZIER);
+                return;
+            }
             if (check(TokKind::LParen) && try_parse_color_fn(id.text)) {
                 return;
             }

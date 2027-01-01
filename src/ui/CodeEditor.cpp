@@ -399,7 +399,7 @@ bool CodeEditor::render(const char* id,
 
         // Tokenize (always run for MASL if in block comment or line might open/close one)
         std::vector<TokenSpan> tokens;
-        const bool need_tokens = visible || (lang_ == CodeLanguage::Masl &&
+        const bool need_tokens = visible || (lang_ != CodeLanguage::WauvioScore &&
                                              (in_block_comment || line.find("/*") != std::string_view::npos));
         if (need_tokens) {
             tokens = tokenizeLine(lang_, line, in_block_comment);

@@ -1,4 +1,5 @@
 #include "Dockspace.hpp"
+#include "Theme.hpp"
 
 #include <imgui_internal.h>
 
@@ -13,9 +14,16 @@ constexpr const char* kTabHints[kTabs] = {
     "Design sound effects and build scenes",
     "Levels, effects, ducking and the vocoder",
     "Edit audio, master the song, measure it, check for a watermark",
-    "MASL animation in time with the music",
+    "MASL animation, shaders, nodes & 3D SDFs in time with the music",
 };
 } // namespace
+
+void Dockspace::setAnimateLayout(AnimateLayout layout) {
+    animate_layout_ = layout;
+    layouts_[static_cast<std::size_t>(Tab::Animate)].ini.clear();
+    layouts_[static_cast<std::size_t>(Tab::Animate)].front.clear();
+    if (tab_ == Tab::Animate) build_ = true;
+}
 
 void Dockspace::beginFrame() {
     if (next_ == tab_) return;
@@ -73,6 +81,20 @@ Command Dockspace::renderBars(const std::string& file, bool unsaved) {
             for (int i = 0; i < kTabs; ++i)
                 if (ImGui::MenuItem(kTabNames[i], ("Ctrl+" + std::to_string(i + 1)).c_str(), static_cast<int>(tab_) == i)) go(static_cast<Tab>(i));
             ImGui::Separator();
+            if (ImGui::BeginMenu("Theme")) {
+                const StudioTheme cur = currentStudioTheme();
+                if (ImGui::MenuItem("Obsidian Studio (1.3)", nullptr, cur == StudioTheme::Obsidian)) applyStudioTheme(StudioTheme::Obsidian);
+                if (ImGui::MenuItem("Classic Navy (1.2)", nullptr, cur == StudioTheme::ClassicNavy)) applyStudioTheme(StudioTheme::ClassicNavy);
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Animate Layout")) {
+                if (ImGui::MenuItem("Stage (Default)", nullptr, animate_layout_ == AnimateLayout::Stage)) setAnimateLayout(AnimateLayout::Stage);
+                if (ImGui::MenuItem("Code + Preview", nullptr, animate_layout_ == AnimateLayout::Code)) setAnimateLayout(AnimateLayout::Code);
+                if (ImGui::MenuItem("Shader & Nodes", nullptr, animate_layout_ == AnimateLayout::Nodes)) setAnimateLayout(AnimateLayout::Nodes);
+                if (ImGui::MenuItem("3D Studio", nullptr, animate_layout_ == AnimateLayout::Scene3D)) setAnimateLayout(AnimateLayout::Scene3D);
+                ImGui::EndMenu();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Reset the layout of this tab")) build_ = true;
             ImGui::EndMenu();
         }
@@ -84,7 +106,7 @@ Command Dockspace::renderBars(const std::string& file, bool unsaved) {
         const float width = ImGui::CalcTextSize(name.c_str()).x + ImGui::GetStyle().ItemSpacing.x * 2.0f;
         if (ImGui::GetContentRegionAvail().x > width) {
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - width);
-            ImGui::TextColored(unsaved ? ImVec4(0.95f, 0.76f, 0.32f, 1.0f) : ImVec4(0.50f, 0.55f, 0.64f, 1.0f), "%s", name.c_str());
+            ImGui::TextColored(unsaved ? palette::kAccentKeyframe : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s", name.c_str());
         }
         ImGui::EndMainMenuBar();
     }
@@ -97,17 +119,26 @@ void Dockspace::renderTabs() {
     const float height = ImGui::GetFrameHeight() + style.WindowPadding.y * 2.0f;
     constexpr auto kBar = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings;
     if (ImGui::BeginViewportSideBar("##Tabs", ImGui::GetMainViewport(), ImGuiDir_Up, height, kBar)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
         for (int i = 0; i < kTabs; ++i) {
             if (i) ImGui::SameLine(0.0f, 4.0f);
             const bool active = static_cast<int>(tab_) == i;
-            if (active) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_TabSelected));
-            } else {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-            }
+            const bool is_animate = static_cast<Tab>(i) == Tab::Animate;
+            const ImVec4 accent = is_animate ? palette::kAccentAnimate : palette::kAccentPrimary;
+            ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.114f, 0.125f, 0.165f, 1.0f) : ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.175f, 0.225f, 0.85f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.19f, 0.21f, 0.27f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, active ? ImVec4(0.95f, 0.96f, 0.98f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             if (ImGui::Button(kTabNames[i])) go(static_cast<Tab>(i));
-            ImGui::PopStyleColor(active ? 1 : 2);
+            const ImVec2 rmin = ImGui::GetItemRectMin();
+            const ImVec2 rmax = ImGui::GetItemRectMax();
+            ImGui::PopStyleColor(5);
+            if (active) {
+                const float inset = 4.0f;
+                dl->AddRectFilled(ImVec2(rmin.x + inset, rmax.y - 2.5f), ImVec2(rmax.x - inset, rmax.y),
+                                  ImGui::ColorConvertFloat4ToU32(accent), 1.5f);
+            }
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) ImGui::SetTooltip("%s (Ctrl+%d)", kTabHints[i], i + 1);
         }
 
@@ -209,8 +240,51 @@ void Dockspace::buildLayout(ImGuiID space, Tab tab) {
             break;
         }
         case Tab::Animate:
-            DockBuilderDockWindow("MASL Script Editor", split(ImGuiDir_Left, 0.42f));
-            DockBuilderDockWindow("MASL Live Viewport", main);
+            switch (animate_layout_) {
+                case AnimateLayout::Stage: {
+                    const ImGuiID left = split(ImGuiDir_Left, 0.18f);
+                    const ImGuiID right = split(ImGuiDir_Right, 0.24f);
+                    const ImGuiID bottom = split(ImGuiDir_Down, 0.27f);
+                    DockBuilderDockWindow("MASL Presets & Assets", left);
+                    stack(right, {"MASL Inspector", "MASL Reference Docs"});
+                    DockBuilderDockWindow("MASL Timeline", bottom);
+                    stack(main, {"MASL Live Viewport", "MASL Script Editor", "MASL 3D Viewport", "MASL Node Graph"});
+                    break;
+                }
+                case AnimateLayout::Code: {
+                    const ImGuiID bottom = split(ImGuiDir_Down, 0.25f);
+                    const ImGuiID right = split(ImGuiDir_Right, 0.22f);
+                    const ImGuiID left = split(ImGuiDir_Left, 0.48f);
+                    DockBuilderDockWindow("MASL Timeline", bottom);
+                    stack(right, {"MASL Reference Docs", "MASL Inspector", "MASL Presets & Assets"});
+                    DockBuilderDockWindow("MASL Script Editor", left);
+                    stack(main, {"MASL Live Viewport", "MASL 3D Viewport", "MASL Node Graph"});
+                    break;
+                }
+                case AnimateLayout::Nodes: {
+                    const ImGuiID left = split(ImGuiDir_Left, 0.18f);
+                    const ImGuiID bottom = split(ImGuiDir_Down, 0.24f);
+                    ImGuiID right = split(ImGuiDir_Right, 0.28f);
+                    ImGuiID right_top = 0;
+                    right_top = DockBuilderSplitNode(right, ImGuiDir_Up, 0.42f, nullptr, &right);
+                    DockBuilderDockWindow("MASL Presets & Assets", left);
+                    DockBuilderDockWindow("MASL Timeline", bottom);
+                    DockBuilderDockWindow("MASL Live Viewport", right_top);
+                    stack(right, {"MASL Inspector", "MASL Reference Docs"});
+                    stack(main, {"MASL Node Graph", "MASL Script Editor", "MASL 3D Viewport"});
+                    break;
+                }
+                case AnimateLayout::Scene3D: {
+                    const ImGuiID left = split(ImGuiDir_Left, 0.18f);
+                    const ImGuiID bottom = split(ImGuiDir_Down, 0.25f);
+                    const ImGuiID right = split(ImGuiDir_Right, 0.26f);
+                    DockBuilderDockWindow("MASL Presets & Assets", left);
+                    DockBuilderDockWindow("MASL Timeline", bottom);
+                    stack(right, {"MASL Inspector", "MASL Script Editor", "MASL Reference Docs"});
+                    stack(main, {"MASL 3D Viewport", "MASL Live Viewport", "MASL Node Graph"});
+                    break;
+                }
+            }
             break;
     }
     DockBuilderFinish(space);

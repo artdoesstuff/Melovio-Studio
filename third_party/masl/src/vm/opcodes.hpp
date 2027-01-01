@@ -107,6 +107,10 @@ enum class OpCode : uint8_t {
     CAPTION,         // [u16 str_idx] -> pops (t0, t1)
     TRACE,           // [u16 str_idx] -> pops f32 and logs on frame 0
 
+    // MASL 1.0 extensions
+    CUBIC_BEZIER,    // [] -> pops (t, x1, y1, x2, y2), pushes eased float
+    SET_SOURCE_LINE, // [u16 line] -> sets active 1-based source line for emitted DrawCmds
+
     HALT
 };
 

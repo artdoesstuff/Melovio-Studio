@@ -29,8 +29,8 @@ inline void hint(const char* text) {
 }
 
 inline bool primaryButton(const char* label, ImVec2 size = {}) {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.46f, 0.52f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.58f, 0.65f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.122f, 0.431f, 0.416f, 1.0f));        // #1F6E6A
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.157f, 0.537f, 0.518f, 1.0f)); // #288984
     const bool pressed = ImGui::Button(label, size);
     ImGui::PopStyleColor(2);
     return pressed;

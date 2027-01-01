@@ -109,6 +109,43 @@ bool                masl_gl_readback_rgba_pipelined(masl_gl_renderer_t* gl,
 uint32_t            masl_gl_get_output_texture(const masl_gl_renderer_t* gl);
 void                masl_gl_destroy(masl_gl_renderer_t* gl);
 
+// MASL 1.0: Native MSSL (.mssl) transpiler, live preview, and viewport picking helpers
+bool                masl_compile_mssl_to_glsl(masl_engine_t* engine,
+                                              const char* source,
+                                              size_t length,
+                                              bool is_draw);
+const char*         masl_get_transpiled_glsl(const masl_engine_t* engine);
+bool                masl_compile_mssl_preview(masl_engine_t* engine,
+                                              const char* source,
+                                              size_t length);
+uint32_t            masl_get_draw_cmd_count(const masl_engine_t* engine);
+bool                masl_get_draw_cmd_bounds(const masl_engine_t* engine,
+                                             uint32_t index,
+                                             float out_bbox[4],
+                                             uint32_t* out_source_line,
+                                             uint32_t* out_prim_type);
+
+// MASL 1.0: Procedural 3D SDF (.msobj / .msscene) compiler, live preview & orbit camera override
+bool                masl_compile_sdf3d_to_glsl(masl_engine_t* engine,
+                                               const char* source,
+                                               size_t length,
+                                               bool is_scene,
+                                               const char* base_dir);
+bool                masl_compile_sdf3d_preview(masl_engine_t* engine,
+                                               const char* source,
+                                               size_t length,
+                                               bool is_scene,
+                                               const char* base_dir,
+                                               const char* const* mem_names,
+                                               const char* const* mem_sources,
+                                               uint32_t mem_count);
+void                masl_set_sdf3d_preview_camera(masl_engine_t* engine,
+                                                  const float cam_pos[3],
+                                                  const float cam_target[3],
+                                                  float fov_deg,
+                                                  bool show_grid,
+                                                  int shading_mode);
+
 #ifdef __cplusplus
 }
 #endif

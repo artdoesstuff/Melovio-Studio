@@ -76,6 +76,44 @@ float perlin_noise3(float x, float y, float z) noexcept {
     return std::clamp(res, -1.0f, 1.0f);
 }
 
+inline float eval_cubic_bezier(float t, float x1, float y1, float x2, float y2) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    x1 = std::clamp(x1, 0.0f, 1.0f);
+    x2 = std::clamp(x2, 0.0f, 1.0f);
+    auto sample_x = [&](float u) noexcept {
+        const float iu = 1.0f - u;
+        return 3.0f * iu * iu * u * x1 + 3.0f * iu * u * u * x2 + u * u * u;
+    };
+    auto sample_dx = [&](float u) noexcept {
+        const float iu = 1.0f - u;
+        return 3.0f * iu * iu * x1 + 6.0f * iu * u * (x2 - x1) + 3.0f * u * u * (1.0f - x2);
+    };
+    auto sample_y = [&](float u) noexcept {
+        const float iu = 1.0f - u;
+        return 3.0f * iu * iu * u * y1 + 3.0f * iu * u * u * y2 + u * u * u;
+    };
+    float u = t;
+    for (int i = 0; i < 6; ++i) {
+        const float err = sample_x(u) - t;
+        if (std::fabs(err) < 1e-5f) return sample_y(u);
+        const float dx = sample_dx(u);
+        if (std::fabs(dx) < 1e-5f) break;
+        u = std::clamp(u - err / dx, 0.0f, 1.0f);
+    }
+    float lo = 0.0f, hi = 1.0f;
+    u = t;
+    for (int i = 0; i < 16; ++i) {
+        const float x = sample_x(u);
+        if (std::fabs(x - t) < 1e-5f) break;
+        if (x < t) lo = u;
+        else hi = u;
+        u = 0.5f * (lo + hi);
+    }
+    return sample_y(u);
+}
+
 inline float eval_ease(EaseType type, float t) noexcept {
     t = std::clamp(t, 0.0f, 1.0f);
     switch (type) {
@@ -317,7 +355,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
                      PostPass* posts, uint32_t& post_count, uint32_t max_posts,
                      ShotSlice& out_slice,
                      const std::string*& out_caption,
-                     std::string& out_error) {
+                     std::string& out_error,
+                     uint32_t* cmd_lines = nullptr) {
     std::memset(&out_slice, 0, sizeof(ShotSlice));
     out_slice.camera.zoom = 1.0f;
     Mat2D id = Mat2D::identity();
@@ -435,12 +474,14 @@ bool eval_shot_slice(const CompiledProgram& prog,
         return true;
     };
 
+    uint32_t cur_source_line = 0;
     while (ip < code_size) {
         if (--fuel == 0) {
             out_error = "VM instruction budget exceeded (infinite loop guard)";
             return false;
         }
 
+        const uint32_t prev_cmd_count = cmd_count;
         const auto op = static_cast<OpCode>(read_u8());
         switch (op) {
             case OpCode::CONST_F32: {
@@ -879,12 +920,12 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::KEYFRAME_EVAL: {
                 uint8_t count = read_u8();
-                EaseType seg_eases[32]{};
+                EaseType seg_eases[256]{};
                 for (uint8_t i = 0; i + 1 < count; ++i) {
                     seg_eases[i] = static_cast<EaseType>(read_u8());
                 }
-                float kf_t[32]{};
-                float kf_v[32]{};
+                float kf_t[256]{};
+                float kf_v[256]{};
                 for (int i = int(count) - 1; i >= 0; --i) {
                     kf_v[i] = pop();
                     kf_t[i] = pop();
@@ -2002,9 +2043,29 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
 
+            case OpCode::CUBIC_BEZIER: {
+                float y2 = pop();
+                float x2 = pop();
+                float y1 = pop();
+                float x1 = pop();
+                float t  = pop();
+                if (!push(eval_cubic_bezier(t, x1, y1, x2, y2))) return false;
+                break;
+            }
+
+            case OpCode::SET_SOURCE_LINE: {
+                cur_source_line = static_cast<uint32_t>(read_u16());
+                break;
+            }
+
             case OpCode::HALT: {
                 ip = static_cast<uint32_t>(code_size);
                 break;
+            }
+        }
+        if (cmd_lines && cmd_count > prev_cmd_count) {
+            for (uint32_t k = prev_cmd_count; k < cmd_count && k < max_cmds; ++k) {
+                cmd_lines[k] = cur_source_line;
             }
         }
     }
@@ -2331,6 +2392,16 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
     out_packet.height      = prog.height;
     out_packet.time_sec    = std::max(0.0f, time_sec);
     out_packet.frame_index = static_cast<uint32_t>(std::floor(out_packet.time_sec * prog.fps));
+    out_packet.audio_level = (out_packet.frame_index < prog.audio.level_env.size())
+                                 ? prog.audio.level_env[out_packet.frame_index] : 0.0f;
+    out_packet.audio_bass  = (out_packet.frame_index < prog.audio.bass_env.size())
+                                 ? prog.audio.bass_env[out_packet.frame_index] : 0.0f;
+    out_packet.audio_mid   = (out_packet.frame_index < prog.audio.mid_env.size())
+                                 ? prog.audio.mid_env[out_packet.frame_index] : 0.0f;
+    out_packet.audio_high  = (out_packet.frame_index < prog.audio.high_env.size())
+                                 ? prog.audio.high_env[out_packet.frame_index] : 0.0f;
+    out_packet.audio_beat  = (out_packet.frame_index < prog.audio.beat_env.size())
+                                 ? prog.audio.beat_env[out_packet.frame_index] : 0.0f;
     out_packet.camera.zoom = 1.0f;
     Mat2D id = Mat2D::identity();
     std::memcpy(out_packet.camera.xform, id.m, sizeof(id.m));
@@ -2369,20 +2440,23 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         MAX_AUX, static_cast<uint32_t>((usable / 16u) / sizeof(AuxVec4)));
     const size_t rem_after_aux = usable - size_t(dyn_max_aux) * sizeof(AuxVec4);
     const uint32_t dyn_max_cmds = std::min<uint32_t>(
-        MAX_CMDS, static_cast<uint32_t>((rem_after_aux * 5u) / (8u * sizeof(DrawCmd))));
+        MAX_CMDS, static_cast<uint32_t>((rem_after_aux * 5u) / (8u * (sizeof(DrawCmd) + sizeof(uint32_t)))));
     const uint32_t dyn_max_segs = std::min<uint32_t>(
         MAX_SEGS, static_cast<uint32_t>((rem_after_aux * 3u) / (8u * sizeof(PathSeg))));
 
-    AuxVec4* auxs = dyn_max_aux  ? arena.alloc<AuxVec4>(dyn_max_aux) : nullptr;
-    DrawCmd* cmds = dyn_max_cmds ? arena.alloc<DrawCmd>(dyn_max_cmds) : nullptr;
-    PathSeg* segs = dyn_max_segs ? arena.alloc<PathSeg>(dyn_max_segs) : nullptr;
+    AuxVec4*  auxs      = dyn_max_aux  ? arena.alloc<AuxVec4>(dyn_max_aux) : nullptr;
+    DrawCmd*  cmds      = dyn_max_cmds ? arena.alloc<DrawCmd>(dyn_max_cmds) : nullptr;
+    uint32_t* cmd_lines = dyn_max_cmds ? arena.alloc<uint32_t>(dyn_max_cmds) : nullptr;
+    PathSeg*  segs      = dyn_max_segs ? arena.alloc<PathSeg>(dyn_max_segs) : nullptr;
 
-    if (!cmds || !segs || !auxs) {
+    if (!cmds || !cmd_lines || !segs || !auxs) {
         out_error = "FrameArena capacity exceeded";
         return false;
     }
+    std::memset(cmd_lines, 0, size_t(dyn_max_cmds) * sizeof(uint32_t));
 
     out_packet.commands          = cmds;
+    out_packet.command_lines     = cmd_lines;
     out_packet.path_segments     = segs;
     out_packet.aux_vec4          = auxs;
     out_packet.layers            = layers;
@@ -2422,7 +2496,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                          auxs, aux_count, dyn_max_aux,
                          layers, layer_count, MAX_LAYERS,
                          posts, post_count, MAX_POST,
-                         out_packet.shots[0], active_cap_str, out_error)) {
+                         out_packet.shots[0], active_cap_str, out_error,
+                         cmd_lines)) {
         return false;
     }
 
@@ -2447,7 +2522,8 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                                  auxs, aux_count, dyn_max_aux,
                                  layers, layer_count, MAX_LAYERS,
                                  posts, post_count, MAX_POST,
-                                 out_packet.shots[1], cap_b, out_error)) {
+                                 out_packet.shots[1], cap_b, out_error,
+                                 cmd_lines)) {
                 return false;
             }
 
@@ -2510,11 +2586,12 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         capL.cmd_count = cmd_count - capL.cmd_offset;
     }
 
-    out_packet.command_count  = cmd_count;
-    out_packet.path_seg_count = seg_count;
-    out_packet.aux_count      = aux_count;
-    out_packet.layer_count    = layer_count;
-    out_packet.post_count     = post_count;
+    out_packet.command_count      = cmd_count;
+    out_packet.command_line_count = cmd_count;
+    out_packet.path_seg_count     = seg_count;
+    out_packet.aux_count          = aux_count;
+    out_packet.layer_count        = layer_count;
+    out_packet.post_count         = post_count;
     return true;
 }
 

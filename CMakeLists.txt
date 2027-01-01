@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MelovioStudio VERSION 1.2.0 LANGUAGES C CXX)
+project(MelovioStudio VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -63,6 +63,10 @@ add_library(melovio_engine STATIC
     src/dsp/StftWorker.cpp
     src/dsp/LiveAnalyzers.cpp
     src/state/ProjectSerializer.cpp
+    src/state/VisualGraph.cpp
+    src/state/MaslSourcePatcher.cpp
+    src/state/MaslTimelineModel.cpp
+    src/engine/MaslVideoExporter.cpp
 )
 target_include_directories(melovio_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(melovio_engine PUBLIC wauvio::wauvio cask::cask Threads::Threads)
@@ -138,6 +142,7 @@ if(MELOVIO_BUILD_APP)
         src/ui/ComposeViews.cpp
         src/ui/MasterViews.cpp
         src/ui/MaslStudioView.cpp
+        src/ui/NodeGraphView.cpp
         src/ui/ExportModal.cpp
         src/ui/SliderWidgets.cpp
         src/ui/CodeEditor.cpp
@@ -176,4 +181,8 @@ if(MELOVIO_BUILD_TESTS)
         add_test(NAME ${t} COMMAND melovio_${t} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
     target_compile_definitions(melovio_writing_test PRIVATE MELOVIO_WAUVIO_DIR="${WAUVIO_INCLUDE_DIR}")
+    if(TARGET melovio)
+        target_link_libraries(melovio_features_test PRIVATE melovio)
+        target_compile_definitions(melovio_features_test PRIVATE MELOVIO_HAS_MASL=1)
+    endif()
 endif()

@@ -2,11 +2,14 @@
 #include "audio/masl_vorbis_backend.hpp"
 #include "backends/gl/masl_gl.hpp"
 #include "compiler/compiler.hpp"
+#include "compiler/mssl.hpp"
+#include "compiler/sdf3d.hpp"
 #include "font/masl_font.hpp"
 #include "ir/masl_ir.hpp"
 #include "vm/vm.hpp"
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -19,10 +22,12 @@ struct masl_engine {
     masl::CpuLayerCache                          layer_cache;
     masl::FramePacket                            packet{};
     std::string                                  last_error;
+    std::string                                  last_glsl;
     std::unordered_map<std::string, std::string> cli_vars;
     masl::AudioOverride                          audio_override;
     std::string                                  loaded_font_path;
     bool                                         hud_active = false;
+    size_t                                       sdf3d_p0_pool_base = SIZE_MAX;
 
     explicit masl_engine(size_t arena_bytes)
         : arena_storage(arena_bytes > 0 ? arena_bytes : (4 * 1024 * 1024)),
@@ -433,6 +438,353 @@ uint32_t masl_gl_get_output_texture(const masl_gl_renderer_t* gl) {
 
 void masl_gl_destroy(masl_gl_renderer_t* gl) {
     delete reinterpret_cast<masl::OpenGLRenderer*>(gl);
+}
+
+bool masl_compile_mssl_to_glsl(masl_engine_t* engine,
+                               const char* source,
+                               size_t length,
+                               bool is_draw) {
+    if (!engine || !source) return false;
+    engine->last_error.clear();
+    engine->last_glsl.clear();
+    masl::MsslCompileResult res = masl::compile_mssl(std::string_view(source, length), is_draw, false);
+    if (!res.ok) {
+        engine->last_error = res.error;
+        return false;
+    }
+    engine->last_glsl = std::move(res.glsl);
+    return true;
+}
+
+const char* masl_get_transpiled_glsl(const masl_engine_t* engine) {
+    if (!engine) return "";
+    return engine->last_glsl.c_str();
+}
+
+bool masl_compile_mssl_preview(masl_engine_t* engine,
+                               const char* source,
+                               size_t length) {
+    if (!engine || !source) return false;
+    engine->last_error.clear();
+    engine->last_glsl.clear();
+
+    masl::MsslCompileResult res = masl::compile_mssl(std::string_view(source, length), true, false);
+    if (!res.ok) {
+        engine->last_error = res.error;
+        return false;
+    }
+    engine->last_glsl = res.glsl;
+
+    masl::CompiledProgram prog{};
+    prog.width  = 1280u;
+    prog.height = 720u;
+    prog.fps    = 60.0f;
+
+    auto emit_u8 = [&](uint8_t v) { prog.code.push_back(v); };
+    auto emit_u16 = [&](uint16_t v) {
+        prog.code.push_back(uint8_t(v & 0xFFu));
+        prog.code.push_back(uint8_t((v >> 8u) & 0xFFu));
+    };
+    auto emit_op = [&](masl::OpCode op) { emit_u8(static_cast<uint8_t>(op)); };
+    auto emit_f32 = [&](float v) {
+        const auto idx = static_cast<uint16_t>(prog.f32_pool.size());
+        prog.f32_pool.push_back(v);
+        emit_op(masl::OpCode::CONST_F32);
+        emit_u16(idx);
+    };
+    auto emit_u32 = [&](uint32_t v) {
+        const auto idx = static_cast<uint16_t>(prog.u32_pool.size());
+        prog.u32_pool.push_back(v);
+        emit_op(masl::OpCode::CONST_U32);
+        emit_u16(idx);
+    };
+
+    if (!res.is_post) {
+        // Wrap draw shader with clip compatibility matching compiler.cpp::wrap_draw_shader
+        std::string wrapped = "#version 330 core\n#define main masl_user_main\n";
+        size_t pos = res.glsl.find('\n');
+        wrapped += (pos != std::string::npos) ? res.glsl.substr(pos + 1) : res.glsl;
+        wrapped += R"GLSL(
+#undef main
+uniform sampler2D uMaslClipTex;
+uniform int       uMaslHasClip;
+uniform int       uMaslIsClipPass;
+uniform vec2      uMaslTarget;
+void main() {
+    masl_user_main();
+    if (uMaslIsClipPass != 0) {
+        oColor = vec4(1.0, 1.0, 1.0, oColor.a);
+    } else if (uMaslHasClip != 0) {
+        float m = texture(uMaslClipTex, gl_FragCoord.xy / max(uMaslTarget, vec2(1.0))).r;
+        oColor.a *= (uMaslHasClip == 2) ? (1.0 - m) : m;
+    }
+    if (oColor.a <= 0.001) discard;
+}
+)GLSL";
+        prog.custom_shaders.push_back(std::move(wrapped));
+
+        float p[16]{};
+        for (const auto& mp : res.params) {
+            if (mp.slot >= 0 && mp.slot < 16) p[mp.slot] = mp.default_val;
+        }
+        uint32_t c[8]{};
+        for (const auto& mc : res.colors) {
+            if (mc.slot >= 0 && mc.slot < 8) c[mc.slot] = mc.rgba_u32;
+        }
+        // Push order for DRAW_SHADER_RECT: x, y, w, h, tex0..3, p0..15, c0..7
+        emit_f32(0.0f); emit_f32(0.0f); emit_f32(float(prog.width)); emit_f32(float(prog.height));
+        for (int i = 0; i < 4; ++i) emit_f32(0.0f);
+        for (int i = 0; i < 16; ++i) emit_f32(p[i]);
+        for (int i = 0; i < 8; ++i) emit_u32(c[i]);
+        emit_op(masl::OpCode::DRAW_SHADER_RECT);
+        emit_u16(0u);
+    } else {
+        prog.custom_shaders.push_back(res.glsl);
+        // Clear dark background + draw two contrasting rounded shapes so post shaders are clearly visible
+        emit_u32(masl::pack_rgba(19, 20, 24, 255));
+        emit_op(masl::OpCode::CLEAR_LAYER);
+
+        // Card 1 (Mint-Cyan)
+        emit_f32(280.0f); emit_f32(180.0f); emit_f32(340.0f); emit_f32(360.0f); emit_f32(28.0f);
+        emit_u32(masl::pack_rgba(56, 217, 200, 255)); emit_u32(masl::pack_rgba(236, 239, 245, 255));
+        emit_f32(3.0f); emit_f32(1.0f); emit_f32(0.0f);
+        emit_op(masl::OpCode::DRAW_ROUNDED_RECT);
+        emit_u16(masl::PRIM_HAS_FILL | masl::PRIM_HAS_STROKE);
+
+        // Card 2 (Soft Violet)
+        emit_f32(660.0f); emit_f32(180.0f); emit_f32(340.0f); emit_f32(360.0f); emit_f32(28.0f);
+        emit_u32(masl::pack_rgba(150, 120, 255, 255)); emit_u32(masl::pack_rgba(242, 184, 75, 255));
+        emit_f32(3.0f); emit_f32(1.0f); emit_f32(0.0f);
+        emit_op(masl::OpCode::DRAW_ROUNDED_RECT);
+        emit_u16(masl::PRIM_HAS_FILL | masl::PRIM_HAS_STROKE);
+
+        float p[4]{};
+        for (const auto& mp : res.params) {
+            if (mp.slot >= 0 && mp.slot < 4) p[mp.slot] = mp.default_val;
+        }
+        for (int i = 0; i < 4; ++i) emit_f32(p[i]);
+        emit_op(masl::OpCode::POST_SHADER);
+        emit_u16(0u);
+    }
+    emit_op(masl::OpCode::HALT);
+
+    masl::ShotDef shot{};
+    shot.name         = res.shader_name.empty() ? "mssl_preview" : res.shader_name;
+    shot.start_sec    = 0.0f;
+    shot.duration_sec = 60.0f;
+    shot.code_offset  = 0u;
+    shot.local_count  = 0u;
+    prog.shots.push_back(std::move(shot));
+
+    engine->program = std::move(prog);
+    engine->layer_cache.clear();
+    return true;
+}
+
+uint32_t masl_get_draw_cmd_count(const masl_engine_t* engine) {
+    if (!engine) return 0u;
+    return engine->packet.command_count;
+}
+
+bool masl_get_draw_cmd_bounds(const masl_engine_t* engine,
+                              uint32_t index,
+                              float out_bbox[4],
+                              uint32_t* out_source_line,
+                              uint32_t* out_prim_type) {
+    if (!engine || !engine->packet.commands || index >= engine->packet.command_count) return false;
+    const masl::DrawCmd& c = engine->packet.commands[index];
+    if (out_bbox) {
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        const auto ptype = static_cast<masl::PrimType>(c.type);
+        if (ptype == masl::PrimType::Circle) {
+            x0 = c.geom[0] - c.geom[2];
+            y0 = c.geom[1] - c.geom[2];
+            x1 = c.geom[0] + c.geom[2];
+            y1 = c.geom[1] + c.geom[2];
+        } else if (ptype == masl::PrimType::Line) {
+            const float pad = std::max(1.0f, c.params[1] * 0.5f);
+            x0 = std::min(c.geom[0], c.geom[2]) - pad;
+            y0 = std::min(c.geom[1], c.geom[3]) - pad;
+            x1 = std::max(c.geom[0], c.geom[2]) + pad;
+            y1 = std::max(c.geom[1], c.geom[3]) + pad;
+        } else if (ptype == masl::PrimType::Path) {
+            x0 = c.geom[0]; y0 = c.geom[1];
+            x1 = c.geom[2]; y1 = c.geom[3];
+        } else {
+            x0 = c.geom[0];
+            y0 = c.geom[1];
+            x1 = c.geom[0] + c.geom[2];
+            y1 = c.geom[1] + c.geom[3];
+        }
+        auto tx = [&](float x, float y) -> float { return c.xform[0] * x + c.xform[2] * y + c.xform[4]; };
+        auto ty = [&](float x, float y) -> float { return c.xform[1] * x + c.xform[3] * y + c.xform[5]; };
+        const float xs[4] = {tx(x0, y0), tx(x1, y0), tx(x0, y1), tx(x1, y1)};
+        const float ys[4] = {ty(x0, y0), ty(x1, y0), ty(x0, y1), ty(x1, y1)};
+        out_bbox[0] = std::min({xs[0], xs[1], xs[2], xs[3]});
+        out_bbox[1] = std::min({ys[0], ys[1], ys[2], ys[3]});
+        out_bbox[2] = std::max({xs[0], xs[1], xs[2], xs[3]});
+        out_bbox[3] = std::max({ys[0], ys[1], ys[2], ys[3]});
+    }
+    if (out_source_line) {
+        *out_source_line = (engine->packet.command_lines && index < engine->packet.command_line_count)
+                               ? engine->packet.command_lines[index] : 0u;
+    }
+    if (out_prim_type) {
+        *out_prim_type = c.type;
+    }
+    return true;
+}
+
+bool masl_compile_sdf3d_to_glsl(masl_engine_t* engine,
+                                const char* source,
+                                size_t length,
+                                bool is_scene,
+                                const char* base_dir) {
+    if (!engine || !source) return false;
+    engine->last_error.clear();
+    engine->last_glsl.clear();
+    masl::Sdf3DCompileResult res = masl::compile_sdf3d(
+        std::string_view(source, length), is_scene, base_dir ? base_dir : "");
+    if (!res.ok) {
+        engine->last_error = res.error;
+        return false;
+    }
+    engine->last_glsl = std::move(res.glsl);
+    return true;
+}
+
+bool masl_compile_sdf3d_preview(masl_engine_t* engine,
+                                const char* source,
+                                size_t length,
+                                bool is_scene,
+                                const char* base_dir,
+                                const char* const* mem_names,
+                                const char* const* mem_sources,
+                                uint32_t mem_count) {
+    if (!engine || !source) return false;
+    engine->last_error.clear();
+    engine->last_glsl.clear();
+    engine->sdf3d_p0_pool_base = SIZE_MAX;
+
+    masl::Sdf3DFileResolver resolver;
+    if (mem_names && mem_sources && mem_count > 0u) {
+        resolver = [mem_names, mem_sources, mem_count](
+            const std::string& rel_path, std::string& out_src, std::string& out_resolved) -> bool {
+            const std::string rel_fname = std::filesystem::path(rel_path).filename().string();
+            for (uint32_t i = 0u; i < mem_count; ++i) {
+                if (!mem_names[i] || !mem_sources[i]) continue;
+                const std::string mname(mem_names[i]);
+                const std::string mfname = std::filesystem::path(mname).filename().string();
+                if (mname == rel_path || mfname == rel_fname) {
+                    out_src = mem_sources[i];
+                    out_resolved = mname;
+                    return true;
+                }
+            }
+            return false;
+        };
+    }
+
+    masl::Sdf3DCompileResult res = masl::compile_sdf3d(
+        std::string_view(source, length), is_scene, base_dir ? base_dir : "", resolver);
+    if (!res.ok) {
+        engine->last_error = res.error;
+        return false;
+    }
+    engine->last_glsl = res.glsl;
+
+    masl::CompiledProgram prog{};
+    prog.width  = 1280u;
+    prog.height = 720u;
+    prog.fps    = 60.0f;
+
+    auto emit_u8 = [&](uint8_t v) { prog.code.push_back(v); };
+    auto emit_u16 = [&](uint16_t v) {
+        prog.code.push_back(uint8_t(v & 0xFFu));
+        prog.code.push_back(uint8_t((v >> 8u) & 0xFFu));
+    };
+    auto emit_op = [&](masl::OpCode op) { emit_u8(static_cast<uint8_t>(op)); };
+    auto emit_f32 = [&](float v) {
+        const auto idx = static_cast<uint16_t>(prog.f32_pool.size());
+        prog.f32_pool.push_back(v);
+        emit_op(masl::OpCode::CONST_F32);
+        emit_u16(idx);
+    };
+    auto emit_u32 = [&](uint32_t v) {
+        const auto idx = static_cast<uint16_t>(prog.u32_pool.size());
+        prog.u32_pool.push_back(v);
+        emit_op(masl::OpCode::CONST_U32);
+        emit_u16(idx);
+    };
+
+    std::string wrapped = "#version 330 core\n#define main masl_user_main\n";
+    const size_t nl = res.glsl.find('\n');
+    wrapped += (nl != std::string::npos) ? res.glsl.substr(nl + 1) : res.glsl;
+    wrapped += R"GLSL(
+#undef main
+uniform sampler2D uMaslClipTex;
+uniform int       uMaslHasClip;
+uniform int       uMaslIsClipPass;
+uniform vec2      uMaslTarget;
+void main() {
+    masl_user_main();
+    if (uMaslIsClipPass != 0) {
+        oColor = vec4(1.0, 1.0, 1.0, oColor.a);
+    } else if (uMaslHasClip != 0) {
+        float m = texture(uMaslClipTex, gl_FragCoord.xy / max(uMaslTarget, vec2(1.0))).r;
+        oColor.a *= (uMaslHasClip == 2) ? (1.0 - m) : m;
+    }
+    if (oColor.a <= 0.001) discard;
+}
+)GLSL";
+    prog.custom_shaders.push_back(std::move(wrapped));
+
+    emit_f32(0.0f); emit_f32(0.0f); emit_f32(float(prog.width)); emit_f32(float(prog.height));
+    for (int i = 0; i < 4; ++i) emit_f32(0.0f); // tex0..3
+    engine->sdf3d_p0_pool_base = prog.f32_pool.size();
+    for (int i = 0; i < 16; ++i) emit_f32(0.0f); // p0..15 stored consecutively
+    for (int i = 0; i < 8; ++i) emit_u32(0u);    // c0..7
+    emit_op(masl::OpCode::DRAW_SHADER_RECT);
+    emit_u16(0u);
+    emit_op(masl::OpCode::HALT);
+
+    masl::ShotDef shot{};
+    shot.name         = res.name.empty() ? "sdf3d_preview" : res.name;
+    shot.start_sec    = 0.0f;
+    shot.duration_sec = 60.0f;
+    shot.code_offset  = 0u;
+    shot.local_count  = 0u;
+    prog.shots.push_back(std::move(shot));
+
+    engine->program = std::move(prog);
+    engine->layer_cache.clear();
+    return true;
+}
+
+void masl_set_sdf3d_preview_camera(masl_engine_t* engine,
+                                   const float cam_pos[3],
+                                   const float cam_target[3],
+                                   float fov_deg,
+                                   bool show_grid,
+                                   int shading_mode) {
+    if (!engine || engine->sdf3d_p0_pool_base == SIZE_MAX) return;
+    const size_t base = engine->sdf3d_p0_pool_base;
+    if (base + 10u > engine->program.f32_pool.size()) return;
+    auto& pool = engine->program.f32_pool;
+    if (cam_pos) {
+        pool[base + 0u] = cam_pos[0];
+        pool[base + 1u] = cam_pos[1];
+        pool[base + 2u] = cam_pos[2];
+        pool[base + 3u] = 1.0f; // enable camera override
+    }
+    if (cam_target) {
+        pool[base + 4u] = cam_target[0];
+        pool[base + 5u] = cam_target[1];
+        pool[base + 6u] = cam_target[2];
+    }
+    pool[base + 7u] = std::clamp(fov_deg, 15.0f, 120.0f);
+    pool[base + 8u] = show_grid ? 1.0f : 0.0f;
+    pool[base + 9u] = static_cast<float>(std::clamp(shading_mode, 0, 2));
 }
 
 } // extern "C"

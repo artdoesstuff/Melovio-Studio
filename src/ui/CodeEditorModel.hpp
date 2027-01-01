@@ -1,6 +1,6 @@
 #pragma once
 
-// Pure (ImGui-free) syntax tokenizer and autocomplete/IntelliSense engine for Wauvio Score (.wscore) and MASL 0.7.1 (.masl).
+// Pure (ImGui-free) syntax tokenizer and autocomplete/IntelliSense engine for Wauvio Score (.wscore) and the MASL 1.0 suite (.masl, .mssl, .msobj, .msscene).
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,26 @@
 
 namespace melovio::ui {
 
-enum class CodeLanguage { WauvioScore, Masl };
+enum class CodeLanguage { WauvioScore, Masl, Mssl, MsObj3D, MsScene3D };
+
+inline bool isMaslFamilyLanguage(CodeLanguage lang) noexcept {
+    return lang != CodeLanguage::WauvioScore;
+}
+
+inline CodeLanguage detectCodeLanguageFromPath(const std::string& path) {
+    const std::size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return CodeLanguage::Masl;
+    std::string ext;
+    ext.reserve(path.size() - dot);
+    for (std::size_t i = dot; i < path.size(); ++i) {
+        ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(path[i]))));
+    }
+    if (ext == ".mssl") return CodeLanguage::Mssl;
+    if (ext == ".msobj") return CodeLanguage::MsObj3D;
+    if (ext == ".msscene") return CodeLanguage::MsScene3D;
+    if (ext == ".wscore") return CodeLanguage::WauvioScore;
+    return CodeLanguage::Masl;
+}
 
 enum class TokenKind {
     Default,
@@ -121,7 +140,7 @@ inline const std::unordered_set<std::string_view>& maslFunctions() {
         "posterize", "threshold", "chromatic_shift", "blur", "letterbox",
         // Math, color, data, text
         "abs", "sin", "cos", "tan", "atan", "atan2", "deg", "rad",
-        "lerp", "pingpong", "spring", "ease", "sqrt", "pow", "exp",
+        "lerp", "pingpong", "spring", "ease", "cubic_bezier", "sqrt", "pow", "exp",
         "floor", "ceil", "mod", "fract", "sign", "min", "max", "clamp", "smoothstep",
         "hash", "noise", "rand", "pulse", "since_last",
         "rgb", "rgba", "hsl", "hsla", "with_alpha", "mix_color",
@@ -206,9 +225,90 @@ inline void addUniqueSymbol(std::vector<std::string>& out, std::unordered_set<st
     if (seen.insert(s).second) out.push_back(std::move(s));
 }
 
+// ---- MSSL (.mssl) dictionaries ----
+inline const std::unordered_set<std::string_view>& msslKeywords() {
+    static const std::unordered_set<std::string_view> s = {
+        "shader", "param", "color", "tex", "pixel", "post", "fn", "let", "var", "import", "palette", "out"
+    };
+    return s;
+}
+
+inline const std::unordered_set<std::string_view>& msslFunctions() {
+    static const std::unordered_set<std::string_view> s = {
+        "sample", "mix", "clamp", "smoothstep", "step", "sin", "cos", "tan", "abs", "floor", "ceil",
+        "fract", "mod", "pow", "sqrt", "exp", "log", "min", "max", "length", "dot", "cross", "normalize",
+        "reflect", "refract", "vec2", "vec3", "vec4", "rgb", "rgba", "hsv", "with_alpha",
+        "sdf_circle", "sdf_box", "sdf_line", "sdf_ring", "ease", "noise", "fbm", "voronoi"
+    };
+    return s;
+}
+
+inline const std::unordered_set<std::string_view>& msslBuiltins() {
+    static const std::unordered_set<std::string_view> s = {
+        "uv", "pos", "resolution", "time", "global_time", "frame", "src", "alpha",
+        "float", "int", "bool", "vec2", "vec3", "vec4", "true", "false", "pi",
+        "draw", "layer", "screen", "audio_level", "bass", "mid", "high", "beat"
+    };
+    return s;
+}
+
+// ---- 3D SDF Object (.msobj) dictionaries ----
+inline const std::unordered_set<std::string_view>& msobjKeywords() {
+    static const std::unordered_set<std::string_view> s = {
+        "object", "material", "group", "let", "var", "fn", "import", "palette",
+        "union", "smooth_union", "subtract", "smooth_subtract", "intersect", "smooth_intersect",
+        "translate", "rotate", "scale", "repeat", "mirror", "twist", "bend", "displace"
+    };
+    return s;
+}
+
+inline const std::unordered_set<std::string_view>& msobjFunctions() {
+    static const std::unordered_set<std::string_view> s = {
+        "box", "rounded_box", "sphere", "cylinder", "torus", "cone", "capsule", "plane",
+        "ellipsoid", "octahedron", "extrude", "revolve", "sin", "cos", "clamp", "mix", "smoothstep",
+        "vec3", "rgb", "rgba", "with_alpha", "ease", "spring", "noise", "fbm"
+    };
+    return s;
+}
+
+inline const std::unordered_set<std::string_view>& msobjBuiltins() {
+    static const std::unordered_set<std::string_view> s = {
+        "time", "global_time", "song_beat", "song_bar", "audio_level", "bass", "mid", "high", "beat",
+        "true", "false", "pi", "pbr", "toon", "emissive", "glass", "matte", "metal"
+    };
+    return s;
+}
+
+// ---- 3D SDF Scene (.msscene) dictionaries ----
+inline const std::unordered_set<std::string_view>& mssceneKeywords() {
+    static const std::unordered_set<std::string_view> s = {
+        "scene", "camera3d", "light", "sky", "fog", "place", "group", "scene3d",
+        "let", "var", "fn", "import", "palette", "post", "env"
+    };
+    return s;
+}
+
+inline const std::unordered_set<std::string_view>& mssceneFunctions() {
+    static const std::unordered_set<std::string_view> s = {
+        "look_at", "orbit", "dolly", "directional", "point", "spot", "ambient",
+        "vec3", "rgb", "rgba", "with_alpha", "ease", "spring", "keyframes", "tween",
+        "sin", "cos", "clamp", "mix", "pulse", "since_last"
+    };
+    return s;
+}
+
+inline const std::unordered_set<std::string_view>& mssceneBuiltins() {
+    static const std::unordered_set<std::string_view> s = {
+        "time", "global_time", "duration", "width", "height", "song_beat", "song_bar",
+        "audio_level", "bass", "mid", "high", "beat", "true", "false", "pi",
+        "shadows", "ao", "bloom", "persp", "ortho"
+    };
+    return s;
+}
+
 } // namespace code_model_detail
 
-/// Tokenizes one line of MASL 0.7.1 or Wauvio Score code. `in_block_comment` carries across lines for MASL `/* ... */`.
+/// Tokenizes one line of Wauvio Score or MASL-family code (.masl, .mssl, .msobj, .msscene). `in_block_comment` carries across lines for `/* ... */`.
 inline std::vector<TokenSpan> tokenizeLine(CodeLanguage lang, std::string_view line, bool& in_block_comment) {
     using namespace code_model_detail;
     std::vector<TokenSpan> out;
@@ -219,7 +319,7 @@ inline std::vector<TokenSpan> tokenizeLine(CodeLanguage lang, std::string_view l
         if (len > 0u) out.push_back({start, len, kind});
     };
 
-    if (lang == CodeLanguage::Masl) {
+    if (isMaslFamilyLanguage(lang)) {
         while (i < n) {
             if (in_block_comment) {
                 const std::size_t start = i;
@@ -294,10 +394,22 @@ inline std::vector<TokenSpan> tokenizeLine(CodeLanguage lang, std::string_view l
                 while (look < n && (line[look] == ' ' || line[look] == '\t')) ++look;
                 const bool is_param = (look < n && line[look] == ':');
                 const bool is_call = (look < n && line[look] == '(');
-                if (inSet(w, maslKeywords())) push(start, i - start, TokenKind::Keyword);
+                const bool is_kw = inSet(w, maslKeywords()) ||
+                    (lang == CodeLanguage::Mssl && inSet(w, msslKeywords())) ||
+                    (lang == CodeLanguage::MsObj3D && inSet(w, msobjKeywords())) ||
+                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneKeywords()));
+                const bool is_fn = inSet(w, maslFunctions()) ||
+                    (lang == CodeLanguage::Mssl && inSet(w, msslFunctions())) ||
+                    (lang == CodeLanguage::MsObj3D && inSet(w, msobjFunctions())) ||
+                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneFunctions()));
+                const bool is_bi = inSet(w, maslBuiltins()) ||
+                    (lang == CodeLanguage::Mssl && inSet(w, msslBuiltins())) ||
+                    (lang == CodeLanguage::MsObj3D && inSet(w, msobjBuiltins())) ||
+                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneBuiltins()));
+                if (is_kw) push(start, i - start, TokenKind::Keyword);
                 else if (inSet(w, maslControls())) push(start, i - start, TokenKind::Control);
-                else if (inSet(w, maslFunctions()) || is_call) push(start, i - start, TokenKind::Function);
-                else if (inSet(w, maslBuiltins())) push(start, i - start, TokenKind::Builtin);
+                else if (is_fn || is_call) push(start, i - start, TokenKind::Function);
+                else if (is_bi) push(start, i - start, TokenKind::Builtin);
                 else if (is_param) push(start, i - start, TokenKind::Param);
                 else push(start, i - start, TokenKind::Default);
                 continue;
@@ -422,7 +534,7 @@ inline std::vector<std::string> extractDeclaredSymbols(CodeLanguage lang, std::s
         std::size_t k = 0u;
         while (k < line.size() && std::isspace(static_cast<unsigned char>(line[k]))) ++k;
         if (k >= line.size()) continue;
-        if (lang == CodeLanguage::Masl && line.substr(k, 2) == "//") continue;
+        if (isMaslFamilyLanguage(lang) && line.substr(k, 2) == "//") continue;
         if (lang == CodeLanguage::WauvioScore && line[k] == '#') continue;
 
         auto readIdentAt = [&](std::size_t& idx) -> std::string_view {
@@ -435,7 +547,7 @@ inline std::vector<std::string> extractDeclaredSymbols(CodeLanguage lang, std::s
         std::size_t idx = k;
         const std::string_view first = readIdentAt(idx);
 
-        if (lang == CodeLanguage::Masl) {
+        if (isMaslFamilyLanguage(lang)) {
             if ((first == "palette" || first == "assets") && line.find('{', idx) != std::string_view::npos) {
                 in_palette_or_assets = true;
                 brace_depth = 0;
@@ -453,10 +565,11 @@ inline std::vector<std::string> extractDeclaredSymbols(CodeLanguage lang, std::s
                 if (brace_depth <= 0 && line.find('}') != std::string_view::npos)
                     in_palette_or_assets = false;
             }
-            if (first == "let" || first == "var" || first == "rig" || first == "fn" || first == "font") {
+            if (first == "let" || first == "var" || first == "rig" || first == "fn" || first == "font" ||
+                first == "param" || first == "color" || first == "tex" || first == "shader" ||
+                first == "object" || first == "material" || first == "scene" || first == "light" || first == "camera3d") {
                 const std::string_view sym = readIdentAt(idx);
-                if (!sym.empty() && sym != "serif") addUniqueSymbol(out, seen, sym);
-                else if (sym == "serif") addUniqueSymbol(out, seen, sym);
+                if (!sym.empty()) addUniqueSymbol(out, seen, sym);
             }
         } else {
             if (first == "pattern" || first == "section" || first == "groove" ||
@@ -536,38 +649,53 @@ inline std::vector<CompletionItem> collectCompletions(CodeLanguage lang,
             for (const auto& inst : instrument_names) add(inst, inst, "inst", "Instrument / kit");
         }
     } else {
-        // MASL 0.7.1
-        for (const auto& sym : extractDeclaredSymbols(lang, text)) add(sym, sym, "sym", "Declared in current script");
-        for (const auto& sym : extra_symbols) add(sym, sym, "mod", "Symbol from another open .masl tab");
-        for (std::string_view kw : maslKeywords()) add(std::string(kw), std::string(kw), "kw", "MASL declaration keyword");
+        // MASL 1.0 suite (.masl, .mssl, .msobj, .msscene)
+        for (const auto& sym : extractDeclaredSymbols(lang, text)) add(sym, sym, "sym", "Declared in current file");
+        for (const auto& sym : extra_symbols) add(sym, sym, "mod", "Symbol from another open tab");
         for (std::string_view ct : maslControls()) add(std::string(ct), std::string(ct), "ctrl", "Control flow");
-        static constexpr std::array<std::pair<const char*, const char*>, 15> kSnippets = {{
-            {"rect", "rect(x, y, w, h, fill: )"},
-            {"rounded_rect", "rounded_rect(x, y, w, h, r: 12, fill: )"},
-            {"gradient_rect", "gradient_rect(0, 0, width, height, stops: (#000 @ 0.0, #222 @ 1.0), angle: 90)"},
-            {"radial_gradient", "radial_gradient(cx, cy, r, stops: (#FFF @ 0.0, #000 @ 1.0))"},
-            {"circle", "circle(cx, cy, r: 80, fill: )"},
-            {"line", "line(x0, y0, x1, y1, width: 3, color: )"},
-            {"text", "text(\"\", width * 0.5, height * 0.5, size: 64, align: center, valign: middle, color: )"},
-            {"shader_rect", "shader_rect(0, 0, width, height, \"bg.frag\", p0: 0, p1: global_time)"},
-            {"shader", "shader(\"fx.frag\", p0: 0.5, p1: global_time)"},
-            {"spring", "spring(time, 3.0, 0.5)"},
-            {"ease", "ease(clamp(time, 0.0, 1.0), quint_out)"},
-            {"pulse", "pulse(global_time, kicks, 0.14)"},
-            {"since_last", "since_last(global_time, kicks)"},
-            {"load_csv", "load_csv(\"data.csv\", col: \"t\")"},
-            {"load_srt", "load_srt(\"subs.srt\", col: \"text\")"},
-        }};
-        std::unordered_set<std::string_view> has_snippet;
-        for (const auto& [lbl, sig] : kSnippets) {
-            has_snippet.insert(lbl);
-            add(lbl, lbl, "fn", sig);
+
+        if (lang == CodeLanguage::Mssl) {
+            for (std::string_view kw : msslKeywords()) add(std::string(kw), std::string(kw), "kw", "MSSL keyword");
+            for (std::string_view fn : msslFunctions()) add(std::string(fn), std::string(fn), "fn", "MSSL builtin function");
+            for (std::string_view bi : msslBuiltins()) add(std::string(bi), std::string(bi), "var", "MSSL builtin / uniform");
+        } else if (lang == CodeLanguage::MsObj3D) {
+            for (std::string_view kw : msobjKeywords()) add(std::string(kw), std::string(kw), "kw", "3D SDF object keyword");
+            for (std::string_view fn : msobjFunctions()) add(std::string(fn), std::string(fn), "fn", "3D SDF primitive / helper");
+            for (std::string_view bi : msobjBuiltins()) add(std::string(bi), std::string(bi), "var", "3D SDF builtin / material");
+        } else if (lang == CodeLanguage::MsScene3D) {
+            for (std::string_view kw : mssceneKeywords()) add(std::string(kw), std::string(kw), "kw", "3D SDF scene keyword");
+            for (std::string_view fn : mssceneFunctions()) add(std::string(fn), std::string(fn), "fn", "3D SDF camera / light helper");
+            for (std::string_view bi : mssceneBuiltins()) add(std::string(bi), std::string(bi), "var", "3D SDF scene builtin");
+        } else {
+            for (std::string_view kw : maslKeywords()) add(std::string(kw), std::string(kw), "kw", "MASL declaration keyword");
+            static constexpr std::array<std::pair<const char*, const char*>, 15> kSnippets = {{
+                {"rect", "rect(x, y, w, h, fill: )"},
+                {"rounded_rect", "rounded_rect(x, y, w, h, r: 12, fill: )"},
+                {"gradient_rect", "gradient_rect(0, 0, width, height, stops: (#000 @ 0.0, #222 @ 1.0), angle: 90)"},
+                {"radial_gradient", "radial_gradient(cx, cy, r, stops: (#FFF @ 0.0, #000 @ 1.0))"},
+                {"circle", "circle(cx, cy, r: 80, fill: )"},
+                {"line", "line(x0, y0, x1, y1, width: 3, color: )"},
+                {"text", "text(\"\", width * 0.5, height * 0.5, size: 64, align: center, valign: middle, color: )"},
+                {"shader_rect", "shader_rect(0, 0, width, height, \"bg.mssl\", p0: 0, p1: global_time)"},
+                {"shader", "shader(\"fx.mssl\", p0: 0.5, p1: global_time)"},
+                {"spring", "spring(time, 3.0, 0.5)"},
+                {"ease", "ease(clamp(time, 0.0, 1.0), quint_out)"},
+                {"pulse", "pulse(global_time, kicks, 0.14)"},
+                {"since_last", "since_last(global_time, kicks)"},
+                {"load_csv", "load_csv(\"data.csv\", col: \"t\")"},
+                {"load_srt", "load_srt(\"subs.srt\", col: \"text\")"},
+            }};
+            std::unordered_set<std::string_view> has_snippet;
+            for (const auto& [lbl, sig] : kSnippets) {
+                has_snippet.insert(lbl);
+                add(lbl, lbl, "fn", sig);
+            }
+            for (std::string_view fn : maslFunctions()) {
+                if (has_snippet.find(fn) != has_snippet.end()) continue;
+                add(std::string(fn), std::string(fn), "fn", "MASL 1.0 builtin function");
+            }
+            for (std::string_view bi : maslBuiltins()) add(std::string(bi), std::string(bi), "var", "MASL builtin / constant");
         }
-        for (std::string_view fn : maslFunctions()) {
-            if (has_snippet.find(fn) != has_snippet.end()) continue;
-            add(std::string(fn), std::string(fn), "fn", "MASL 0.7.1 builtin function");
-        }
-        for (std::string_view bi : maslBuiltins()) add(std::string(bi), std::string(bi), "var", "MASL builtin / constant");
     }
 
     // Score & deduplicate matches

@@ -3,10 +3,17 @@
 #include "dsp/StftWorker.hpp"
 #include "engine/OfflineExporter.hpp"
 #include "state/ProjectState.hpp"
+#include "state/VisualGraph.hpp"
+#include "state/MaslSourcePatcher.hpp"
+#include "state/MaslTimelineModel.hpp"
+#include "engine/MaslVideoExporter.hpp"
 #include "ui/CodeEditorModel.hpp"
 
 #include <wauvio/core/watermark.hpp>
 #include <wauvio/ext/files/converter.hpp>
+#ifdef MELOVIO_HAS_MASL
+#include <masl.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -257,6 +264,31 @@ static int codeModelTokenizesAndCompletes() {
     const std::string dyn_buf = "@";
     const auto dcomps = collectCompletions(CodeLanguage::WauvioScore, dyn_buf, dyn_buf.size());
     CHECK(dcomps.size() >= 6u);
+
+    // MASL 1.0 suite extension detection, tokenization & completion
+    CHECK(detectCodeLanguageFromPath("fx/waves.mssl") == CodeLanguage::Mssl);
+    CHECK(detectCodeLanguageFromPath("models/totem.MSSO") == CodeLanguage::Masl);
+    CHECK(detectCodeLanguageFromPath("models/totem.msobj") == CodeLanguage::MsObj3D);
+    CHECK(detectCodeLanguageFromPath("scenes/stage.msscene") == CodeLanguage::MsScene3D);
+    CHECK(detectCodeLanguageFromPath("song.wscore") == CodeLanguage::WauvioScore);
+    CHECK(detectCodeLanguageFromPath("main.masl") == CodeLanguage::Masl);
+
+    bool mb = false;
+    const auto mt1 = tokenizeLine(CodeLanguage::Mssl, "shader \"w\" { param speed: 1.5 }", mb);
+    CHECK(!mt1.empty() && mt1[0].kind == TokenKind::Keyword && mt1[1].kind == TokenKind::String);
+    const auto mssl_comps = collectCompletions(CodeLanguage::Mssl, "sdf_r", 5u);
+    CHECK(!mssl_comps.empty() && mssl_comps[0].label == "sdf_ring");
+
+    const auto ot1 = tokenizeLine(CodeLanguage::MsObj3D, "smooth_union(k: 0.2) { torus(major: 1) }", mb);
+    CHECK(!ot1.empty() && ot1[0].kind == TokenKind::Keyword);
+    const auto obj_syms = extractDeclaredSymbols(CodeLanguage::MsObj3D, "object totem {\n  material glow {}\n}");
+    CHECK(std::find(obj_syms.begin(), obj_syms.end(), "totem") != obj_syms.end());
+    CHECK(std::find(obj_syms.begin(), obj_syms.end(), "glow") != obj_syms.end());
+
+    const auto st1 = tokenizeLine(CodeLanguage::MsScene3D, "camera3d main { pos: (0, 1, 4) }", mb);
+    CHECK(!st1.empty() && st1[0].kind == TokenKind::Keyword);
+    const auto sc_comps = collectCompletions(CodeLanguage::MsScene3D, "cam", 3u);
+    CHECK(!sc_comps.empty() && sc_comps[0].label == "camera3d");
     return 0;
 }
 
@@ -303,6 +335,482 @@ static int ideHelpersAutoCloseAndIndent() {
     return 0;
 }
 
+#ifdef MELOVIO_HAS_MASL
+static int masl10MsslAndUpgrades() {
+    masl_engine_t* eng = masl_create(2u * 1024u * 1024u);
+    CHECK(eng != nullptr);
+
+    // 1. Draw .mssl transpilation (hex, type inference, fn, named-arg stripping, audio uniforms)
+    const std::string draw_mssl = R"MSSL(
+shader "waves" (draw) {
+  param speed: 2.0
+  color glow: #38D9C8
+  color deep: #131418
+  fn pulse_val(x) {
+    return 0.5 + 0.5 * sin(x)
+  }
+  pixel {
+    let p = uv - vec2(0.5, 0.5)
+    let ring = sdf_ring(p, r: 0.25, width: 0.04)
+    let k = pulse_val(uv.x * 8.0 + time * speed + bass)
+    let col = mix(deep, glow, k)
+    out with_alpha(col, 1.0 - smoothstep(0.0, 0.02, ring))
+  }
+}
+)MSSL";
+    CHECK(masl_compile_mssl_to_glsl(eng, draw_mssl.data(), draw_mssl.size(), true));
+    const std::string draw_glsl = masl_get_transpiled_glsl(eng);
+    CHECK(draw_glsl.find("#version 330 core") != std::string::npos);
+    CHECK(draw_glsl.find("uAudio") != std::string::npos);
+    CHECK(draw_glsl.find("uBeat") != std::string::npos);
+    CHECK(draw_glsl.find("sdf_ring(p, 0.25, 0.04)") != std::string::npos);
+    CHECK(draw_glsl.find("vec4 col = mix(deep, glow, k);") != std::string::npos);
+    CHECK(draw_glsl.find("float pulse_val(float x)") != std::string::npos);
+
+    // 2. Post .mssl transpilation (`sample(` -> `mssl_sample(` avoiding GLSL reserved keyword)
+    const std::string post_mssl = R"MSSL(
+shader "shift" (post) {
+  param shift: 0.01
+  pixel {
+    let r = sample(uv + vec2(shift, 0.0)).r
+    let g = sample(uv).g
+    let b = sample(uv - vec2(shift, 0.0)).b
+    out vec4(r, g, b, 1.0)
+  }
+}
+)MSSL";
+    CHECK(masl_compile_mssl_to_glsl(eng, post_mssl.data(), post_mssl.size(), false));
+    const std::string post_glsl = masl_get_transpiled_glsl(eng);
+    CHECK(post_glsl.find("mssl_sample(") != std::string::npos);
+    CHECK(post_glsl.find("sample(") == post_glsl.find("mssl_sample(") + 5u);
+
+    // Error reporting on missing pixel {} block
+    const std::string bad_mssl = "shader \"broken\" (draw) { param x: 1.0 }";
+    CHECK(!masl_compile_mssl_to_glsl(eng, bad_mssl.data(), bad_mssl.size(), true));
+    CHECK(std::string(masl_get_error(eng)).find("pixel") != std::string::npos);
+
+    // 3. Live preview compilation for both draw and post .mssl
+    CHECK(masl_compile_mssl_preview(eng, draw_mssl.data(), draw_mssl.size()));
+    CHECK(masl_eval_frame(eng, 0.5f) != nullptr);
+    CHECK(masl_get_draw_cmd_count(eng) >= 1u);
+    CHECK(masl_compile_mssl_preview(eng, post_mssl.data(), post_mssl.size()));
+    CHECK(masl_eval_frame(eng, 0.5f) != nullptr);
+    CHECK(masl_get_draw_cmd_count(eng) >= 2u);
+
+    // 4. .masl script loading temp .mssl files with named args (draw + post)
+    const fs::path wave_path = kDir / "wave.mssl";
+    const fs::path fx_path = kDir / "fx.mssl";
+    { std::ofstream f(wave_path); f << draw_mssl; }
+    { std::ofstream f(fx_path); f << post_mssl; }
+    const fs::path masl_path = kDir / "scene.masl";
+    const std::string masl_src = R"MASL(
+canvas 640x360 @ 60fps
+shot "s1" (4s) {
+  shader_rect(0, 0, width, height, "wave.mssl", speed: 2.5, glow: #38D9C8)
+  post { shader("fx.mssl", shift: 0.02) }
+}
+)MASL";
+    { std::ofstream f(masl_path); f << masl_src; }
+    CHECK(masl_compile_with_path(eng, masl_src.data(), masl_src.size(), masl_path.string().c_str()));
+    CHECK(masl_eval_frame(eng, 1.0f) != nullptr);
+    CHECK(masl_get_draw_cmd_count(eng) == 1u);
+    float bbox[4]{};
+    uint32_t sline = 0u, ptype = 0u;
+    CHECK(masl_get_draw_cmd_bounds(eng, 0u, bbox, &sline, &ptype));
+    CHECK(sline == 4u);
+    CHECK(std::fabs(bbox[2] - 640.0f) < 1.0f && std::fabs(bbox[3] - 360.0f) < 1.0f);
+
+    // 5. 64-stop keyframes() (> old 32-stop limit)
+    std::string kf_src = "canvas 640x360 @ 60fps\nshot \"kf\" (64s) {\n  let x = keyframes(";
+    for (int i = 0; i < 64; ++i) {
+        if (i > 0) kf_src += ", ";
+        kf_src += std::to_string(i) + "s: " + std::to_string(i * 10);
+    }
+    kf_src += ")\n  rect(x, 10, 20, 20, fill: #FFFFFF)\n}\n";
+    CHECK(masl_compile(eng, kf_src.data(), kf_src.size()));
+    CHECK(masl_eval_frame(eng, 50.5f) != nullptr);
+    CHECK(masl_get_draw_cmd_bounds(eng, 0u, bbox, &sline, &ptype));
+    CHECK(std::fabs(bbox[0] - 505.0f) < 1.0f);
+    CHECK(sline == 4u);
+
+    // 6. cubic_bezier(t, x1, y1, x2, y2) easing builtin
+    const std::string bez_src = R"MASL(
+canvas 640x360 @ 60fps
+shot "bez" (1s) {
+  let e0 = cubic_bezier(0.0, 0.25, 0.1, 0.25, 1.0)
+  let em = cubic_bezier(0.5, 0.25, 0.1, 0.25, 1.0)
+  let e1 = cubic_bezier(1.0, 0.25, 0.1, 0.25, 1.0)
+  rect(e0 * 100.0, 0, 10, 10, fill: #FFFFFF)
+  rect(em * 100.0, 20, 10, 10, fill: #FFFFFF)
+  rect(e1 * 100.0, 40, 10, 10, fill: #FFFFFF)
+}
+)MASL";
+    CHECK(masl_compile(eng, bez_src.data(), bez_src.size()));
+    CHECK(masl_eval_frame(eng, 0.2f) != nullptr);
+    CHECK(masl_get_draw_cmd_count(eng) == 3u);
+    CHECK(masl_get_draw_cmd_bounds(eng, 0u, bbox, &sline, &ptype));
+    CHECK(std::fabs(bbox[0] - 0.0f) < 0.1f && sline == 7u);
+    CHECK(masl_get_draw_cmd_bounds(eng, 1u, bbox, &sline, &ptype));
+    CHECK(bbox[0] > 70.0f && bbox[0] < 90.0f && sline == 8u); // CSS ease at 0.5 is ~0.802
+    CHECK(masl_get_draw_cmd_bounds(eng, 2u, bbox, &sline, &ptype));
+    CHECK(std::fabs(bbox[0] - 100.0f) < 0.1f && sline == 9u);
+
+    masl_destroy(eng);
+    return 0;
+}
+#endif
+
+static int visualGraphCaskAndCodegen() {
+    // 1. Starter draw & post graphs compile to valid .mssl
+    VisualGraphDoc draw = makeStarterDrawGraph();
+    CHECK(!draw.compiled_mssl.empty());
+    CHECK(draw.graph_kind == "shader_draw");
+    CHECK(draw.compiled_mssl.find("shader \"neon_ring_waves\" (draw)") != std::string::npos);
+
+    VisualGraphDoc post = makeStarterPostGraph();
+    CHECK(!post.compiled_mssl.empty());
+    CHECK(post.graph_kind == "shader_post");
+    CHECK(post.compiled_mssl.find("shader \"audio_tint_post\" (post)") != std::string::npos);
+
+    // 2. Cycle detection rejects self-loops & indirect cycles, permits valid DAG edges
+    CHECK(visualGraphWouldCreateCycle(draw, 1u, 1u));   // self-loop
+    CHECK(visualGraphWouldCreateCycle(draw, 9u, 1u));   // output -> uv creates cycle
+    CHECK(visualGraphWouldCreateCycle(draw, 8u, 2u));   // mix -> time creates cycle
+    CHECK(!visualGraphWouldCreateCycle(draw, 2u, 7u));  // valid new forward edge
+
+    // 3. Cask v1 .msvsm save/load round-trip preserves nodes, links, params & embedded compiled_mssl
+    const fs::path msvsm_path = kDir / "test_shader.msvsm";
+    std::string err;
+    CHECK(saveVisualGraphCask(msvsm_path.string(), draw, err));
+    CHECK(isMsvsmPath(msvsm_path.string()));
+    CHECK(!isMsvsmPath("test_shader.mssl"));
+
+    VisualGraphDoc loaded;
+    CHECK(loadVisualGraphCask(msvsm_path.string(), loaded, err));
+    CHECK(loaded.version == draw.version);
+    CHECK(loaded.name == draw.name);
+    CHECK(loaded.graph_kind == draw.graph_kind);
+    CHECK(loaded.nodes.size() == draw.nodes.size());
+    CHECK(loaded.links.size() == draw.links.size());
+    CHECK(loaded.compiled_mssl == draw.compiled_mssl);
+    CHECK(!loaded.nodes[2].params.empty() && loaded.nodes[2].params[0].str == "wave_speed");
+
+    // 4. End-to-end: generated .mssl compiles cleanly through MASL 1.0 transpiler & live preview
+#ifdef MELOVIO_HAS_MASL
+    masl_engine_t* eng = masl_create(2u * 1024u * 1024u);
+    CHECK(eng != nullptr);
+    CHECK(masl_compile_mssl_to_glsl(eng, draw.compiled_mssl.data(), draw.compiled_mssl.size(), true));
+    CHECK(masl_compile_mssl_preview(eng, draw.compiled_mssl.data(), draw.compiled_mssl.size()));
+    CHECK(masl_eval_frame(eng, 0.5f) != nullptr);
+
+    CHECK(masl_compile_mssl_to_glsl(eng, post.compiled_mssl.data(), post.compiled_mssl.size(), false));
+    CHECK(masl_compile_mssl_preview(eng, post.compiled_mssl.data(), post.compiled_mssl.size()));
+    CHECK(masl_eval_frame(eng, 0.5f) != nullptr);
+    masl_destroy(eng);
+#endif
+    return 0;
+}
+
+int maslSourcePatcherAndPresets() {
+    using namespace melovio::state;
+
+    // 1. Preset catalog non-empty and formats cleanly at drop coords
+    const auto& cat = maslPresetCatalog();
+    CHECK(cat.size() >= 8u);
+    for (std::size_t i = 0u; i < cat.size(); ++i) {
+        const std::string code = formatMaslPreset(i, 420.0f, 310.0f, 1280.0f, 720.0f);
+        CHECK(!code.empty());
+    }
+    const std::string drop_shader = formatMaslShaderDrop("neon.mssl", 640.0f, 360.0f, 1280.0f, 720.0f);
+    CHECK(drop_shader.find("shader_rect(") == 0u);
+    CHECK(drop_shader.find("\"neon.mssl\"") != std::string::npos);
+
+    // 2. Smart shot/layer insertion returns exact 1-based line number
+    std::string script = R"MASL(canvas 1280x720 @ 60fps
+shot "intro" (2.0s) {
+  layer bg {
+    rect(0, 0, width, height, fill: #0B0C0F)
+  }
+  layer fg {
+    text("Hello \"World\"", width * 0.5, height * 0.4, size: 64, color: #ECEFF5)
+  }
+}
+)MASL";
+    const std::string circle_stmt = formatMaslPreset(0u, 500.0f, 320.0f, 1280.0f, 720.0f);
+    const MaslInsertResult ins = insertMaslStatementInShot(script, circle_stmt, "intro");
+    CHECK(ins.inserted);
+    CHECK(ins.inserted_line == 8);
+
+    // 3. Call parser handles literals, ratios, hex colors, with_alpha(), and escaped strings
+    const ParsedMaslCall txt_call = parseMaslCallAtLine(script, 7);
+    CHECK(txt_call.valid && txt_call.fn_name == "text");
+    CHECK(txt_call.positional(0) && txt_call.positional(0)->is_string &&
+          txt_call.positional(0)->string_val == "Hello \"World\"");
+    CHECK(txt_call.positional(1) && txt_call.positional(1)->is_dim_ratio &&
+          txt_call.positional(1)->dim_axis == 'w' && std::fabs(txt_call.positional(1)->dim_ratio - 0.5f) < 1e-4f);
+    CHECK(txt_call.named("size") && txt_call.named("size")->is_numeric &&
+          std::fabs(txt_call.named("size")->numeric_val - 64.0f) < 1e-4f);
+    CHECK(txt_call.named("color") && txt_call.named("color")->is_color &&
+          !txt_call.named("color")->color_uses_with_alpha);
+
+    const ParsedMaslCall cir_call = parseMaslCallAtLine(script, ins.inserted_line);
+    CHECK(cir_call.valid && cir_call.fn_name == "circle");
+    CHECK(cir_call.named("fill") && cir_call.named("fill")->is_color &&
+          cir_call.named("fill")->color_uses_with_alpha);
+    CHECK(cir_call.namedOrPositional("r", 2) && cir_call.namedOrPositional("r", 2)->is_numeric);
+
+    // Multi-line call + upsert
+    std::string multi = "rounded_rect(10, 20, 200, 100,\n  r: 12, fill: #38D9C8)\n";
+    const ParsedMaslCall mc = parseMaslCallAtLine(multi, 1);
+    CHECK(mc.valid && mc.fn_name == "rounded_rect");
+    CHECK(mc.namedOrPositional("r", 4) && std::fabs(mc.namedOrPositional("r", 4)->numeric_val - 12.0f) < 1e-4f);
+    CHECK(upsertMaslNamedArg(multi, mc, "stroke", "#9678FF"));
+    CHECK(multi.find("stroke: #9678FF") != std::string::npos);
+
+    // 4. End-to-end with MASL 1.0: compile, pick bounds at inserted_line, patch x/y/r/fill, re-check bbox, delete
+#ifdef MELOVIO_HAS_MASL
+    masl_engine_t* eng = masl_create(2u * 1024u * 1024u);
+    CHECK(eng != nullptr);
+    CHECK(masl_compile(eng, script.data(), script.size()));
+    CHECK(masl_eval_frame(eng, 0.25f) != nullptr);
+
+    const uint32_t initial_cmds = masl_get_draw_cmd_count(eng);
+    bool found = false;
+    for (uint32_t i = 0u; i < initial_cmds; ++i) {
+        float bb[4]{};
+        uint32_t sl = 0u, pt = 0u;
+        if (masl_get_draw_cmd_bounds(eng, i, bb, &sl, &pt) && static_cast<int>(sl) == ins.inserted_line) {
+            const float cx = (bb[0] + bb[2]) * 0.5f;
+            const float cy = (bb[1] + bb[3]) * 0.5f;
+            CHECK(std::fabs(cx - 500.0f) < 2.0f);
+            CHECK(std::fabs(cy - 320.0f) < 2.0f);
+            found = true;
+            break;
+        }
+    }
+    CHECK(found);
+
+    // Patch position, radius, and fill atomically
+    const ParsedMaslCall c2 = parseMaslCallAtLine(script, ins.inserted_line);
+    const float new_col[4] = {0.95f, 0.72f, 0.29f, 0.80f};
+    CHECK(applyMaslPatches(script, {
+        {c2.positional(0)->value_start, c2.positional(0)->value_end, "740"},
+        {c2.positional(1)->value_start, c2.positional(1)->value_end, "410"},
+        {c2.named("r")->value_start, c2.named("r")->value_end, "80"},
+        {c2.named("fill")->value_start, c2.named("fill")->value_end, formatMaslColor(new_col, true)},
+    }));
+    CHECK(masl_compile(eng, script.data(), script.size()));
+    CHECK(masl_eval_frame(eng, 0.25f) != nullptr);
+    bool found_moved = false;
+    for (uint32_t i = 0u; i < masl_get_draw_cmd_count(eng); ++i) {
+        float bb[4]{};
+        uint32_t sl = 0u, pt = 0u;
+        if (masl_get_draw_cmd_bounds(eng, i, bb, &sl, &pt) && static_cast<int>(sl) == ins.inserted_line) {
+            CHECK(std::fabs((bb[0] + bb[2]) * 0.5f - 740.0f) < 2.0f);
+            CHECK(std::fabs((bb[1] + bb[3]) * 0.5f - 410.0f) < 2.0f);
+            CHECK(std::fabs((bb[2] - bb[0]) - 160.0f) < 3.0f);
+            found_moved = true;
+            break;
+        }
+    }
+    CHECK(found_moved);
+
+    // Delete the inserted circle and confirm command count drops
+    CHECK(deleteMaslCallAtLine(script, ins.inserted_line));
+    CHECK(masl_compile(eng, script.data(), script.size()));
+    CHECK(masl_eval_frame(eng, 0.25f) != nullptr);
+    CHECK(masl_get_draw_cmd_count(eng) < initial_cmds);
+    masl_destroy(eng);
+#endif
+    return 0;
+}
+
+int maslTimelineKeyframesAndVideoExport() {
+    using namespace melovio::state;
+    using namespace melovio::engine;
+
+    // 1. Shot parsing, trimming, append, duplicate, swap, delete
+    std::string script = R"MASL(canvas 1280x720 @ 60fps
+shot "intro" (2.0s) {
+  layer bg {
+    rect(0, 0, width, height, fill: #0B0C0F)
+  }
+}
+)MASL";
+    CHECK(appendMaslShot(script, "outro", 3.5f));
+    auto shots = parseMaslShots(script);
+    CHECK(shots.size() == 2u);
+    CHECK(shots[0].name == "intro" && std::fabs(shots[0].duration_sec - 2.0f) < 1e-3f);
+    CHECK(shots[1].name == "outro" && std::fabs(shots[1].start_sec - 2.0f) < 1e-3f);
+    CHECK(std::fabs(shots[1].duration_sec - 3.5f) < 1e-3f);
+
+    CHECK(patchMaslShotDuration(script, 0u, 4.25f));
+    shots = parseMaslShots(script);
+    CHECK(std::fabs(shots[0].duration_sec - 4.25f) < 1e-3f);
+    CHECK(std::fabs(shots[1].start_sec - 4.25f) < 1e-3f);
+
+    CHECK(swapMaslShots(script, 0u, 1u));
+    shots = parseMaslShots(script);
+    CHECK(shots[0].name == "outro" && shots[1].name == "intro");
+
+    CHECK(duplicateMaslShot(script, 0u));
+    shots = parseMaslShots(script);
+    CHECK(shots.size() == 3u && shots[1].name == "outro_copy");
+    CHECK(deleteMaslShot(script, 1u));
+    shots = parseMaslShots(script);
+    CHECK(shots.size() == 2u);
+
+    // 2. keyframes() insertion, parsing, eval, patching, and MASL 1.0 compile
+    CHECK(maslEaseNames().size() == 17u);
+    CHECK(insertStarterKeyframeTrack(script, "kf_alpha", "intro").inserted);
+    auto kfs = parseMaslKeyframeTracks(script);
+    CHECK(kfs.size() == 1u && kfs[0].label == "kf_alpha");
+    CHECK(kfs[0].stops.size() == 3u);
+    CHECK(std::fabs(evalMaslKeyframeTrack(kfs[0], 0.0f) - 0.0f) < 1e-3f);
+    CHECK(std::fabs(evalMaslKeyframeTrack(kfs[0], 1.0f) - 1.0f) < 1e-3f);
+    CHECK(evalMaslKeyframeTrack(kfs[0], 0.5f) > 0.6f); // quad_out accelerates early
+
+    auto new_stops = kfs[0].stops;
+    new_stops.push_back({3.0f, 0.9f, "cubic_inout"});
+    CHECK(patchMaslKeyframeTrack(script, kfs[0], std::move(new_stops)));
+    kfs = parseMaslKeyframeTracks(script);
+    CHECK(kfs[0].stops.size() == 4u && kfs[0].stops[3].ease == "cubic_inout");
+
+    // 3. cubic_bezier() insertion, parsing, eval, patching, and MASL 1.0 compile
+    CHECK(insertStarterBezier(script, "bz_pop", "intro").inserted);
+    auto bzs = parseMaslBezierCalls(script);
+    CHECK(bzs.size() == 1u && bzs[0].label == "bz_pop");
+    CHECK(std::fabs(evalCubicBezierCurve(0.0f, 0.22f, 1.0f, 0.36f, 1.0f)) < 1e-3f);
+    CHECK(std::fabs(evalCubicBezierCurve(1.0f, 0.22f, 1.0f, 0.36f, 1.0f) - 1.0f) < 1e-3f);
+    CHECK(patchMaslBezierCall(script, bzs[0], 0.34f, 1.4f, 0.64f, 1.0f));
+    bzs = parseMaslBezierCalls(script);
+    CHECK(std::fabs(bzs[0].y1 - 1.4f) < 1e-2f);
+
+#ifdef MELOVIO_HAS_MASL
+    masl_engine_t* eng = masl_create(2u * 1024u * 1024u);
+    CHECK(eng != nullptr);
+    CHECK(masl_compile(eng, script.data(), script.size()));
+    CHECK(masl_get_shot_count(eng) == 2u);
+    CHECK(masl_eval_frame(eng, 0.5f) != nullptr);
+    masl_destroy(eng);
+#endif
+
+    // 4. FFmpeg MP4 command builder + real tiny encode if ffmpeg is installed
+    VideoExportConfig cfg{};
+    cfg.output_mp4 = (kDir / "phase4_test.mp4").string();
+    cfg.width = 64u;
+    cfg.height = 64u;
+    cfg.fps = 30.0f;
+    cfg.audio_path = (kDir / "fake.wav").string();
+    cfg.metadata.title = "Phase 4 Test";
+    cfg.metadata.artist = "Melovio";
+    const std::string cmd = MaslVideoPipe::buildFfmpegCommand(cfg);
+    CHECK(cmd.find("-f rawvideo -pix_fmt rgba") != std::string::npos);
+    CHECK(cmd.find("pad=ceil(iw/2)*2:ceil(ih/2)*2") != std::string::npos);
+    CHECK(cmd.find("-c:a aac") != std::string::npos);
+    CHECK(cmd.find("title=Phase 4 Test") != std::string::npos);
+
+    if (MaslVideoPipe::isFfmpegAvailable()) {
+        cfg.audio_path.clear();
+        MaslVideoPipe pipe;
+        std::string err;
+        CHECK(pipe.open(cfg, err));
+        std::vector<uint8_t> rgba(64u * 64u * 4u, 200u);
+        for (int f = 0; f < 6; ++f) {
+            CHECK(pipe.writeRgbaFrame(rgba.data(), rgba.size(), err));
+        }
+        CHECK(pipe.close(err));
+        CHECK(fs::exists(cfg.output_mp4) && fs::file_size(cfg.output_mp4) > 0u);
+    }
+    return 0;
+}
+
+#ifdef MELOVIO_HAS_MASL
+int masl10Sdf3DAndScene3D() {
+    const std::string obj_src = R"MSOBJ(
+object "crystal_totem" {
+  material accent { color: #9678FF, style: toon, glow: 0.45 }
+  smooth_union(k: 0.18) {
+    box(size: (0.8, 1.2, 0.8), round: 0.12)
+    translate(0.0, 0.85, 0.0) {
+      sphere(r: 0.45)
+    }
+  }
+}
+)MSOBJ";
+
+    const std::string scene_src = R"MSSCENE(
+import "crystal_totem.msobj"
+scene "stage_01" {
+  sky { top: #0B0C0F, bottom: #1A1C22 }
+  fog { color: #131418, density: 0.06 }
+  camera3d main { pos: (0, 1.6, 4.5), target: (0, 0.4, 0), fov: 50 }
+  light key { kind: directional, dir: (-0.5, 0.8, 0.4), color: #ECEFF5 }
+  light rim { kind: point, pos: (2.2, 1.4, -1.8), color: #38D9C8 }
+  place crystal_totem {
+    pos: (0, sin(time * 2.0) * 0.15, 0)
+    rot: (0, time * 30, 0)
+  }
+}
+)MSSCENE";
+
+    masl_engine_t* eng = masl_create(2u * 1024u * 1024u);
+    CHECK(eng != nullptr);
+
+    // 1. Standalone .msobj compilation & GLSL verification
+    CHECK(masl_compile_sdf3d_to_glsl(eng, obj_src.data(), obj_src.size(), false, nullptr));
+    const std::string obj_glsl = masl_get_transpiled_glsl(eng);
+    CHECK(obj_glsl.find("map_scene") != std::string::npos);
+    CHECK(obj_glsl.find("sdBox") != std::string::npos);
+    CHECK(obj_glsl.find("sdSphere") != std::string::npos);
+    CHECK(obj_glsl.find("opSmoothU") != std::string::npos);
+    CHECK(obj_glsl.find("oColor") != std::string::npos);
+
+    // 2. Preview + interactive camera override
+    CHECK(masl_compile_sdf3d_preview(eng, obj_src.data(), obj_src.size(), false, nullptr, nullptr, nullptr, 0u));
+    const float cpos[3] = {2.0f, 1.8f, 3.8f};
+    const float ctgt[3] = {0.0f, 0.4f, 0.0f};
+    masl_set_sdf3d_preview_camera(eng, cpos, ctgt, 45.0f, true, 1);
+    CHECK(masl_eval_frame(eng, 0.5f) != nullptr);
+
+    // 3. In-memory .msscene importing .msobj without disk files
+    const char* mem_names[1] = {"crystal_totem.msobj"};
+    const char* mem_srcs[1]  = {obj_src.c_str()};
+    CHECK(masl_compile_sdf3d_preview(eng, scene_src.data(), scene_src.size(), true, nullptr, mem_names, mem_srcs, 1u));
+    CHECK(masl_eval_frame(eng, 1.0f) != nullptr);
+
+    // 4. End-to-end .masl calling scene3d() with external files on disk
+    const fs::path obj_path = kDir / "crystal_totem.msobj";
+    const fs::path scn_path = kDir / "stage_01.msscene";
+    const fs::path masl_path = kDir / "scene3d_host.masl";
+    { std::ofstream o(obj_path); o << obj_src; }
+    { std::ofstream s(scn_path); s << scene_src; }
+    const std::string masl_src = R"MASL(canvas 1280x720 @ 60fps
+shot "main" (2.0s) {
+  layer stage3d {
+    scene3d(0, 0, width, height, "stage_01.msscene", grid: 0, shading: 0)
+  }
+}
+)MASL";
+    CHECK(masl_compile_with_path(eng, masl_src.data(), masl_src.size(), masl_path.string().c_str()));
+    CHECK(masl_get_import_count(eng) >= 2u); // tracks stage_01.msscene AND crystal_totem.msobj
+    CHECK(masl_eval_frame(eng, 0.25f) != nullptr);
+    CHECK(masl_get_draw_cmd_count(eng) >= 1u);
+    float bb[4]{};
+    uint32_t sline = 0u, ptype = 0u;
+    CHECK(masl_get_draw_cmd_bounds(eng, 0u, bb, &sline, &ptype));
+    CHECK(ptype == 13u && sline > 0u); // PrimType::ShaderRect
+
+    // 5. Invalid .msobj returns false with diagnostic
+    const std::string bad_obj = "object \"broken\" { bogus_prim(1) }";
+    CHECK(!masl_compile_sdf3d_to_glsl(eng, bad_obj.data(), bad_obj.size(), false, nullptr));
+    CHECK(std::strlen(masl_get_error(eng)) > 0u);
+
+    masl_destroy(eng);
+    return 0;
+}
+#endif
+
 int main() {
     fs::create_directories(kDir);
     RUN(wavExportPreservesWatermarkAndWritesCredits);
@@ -310,6 +818,13 @@ int main() {
     RUN(spectrogramZoomSlicesTimeAndFrequency);
     RUN(codeModelTokenizesAndCompletes);
     RUN(ideHelpersAutoCloseAndIndent);
+#ifdef MELOVIO_HAS_MASL
+    RUN(masl10MsslAndUpgrades);
+    RUN(masl10Sdf3DAndScene3D);
+#endif
+    RUN(visualGraphCaskAndCodegen);
+    RUN(maslSourcePatcherAndPresets);
+    RUN(maslTimelineKeyframesAndVideoExport);
     std::error_code ec;
     fs::remove_all(kDir, ec);
     return 0;

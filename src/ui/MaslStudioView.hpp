@@ -1,8 +1,11 @@
 #pragma once
 
 #include "../engine/EngineBridge.hpp"
+#include "../engine/MaslVideoExporter.hpp"
 #include "../state/ProjectState.hpp"
 #include "CodeEditor.hpp"
+#include "DslDocs.hpp"
+#include "NodeGraphView.hpp"
 
 #include <masl.h>
 
@@ -15,6 +18,10 @@ namespace melovio::ui {
 struct MaslStudioActions {
     bool request_open_masl = false;
     bool request_save_masl_as = false;
+    bool request_open_msvsm = false;
+    bool request_save_msvsm_as = false;
+    bool request_export_mp4 = false;
+    int request_animate_layout = -1; ///< -1 none, 0..3 = Stage/Code/Nodes/Scene3D
 };
 
 struct MaslScriptTab {
@@ -49,8 +56,18 @@ public:
     /// Opens a new empty module tab in the editor.
     void newModuleTab();
 
+    /// Opens a new template tab for a MASL-family format (.mssl, .msobj, .msscene).
+    void newTemplateTab(CodeLanguage lang);
+
     /// Saves the active tab to disk. If it's the entry script, links it to Project::masl.
     bool saveScriptToFile(const std::string& path);
+
+    /// Opens / saves a `.msvsm` (Cask v1) visual shader graph.
+    bool openVisualGraphFromFile(const std::string& path);
+    bool saveVisualGraphToFile(const std::string& path);
+
+    /// Opens generated `.mssl` code in a new editor tab and selects it.
+    void ejectMsslToTab(const std::string& name, const std::string& mssl_src);
 
     /// Saves the active tab in-place if it has a path; returns false if Save As is needed.
     bool saveCurrentScript();
@@ -64,6 +81,10 @@ public:
     /// Compiles the entry script tab into the MASL VM and syncs GL assets.
     bool compileCurrentScript();
 
+    /// Starts pipelined MP4 video export via FFmpeg.
+    bool startMp4Export(const std::string& output_mp4_path);
+    bool isExportingMp4() const noexcept { return mp4_exporting_; }
+
     bool hasUnsavedScript() const noexcept;
     const std::string& statusMessage() const noexcept { return status_msg_; }
 
@@ -75,15 +96,108 @@ private:
     bool loadFileIntoTab(const std::string& path, bool make_entry, bool compile_after);
     void closeTab(int index);
     void parseErrorLine();
+    void compileActiveMssl(const MaslScriptTab& tab);
+    void compileGraphMsslPreview();
+    void rebuildFramePickItems();
+    std::string activeShotNameAt(float eval_t) const;
+    void insertPresetIntoEntry(const std::string& statement);
+    void applyGizmoDrag(ImVec2 cur_canvas, float canvas_w, float canvas_h, bool snap);
+    void nudgeSelectedElement(float dx, float dy, float canvas_w, float canvas_h);
+    void renderSelectedElementInspector(float canvas_w, float canvas_h);
+    void stepMp4Export();
+    void cancelMp4Export();
+    void renderMaslTimeline(float eval_t, float max_dur, std::uint32_t sr, MaslStudioActions& actions);
+    void compileSdf3DPreview();
+    void render3DViewport(float eval_t);
+    CodeLanguage tabLanguage(const MaslScriptTab& tab) const;
     std::vector<std::string> collectOtherTabSymbols(int exclude_tab) const;
+
+    struct ViewportPickItem {
+        int source_line = 0;
+        std::uint32_t prim_type = 0u;
+        float bbox[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        std::string label;
+    };
+
+    enum class GizmoHandle {
+        None,
+        Move,
+        ResizeNW,
+        ResizeNE,
+        ResizeSW,
+        ResizeSE,
+        CircleRadius,
+        LineP0,
+        LineP1
+    };
 
     melovio::state::Project& project_;
     melovio::engine::EngineBridge& engine_;
 
     masl_engine_t* masl_engine_ = nullptr;
+    masl_engine_t* mssl_preview_engine_ = nullptr;
     masl_gl_renderer_t* masl_gl_ = nullptr;
     std::uint32_t gl_w_ = 0u;
     std::uint32_t gl_h_ = 0u;
+
+    // Phase 5: Procedural 3D SDF preview engine & orbit camera
+    masl_engine_t* sdf3d_preview_engine_ = nullptr;
+    masl_gl_renderer_t* sdf3d_gl_ = nullptr;
+    std::uint32_t sdf3d_gl_w_ = 0u;
+    std::uint32_t sdf3d_gl_h_ = 0u;
+    float cam3d_yaw_ = 0.55f;
+    float cam3d_pitch_ = 0.32f;
+    float cam3d_dist_ = 4.6f;
+    float cam3d_target_[3] = {0.0f, 0.35f, 0.0f};
+    float cam3d_fov_ = 50.0f;
+    bool cam3d_show_grid_ = true;
+    int cam3d_shading_ = 0; // 0 = Lit, 1 = Normals, 2 = Clay
+    bool cam3d_animate_ = true;
+    bool sdf3d_ok_ = false;
+    bool show_sdf3d_glsl_ = false;
+    std::string sdf3d_error_;
+    std::string sdf3d_glsl_;
+    std::string sdf3d_last_sig_;
+    int sdf3d_selected_tab_ = -1;
+
+    NodeGraphView node_graph_;
+    bool graph_preview_dirty_ = true;
+    bool graph_mssl_ok_ = false;
+    std::string graph_mssl_error_;
+
+    bool show_gizmos_ = true;
+    bool snap_to_grid_ = false;
+    int selected_source_line_ = 0;
+    float last_eval_t_ = 0.0f;
+    std::vector<ViewportPickItem> frame_pick_items_;
+    GizmoHandle active_gizmo_ = GizmoHandle::None;
+    ImVec2 gizmo_drag_start_canvas_{0.0f, 0.0f};
+    float gizmo_start_bbox_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::string gizmo_start_source_;
+    bool gizmo_drag_moved_ = false;
+
+    // Phase 4: Timeline, Dope Sheet, Curve Editor & pipelined MP4 export
+    int timeline_mode_ = 0; // 0 = Dope Sheet, 1 = Curves
+    bool timeline_snap_beat_ = false;
+    int selected_kf_track_ = 0;
+    int selected_kf_stop_ = -1;
+    int selected_bezier_idx_ = -1;
+    int drag_shot_trim_idx_ = -1;
+    float drag_shot_start_dur_ = 0.0f;
+    float drag_start_mouse_x_ = 0.0f;
+    int drag_kf_track_ = -1;
+    int drag_kf_stop_ = -1;
+    int drag_bezier_handle_ = 0; // 0 = none, 1 = P1, 2 = P2
+    std::string timeline_drag_start_source_;
+
+    melovio::engine::MaslVideoPipe mp4_pipe_;
+    bool mp4_exporting_ = false;
+    bool mp4_include_audio_ = true;
+    std::uint32_t mp4_frame_idx_ = 0u;
+    std::uint32_t mp4_total_frames_ = 0u;
+    float mp4_fps_ = 60.0f;
+    std::string mp4_output_path_;
+    std::vector<std::uint8_t> mp4_rgba_buf_;
 
     std::vector<MaslScriptTab> tabs_;
     int active_tab_ = 0;
@@ -97,6 +211,14 @@ private:
     bool auto_compile_ = true;
     bool sync_to_audio_ = true;
     bool show_docs_ = false;
+    bool preview_active_mssl_ = true;
+    bool mssl_ok_ = false;
+    bool show_mssl_glsl_ = false;
+    std::string mssl_error_;
+    std::string mssl_glsl_;
+    std::uint64_t mssl_last_uid_ = 0u;
+    std::string mssl_last_src_;
+    DslDocLang docs_lang_ = DslDocLang::Masl;
     std::string doc_search_;
     float manual_time_sec_ = 0.0f;
     std::string compile_error_;

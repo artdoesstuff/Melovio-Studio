@@ -1928,6 +1928,8 @@ void OpenGLRenderer::draw_shader_rect(const FramePacket& pkt, const DrawCmd& cmd
     glUniform4f(loc("uRect"), cmd.geom[0], cmd.geom[1], cmd.geom[2], cmd.geom[3]);
     glUniform2f(loc("uResolution"), float(width_), float(height_));
     glUniform1f(loc("uTime"), pkt.time_sec);
+    glUniform4f(loc("uAudio"), pkt.audio_level, pkt.audio_bass, pkt.audio_mid, pkt.audio_high);
+    glUniform1f(loc("uBeat"), pkt.audio_beat);
 
     const AuxVec4* aux = pkt.aux_vec4 + cmd.stroke_color;
     glUniform4fv(loc("uParams"), 4, &aux[0].x);
@@ -2207,6 +2209,9 @@ void OpenGLRenderer::apply_post_pass(const FramePacket& pkt, const PostPass& P,
             glUniform2f(glGetUniformLocation(slot->prog, "uResolution"), float(width_), float(height_));
             glUniform1f(glGetUniformLocation(slot->prog, "uTime"), pkt.time_sec);
             glUniform4fv(glGetUniformLocation(slot->prog, "uParams"), 1, P.params);
+            glUniform4f(glGetUniformLocation(slot->prog, "uAudio"),
+                        pkt.audio_level, pkt.audio_bass, pkt.audio_mid, pkt.audio_high);
+            glUniform1f(glGetUniformLocation(slot->prog, "uBeat"), pkt.audio_beat);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             std::swap(dst_fbo, ping_fbo_);
             std::swap(dst_tex, ping_tex_);

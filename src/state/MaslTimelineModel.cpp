@@ -1,0 +1,665 @@
+#include "MaslTimelineModel.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+namespace melovio::state {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+
+bool isIdentStart(char c) noexcept {
+    return std::isalpha(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+bool isIdentChar(char c) noexcept {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+bool isSpace(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+std::string trimCopy(std::string_view sv) {
+    while (!sv.empty() && isSpace(sv.front())) sv.remove_prefix(1);
+    while (!sv.empty() && isSpace(sv.back())) sv.remove_suffix(1);
+    return std::string(sv);
+}
+
+std::size_t lineStartOffset(const std::string& src, std::size_t pos) {
+    std::size_t i = std::min(pos, src.size());
+    while (i > 0u && src[i - 1u] != '\n') --i;
+    return i;
+}
+
+int countLinesUpTo(const std::string& src, std::size_t pos) {
+    int line = 1;
+    const std::size_t lim = std::min(pos, src.size());
+    for (std::size_t i = 0u; i < lim; ++i) {
+        if (src[i] == '\n') ++line;
+    }
+    return line;
+}
+
+std::size_t skipString(const std::string& src, std::size_t i) {
+    ++i;
+    while (i < src.size()) {
+        if (src[i] == '\\' && i + 1u < src.size()) {
+            i += 2u;
+            continue;
+        }
+        if (src[i] == '"') return i + 1u;
+        ++i;
+    }
+    return i;
+}
+
+bool skipComment(const std::string& src, std::size_t& i) {
+    if (i + 1u >= src.size()) return false;
+    if (src[i] == '/' && src[i + 1u] == '/') {
+        i += 2u;
+        while (i < src.size() && src[i] != '\n') ++i;
+        return true;
+    }
+    if (src[i] == '/' && src[i + 1u] == '*') {
+        i += 2u;
+        while (i + 1u < src.size() && !(src[i] == '*' && src[i + 1u] == '/')) ++i;
+        i = (i + 1u < src.size()) ? i + 2u : src.size();
+        return true;
+    }
+    return false;
+}
+
+std::size_t findMatchingDelim(const std::string& src, std::size_t open_pos, char open_ch, char close_ch) {
+    if (open_pos >= src.size() || src[open_pos] != open_ch) return std::string::npos;
+    int depth = 1;
+    std::size_t i = open_pos + 1u;
+    while (i < src.size()) {
+        if (skipComment(src, i)) continue;
+        if (src[i] == '"') {
+            i = skipString(src, i);
+            continue;
+        }
+        if (src[i] == open_ch) ++depth;
+        else if (src[i] == close_ch) {
+            --depth;
+            if (depth == 0) return i;
+        }
+        ++i;
+    }
+    return std::string::npos;
+}
+
+bool parseFloatExact(std::string_view sv, float& out) {
+    const std::string s = trimCopy(sv);
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    if (end != s.c_str() + s.size() || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool parseTimeLiteral(std::string_view sv, float& out) {
+    std::string s = trimCopy(sv);
+    if (s.empty()) return false;
+    if (s.back() == 's' || s.back() == 'S') s.pop_back();
+    return parseFloatExact(s, out);
+}
+
+std::string unescapeQuoted(std::string_view sv) {
+    if (sv.size() < 2u || sv.front() != '"' || sv.back() != '"') return std::string(sv);
+    std::string out;
+    out.reserve(sv.size() - 2u);
+    for (std::size_t i = 1u; i + 1u < sv.size(); ++i) {
+        if (sv[i] == '\\' && i + 2u < sv.size()) {
+            out.push_back(sv[i + 1u]);
+            ++i;
+            continue;
+        }
+        out.push_back(sv[i]);
+    }
+    return out;
+}
+
+std::string inferLabelBeforeCall(const std::string& src, std::size_t call_start, const char* fallback_prefix, int line) {
+    const std::size_t ls = lineStartOffset(src, call_start);
+    std::string_view before(src.data() + ls, call_start - ls);
+    // Trim trailing whitespace
+    while (!before.empty() && isSpace(before.back())) before.remove_suffix(1);
+    if (!before.empty() && (before.back() == '=' || before.back() == ':')) {
+        before.remove_suffix(1);
+        while (!before.empty() && isSpace(before.back())) before.remove_suffix(1);
+        std::size_t end = before.size();
+        std::size_t start = end;
+        while (start > 0u && isIdentChar(before[start - 1u])) --start;
+        if (start < end) return std::string(before.substr(start, end - start));
+    }
+    return std::string(fallback_prefix) + " L" + std::to_string(line);
+}
+
+int findShotIndexForOffset(const std::vector<MaslShotBlock>& shots, std::size_t pos) {
+    for (std::size_t i = 0u; i < shots.size(); ++i) {
+        if (pos >= shots[i].block_start && pos <= shots[i].block_end) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+MaslInsertResult insertAtTopOfActiveShot(std::string& source,
+                                         const std::string& statement,
+                                         const std::string& active_shot_name) {
+    MaslInsertResult res{};
+    const auto shots = parseMaslShots(source);
+    if (shots.empty()) {
+        return insertMaslStatementInShot(source, statement, active_shot_name);
+    }
+    const MaslShotBlock* target = &shots.back();
+    if (!active_shot_name.empty()) {
+        for (const auto& s : shots) {
+            if (s.name == active_shot_name) {
+                target = &s;
+                break;
+            }
+        }
+    }
+    // Find opening '{' inside target shot header
+    std::size_t lb = target->block_start;
+    while (lb < target->block_end && source[lb] != '{') {
+        if (skipComment(source, lb)) continue;
+        if (source[lb] == '"') {
+            lb = skipString(source, lb);
+            continue;
+        }
+        ++lb;
+    }
+    if (lb >= target->block_end) {
+        return insertMaslStatementInShot(source, statement, active_shot_name);
+    }
+    std::size_t insert_at = lb + 1u;
+    if (insert_at < source.size() && source[insert_at] == '\r') ++insert_at;
+    if (insert_at < source.size() && source[insert_at] == '\n') ++insert_at;
+    else {
+        source.insert(lb + 1u, "\n");
+        insert_at = lb + 2u;
+    }
+    const std::string chunk = "  " + statement + "\n";
+    source.insert(insert_at, chunk);
+    res.inserted = true;
+    res.inserted_line = countLinesUpTo(source, insert_at + 2u);
+    return res;
+}
+
+std::string formatCompact4(float v) {
+    if (std::fabs(v) < 1e-6f) return "0";
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.3f", v);
+    std::string s(buf);
+    if (s.find('.') != std::string::npos) {
+        while (!s.empty() && s.back() == '0') s.pop_back();
+        if (!s.empty() && s.back() == '.') s.pop_back();
+    }
+    if (s == "-0") s = "0";
+    return s;
+}
+
+} // namespace
+
+const std::vector<const char*>& maslEaseNames() {
+    static const std::vector<const char*> kEases = {
+        "linear",
+        "sine_in", "sine_out", "sine_inout",
+        "quad_in", "quad_out", "quad_inout",
+        "cubic_in", "cubic_out", "cubic_inout",
+        "quint_in", "quint_out", "quint_inout",
+        "back_out", "back_inout",
+        "elastic_out", "bounce_out",
+    };
+    return kEases;
+}
+
+float evalMaslEase(float u, std::string_view e) noexcept {
+    const float t = std::clamp(u, 0.0f, 1.0f);
+    if (e == "sine_in")     return 1.0f - std::cos(t * kPi * 0.5f);
+    if (e == "sine_out")    return std::sin(t * kPi * 0.5f);
+    if (e == "sine_inout")  return 0.5f * (1.0f - std::cos(kPi * t));
+    if (e == "quad_in")     return t * t;
+    if (e == "quad_out")    return 1.0f - (1.0f - t) * (1.0f - t);
+    if (e == "quad_inout")  return (t < 0.5f) ? 2.0f * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 2.0f) * 0.5f;
+    if (e == "cubic_in")    return t * t * t;
+    if (e == "cubic_out") {
+        const float k = 1.0f - t;
+        return 1.0f - k * k * k;
+    }
+    if (e == "cubic_inout") return (t < 0.5f) ? 4.0f * t * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 3.0f) * 0.5f;
+    if (e == "quint_in")    return t * t * t * t * t;
+    if (e == "quint_out") {
+        const float k = 1.0f - t;
+        return 1.0f - k * k * k * k * k;
+    }
+    if (e == "quint_inout") return (t < 0.5f) ? 16.0f * t * t * t * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 5.0f) * 0.5f;
+    if (e == "back_out") {
+        constexpr float c1 = 1.70158f;
+        constexpr float c3 = c1 + 1.0f;
+        const float k = t - 1.0f;
+        return 1.0f + c3 * k * k * k + c1 * k * k;
+    }
+    if (e == "back_inout") {
+        constexpr float c1 = 1.70158f;
+        constexpr float c2 = c1 * 1.525f;
+        return (t < 0.5f)
+            ? (std::pow(2.0f * t, 2.0f) * ((c2 + 1.0f) * 2.0f * t - c2)) * 0.5f
+            : (std::pow(2.0f * t - 2.0f, 2.0f) * ((c2 + 1.0f) * (t * 2.0f - 2.0f) + c2) + 2.0f) * 0.5f;
+    }
+    if (e == "elastic_out") {
+        if (t == 0.0f) return 0.0f;
+        if (t == 1.0f) return 1.0f;
+        constexpr float c4 = (2.0f * kPi) / 3.0f;
+        return std::pow(2.0f, -10.0f * t) * std::sin((t * 10.0f - 0.75f) * c4) + 1.0f;
+    }
+    if (e == "bounce_out") {
+        constexpr float n1 = 7.5625f;
+        constexpr float d1 = 2.75f;
+        float x = t;
+        if (x < 1.0f / d1) return n1 * x * x;
+        if (x < 2.0f / d1) { x -= 1.5f / d1; return n1 * x * x + 0.75f; }
+        if (x < 2.5f / d1) { x -= 2.25f / d1; return n1 * x * x + 0.9375f; }
+        x -= 2.625f / d1;
+        return n1 * x * x + 0.984375f;
+    }
+    return t; // linear
+}
+
+float evalCubicBezierCurve(float t, float x1, float y1, float x2, float y2) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    x1 = std::clamp(x1, 0.0f, 1.0f);
+    x2 = std::clamp(x2, 0.0f, 1.0f);
+
+    const float cx = 3.0f * x1;
+    const float bx = 3.0f * (x2 - x1) - cx;
+    const float ax = 1.0f - cx - bx;
+
+    const float cy = 3.0f * y1;
+    const float by = 3.0f * (y2 - y1) - cy;
+    const float ay = 1.0f - cy - by;
+
+    auto sample_x = [&](float u) { return ((ax * u + bx) * u + cx) * u; };
+    auto sample_dx = [&](float u) { return (3.0f * ax * u + 2.0f * bx) * u + cx; };
+    auto sample_y = [&](float u) { return ((ay * u + by) * u + cy) * u; };
+
+    float u = t;
+    for (int i = 0; i < 6; ++i) {
+        const float err = sample_x(u) - t;
+        if (std::fabs(err) < 1e-5f) break;
+        const float d = sample_dx(u);
+        if (std::fabs(d) < 1e-6f) break;
+        u = std::clamp(u - err / d, 0.0f, 1.0f);
+    }
+    if (std::fabs(sample_x(u) - t) > 1e-4f) {
+        float lo = 0.0f, hi = 1.0f;
+        for (int i = 0; i < 12; ++i) {
+            const float mid = 0.5f * (lo + hi);
+            if (sample_x(mid) < t) lo = mid;
+            else hi = mid;
+        }
+        u = 0.5f * (lo + hi);
+    }
+    return sample_y(u);
+}
+
+float evalMaslKeyframeTrack(const MaslKeyframeTrack& track, float local_time) noexcept {
+    if (track.stops.empty()) return 0.0f;
+    if (local_time <= track.stops.front().time_sec) return track.stops.front().value;
+    if (local_time >= track.stops.back().time_sec) return track.stops.back().value;
+    for (std::size_t i = 1u; i < track.stops.size(); ++i) {
+        const auto& a = track.stops[i - 1u];
+        const auto& b = track.stops[i];
+        if (local_time <= b.time_sec) {
+            const float span = std::max(1e-6f, b.time_sec - a.time_sec);
+            const float u = std::clamp((local_time - a.time_sec) / span, 0.0f, 1.0f);
+            const float e = evalMaslEase(u, b.ease);
+            return a.value + (b.value - a.value) * e;
+        }
+    }
+    return track.stops.back().value;
+}
+
+std::vector<MaslShotBlock> parseMaslShots(const std::string& source) {
+    std::vector<MaslShotBlock> out;
+    int depth = 0;
+    float running_t = 0.0f;
+    std::size_t i = 0u;
+    while (i < source.size()) {
+        if (skipComment(source, i)) continue;
+        if (source[i] == '"') {
+            i = skipString(source, i);
+            continue;
+        }
+        if (source[i] == '{') { ++depth; ++i; continue; }
+        if (source[i] == '}') { if (depth > 0) --depth; ++i; continue; }
+        if (depth == 0 && isIdentStart(source[i])) {
+            const std::size_t kw_start = i;
+            while (i < source.size() && isIdentChar(source[i])) ++i;
+            if (std::string_view(source.data() + kw_start, i - kw_start) == "shot") {
+                std::size_t j = i;
+                while (j < source.size() && isSpace(source[j])) ++j;
+                if (j >= source.size() || source[j] != '"') continue;
+                const std::size_t str_end = skipString(source, j);
+                std::string sname = unescapeQuoted(std::string_view(source.data() + j, str_end - j));
+                j = str_end;
+                while (j < source.size() && isSpace(source[j])) ++j;
+                if (j >= source.size() || source[j] != '(') continue;
+                const std::size_t rp = findMatchingDelim(source, j, '(', ')');
+                if (rp == std::string::npos) continue;
+
+                std::size_t ds = j + 1u;
+                std::size_t de = rp;
+                while (ds < de && isSpace(source[ds])) ++ds;
+                while (de > ds && isSpace(source[de - 1u])) --de;
+                float dur = 0.0f;
+                if (!parseTimeLiteral(std::string_view(source.data() + ds, de - ds), dur)) continue;
+
+                std::size_t k = rp + 1u;
+                while (k < source.size() && isSpace(source[k])) ++k;
+                if (k >= source.size() || source[k] != '{') continue;
+                const std::size_t rb = findMatchingDelim(source, k, '{', '}');
+                if (rb == std::string::npos) continue;
+
+                MaslShotBlock blk{};
+                blk.name = std::move(sname);
+                blk.start_sec = running_t;
+                blk.duration_sec = dur;
+                blk.start_line = countLinesUpTo(source, kw_start);
+                blk.block_start = lineStartOffset(source, kw_start);
+                blk.block_end = rb + 1u;
+                blk.dur_start = ds;
+                blk.dur_end = de;
+                running_t += std::max(0.0f, dur);
+                out.push_back(std::move(blk));
+                i = rb + 1u;
+                continue;
+            }
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
+bool patchMaslShotDuration(std::string& source, std::size_t shot_index, float new_duration_sec) {
+    const auto shots = parseMaslShots(source);
+    if (shot_index >= shots.size()) return false;
+    const float clamped = std::clamp(new_duration_sec, 0.25f, 3600.0f);
+    const std::string rep = formatMaslNumber(clamped) + "s";
+    return applyMaslPatches(source, {{shots[shot_index].dur_start, shots[shot_index].dur_end, rep}});
+}
+
+bool swapMaslShots(std::string& source, std::size_t index_a, std::size_t index_b) {
+    const auto shots = parseMaslShots(source);
+    if (index_a >= shots.size() || index_b >= shots.size() || index_a == index_b) return false;
+    if (index_a > index_b) std::swap(index_a, index_b);
+    const auto& a = shots[index_a];
+    const auto& b = shots[index_b];
+    const std::string sa = source.substr(a.block_start, a.block_end - a.block_start);
+    const std::string sb = source.substr(b.block_start, b.block_end - b.block_start);
+    return applyMaslPatches(source, {
+        {b.block_start, b.block_end, sa},
+        {a.block_start, a.block_end, sb},
+    });
+}
+
+bool appendMaslShot(std::string& source, const std::string& name, float duration_sec) {
+    const float clamped = std::clamp(duration_sec, 0.25f, 3600.0f);
+    if (!source.empty() && source.back() != '\n') source.push_back('\n');
+    source += "\nshot " + formatMaslStringLiteral(name) + " (" + formatMaslNumber(clamped) + "s) {\n"
+              "  layer main {\n"
+              "    rect(0, 0, width, height, fill: #0B0C0F)\n"
+              "  }\n"
+              "}\n";
+    return true;
+}
+
+bool duplicateMaslShot(std::string& source, std::size_t shot_index) {
+    const auto shots = parseMaslShots(source);
+    if (shot_index >= shots.size()) return false;
+    const auto& s = shots[shot_index];
+    std::string copy = source.substr(s.block_start, s.block_end - s.block_start);
+    const std::string old_lit = formatMaslStringLiteral(s.name);
+    const std::string new_lit = formatMaslStringLiteral(s.name + "_copy");
+    if (const std::size_t p = copy.find(old_lit); p != std::string::npos) {
+        copy.replace(p, old_lit.size(), new_lit);
+    }
+    const std::size_t ins_pos = s.block_end;
+    source.insert(ins_pos, "\n\n" + copy);
+    return true;
+}
+
+bool deleteMaslShot(std::string& source, std::size_t shot_index) {
+    const auto shots = parseMaslShots(source);
+    if (shots.size() <= 1u || shot_index >= shots.size()) return false;
+    const auto& s = shots[shot_index];
+    std::size_t end = s.block_end;
+    while (end < source.size() && (source[end] == ' ' || source[end] == '\t' || source[end] == '\r')) ++end;
+    if (end < source.size() && source[end] == '\n') ++end;
+    source.erase(s.block_start, end - s.block_start);
+    return true;
+}
+
+std::vector<MaslKeyframeTrack> parseMaslKeyframeTracks(const std::string& source) {
+    std::vector<MaslKeyframeTrack> out;
+    const auto shots = parseMaslShots(source);
+    std::size_t i = 0u;
+    while (i < source.size()) {
+        if (skipComment(source, i)) continue;
+        if (source[i] == '"') {
+            i = skipString(source, i);
+            continue;
+        }
+        if (isIdentStart(source[i])) {
+            const std::size_t id_s = i;
+            while (i < source.size() && isIdentChar(source[i])) ++i;
+            if (std::string_view(source.data() + id_s, i - id_s) != "keyframes") continue;
+            std::size_t p = i;
+            while (p < source.size() && isSpace(source[p])) ++p;
+            if (p >= source.size() || source[p] != '(') continue;
+            const std::size_t rp = findMatchingDelim(source, p, '(', ')');
+            if (rp == std::string::npos) continue;
+
+            // Split top-level comma items inside keyframes(...)
+            std::vector<MaslKeyframeStop> stops;
+            bool ok = true;
+            std::size_t arg_s = p + 1u;
+            int depth = 0;
+            auto parseStop = [&](std::size_t s, std::size_t e) {
+                const std::string item = trimCopy(std::string_view(source.data() + s, e - s));
+                if (item.empty()) return;
+                const std::size_t colon = item.find(':');
+                if (colon == std::string::npos) { ok = false; return; }
+                float t_val = 0.0f;
+                if (!parseTimeLiteral(std::string_view(item).substr(0u, colon), t_val)) {
+                    ok = false;
+                    return;
+                }
+                std::string rhs = trimCopy(std::string_view(item).substr(colon + 1u));
+                std::string ease_name = "linear";
+                // Look for trailing `ease <ident>`
+                for (std::size_t k = 0u; k + 4u <= rhs.size(); ++k) {
+                    if (rhs.compare(k, 4u, "ease") == 0 &&
+                        (k == 0u || isSpace(rhs[k - 1u])) &&
+                        k + 4u < rhs.size() && isSpace(rhs[k + 4u])) {
+                        ease_name = trimCopy(std::string_view(rhs).substr(k + 4u));
+                        rhs = trimCopy(std::string_view(rhs).substr(0u, k));
+                        break;
+                    }
+                }
+                float v_val = 0.0f;
+                if (!parseFloatExact(rhs, v_val)) {
+                    ok = false;
+                    return;
+                }
+                stops.push_back({t_val, v_val, std::move(ease_name)});
+            };
+
+            for (std::size_t j = p + 1u; j < rp; ++j) {
+                if (skipComment(source, j)) continue;
+                if (source[j] == '"') { j = skipString(source, j); --j; continue; }
+                if (source[j] == '(') ++depth;
+                else if (source[j] == ')' && depth > 0) --depth;
+                else if (source[j] == ',' && depth == 0) {
+                    parseStop(arg_s, j);
+                    arg_s = j + 1u;
+                }
+            }
+            parseStop(arg_s, rp);
+
+            if (ok && stops.size() >= 2u) {
+                std::stable_sort(stops.begin(), stops.end(),
+                                 [](const auto& a, const auto& b) { return a.time_sec < b.time_sec; });
+                stops[0].ease = "linear";
+                MaslKeyframeTrack tr{};
+                tr.line = countLinesUpTo(source, id_s);
+                tr.label = inferLabelBeforeCall(source, id_s, "keyframes", tr.line);
+                tr.shot_index = findShotIndexForOffset(shots, id_s);
+                tr.call_start = id_s;
+                tr.call_end = rp + 1u;
+                tr.stops = std::move(stops);
+                out.push_back(std::move(tr));
+            }
+            i = rp + 1u;
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
+std::string formatMaslKeyframesCall(std::vector<MaslKeyframeStop> stops) {
+    if (stops.size() < 2u) {
+        stops = {{0.0f, 0.0f, "linear"}, {1.0f, 1.0f, "linear"}};
+    }
+    std::stable_sort(stops.begin(), stops.end(),
+                     [](const auto& a, const auto& b) { return a.time_sec < b.time_sec; });
+    if (stops.size() > 255u) stops.resize(255u);
+    stops[0].ease = "linear";
+
+    std::string out = "keyframes(";
+    for (std::size_t i = 0u; i < stops.size(); ++i) {
+        if (i > 0u) out += ", ";
+        out += formatMaslNumber(std::max(0.0f, stops[i].time_sec)) + "s: " + formatMaslNumber(stops[i].value);
+        if (i > 0u && !stops[i].ease.empty() && stops[i].ease != "linear") {
+            out += " ease " + stops[i].ease;
+        }
+    }
+    out += ")";
+    return out;
+}
+
+bool patchMaslKeyframeTrack(std::string& source,
+                            const MaslKeyframeTrack& track,
+                            std::vector<MaslKeyframeStop> new_stops) {
+    if (new_stops.size() < 2u || track.call_start >= track.call_end || track.call_end > source.size()) {
+        return false;
+    }
+    return applyMaslPatches(source, {{track.call_start, track.call_end, formatMaslKeyframesCall(std::move(new_stops))}});
+}
+
+MaslInsertResult insertStarterKeyframeTrack(std::string& source,
+                                            const std::string& var_name,
+                                            const std::string& active_shot_name) {
+    const std::string safe_var = var_name.empty() ? "anim_val" : var_name;
+    const std::string stmt = "let " + safe_var + " = keyframes(0s: 0, 1s: 1 ease quad_out, 2s: 0.5 ease cubic_inout)";
+    return insertAtTopOfActiveShot(source, stmt, active_shot_name);
+}
+
+std::vector<MaslBezierCall> parseMaslBezierCalls(const std::string& source) {
+    std::vector<MaslBezierCall> out;
+    std::size_t i = 0u;
+    while (i < source.size()) {
+        if (skipComment(source, i)) continue;
+        if (source[i] == '"') {
+            i = skipString(source, i);
+            continue;
+        }
+        if (isIdentStart(source[i])) {
+            const std::size_t id_s = i;
+            while (i < source.size() && isIdentChar(source[i])) ++i;
+            if (std::string_view(source.data() + id_s, i - id_s) != "cubic_bezier") continue;
+            std::size_t p = i;
+            while (p < source.size() && isSpace(source[p])) ++p;
+            if (p >= source.size() || source[p] != '(') continue;
+            const std::size_t rp = findMatchingDelim(source, p, '(', ')');
+            if (rp == std::string::npos) continue;
+
+            std::vector<std::string> args;
+            std::size_t arg_s = p + 1u;
+            int depth = 0;
+            for (std::size_t j = p + 1u; j < rp; ++j) {
+                if (skipComment(source, j)) continue;
+                if (source[j] == '"') { j = skipString(source, j); --j; continue; }
+                if (source[j] == '(') ++depth;
+                else if (source[j] == ')' && depth > 0) --depth;
+                else if (source[j] == ',' && depth == 0) {
+                    args.push_back(trimCopy(std::string_view(source.data() + arg_s, j - arg_s)));
+                    arg_s = j + 1u;
+                }
+            }
+            args.push_back(trimCopy(std::string_view(source.data() + arg_s, rp - arg_s)));
+
+            if (args.size() == 5u) {
+                float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
+                if (parseFloatExact(args[1], x1) && parseFloatExact(args[2], y1) &&
+                    parseFloatExact(args[3], x2) && parseFloatExact(args[4], y2)) {
+                    MaslBezierCall bz{};
+                    bz.line = countLinesUpTo(source, id_s);
+                    bz.label = inferLabelBeforeCall(source, id_s, "bezier", bz.line);
+                    bz.call_start = id_s;
+                    bz.call_end = rp + 1u;
+                    bz.t_expr = args[0];
+                    bz.x1 = x1;
+                    bz.y1 = y1;
+                    bz.x2 = x2;
+                    bz.y2 = y2;
+                    out.push_back(std::move(bz));
+                }
+            }
+            i = rp + 1u;
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
+bool patchMaslBezierCall(std::string& source,
+                         const MaslBezierCall& call,
+                         float x1,
+                         float y1,
+                         float x2,
+                         float y2) {
+    if (call.call_start >= call.call_end || call.call_end > source.size()) return false;
+    x1 = std::clamp(x1, 0.0f, 1.0f);
+    x2 = std::clamp(x2, 0.0f, 1.0f);
+    y1 = std::clamp(y1, -0.5f, 1.5f);
+    y2 = std::clamp(y2, -0.5f, 1.5f);
+    const std::string rep = "cubic_bezier(" + call.t_expr + ", " +
+                            formatCompact4(x1) + ", " + formatCompact4(y1) + ", " +
+                            formatCompact4(x2) + ", " + formatCompact4(y2) + ")";
+    return applyMaslPatches(source, {{call.call_start, call.call_end, rep}});
+}
+
+MaslInsertResult insertStarterBezier(std::string& source,
+                                     const std::string& var_name,
+                                     const std::string& active_shot_name) {
+    const std::string safe_var = var_name.empty() ? "curve_val" : var_name;
+    const std::string stmt = "let " + safe_var + " = cubic_bezier(clamp(time / 1.5, 0.0, 1.0), 0.22, 1, 0.36, 1)";
+    return insertAtTopOfActiveShot(source, stmt, active_shot_name);
+}
+
+} // namespace melovio::state

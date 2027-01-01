@@ -99,7 +99,7 @@ struct CpuLayerCache {
 
 class VirtualMachine {
 public:
-    static constexpr uint32_t MAX_STACK        = 256;
+    static constexpr uint32_t MAX_STACK        = 1024;
     static constexpr uint32_t MAX_LOCALS       = 1024;
     static constexpr uint32_t MAX_CALL_DEPTH   = 32;
     static constexpr uint32_t MAX_XFORM_DEPTH  = 32;

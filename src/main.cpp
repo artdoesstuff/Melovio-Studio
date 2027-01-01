@@ -549,13 +549,25 @@ int main(int argc, char* argv[]) {
                 break;
             case Tab::Animate: {
                 const auto a = masl_view.render();
+                if (a.request_animate_layout >= 0 && a.request_animate_layout <= 3) {
+                    dockspace.setAnimateLayout(static_cast<melovio::app::AnimateLayout>(a.request_animate_layout));
+                }
                 if (a.request_open_masl) {
-                    dialogs.openMany(files::masl, [&](const std::vector<std::string>& paths) {
-                        for (std::size_t i = 0u; i < paths.size(); ++i)
-                            masl_view.openScriptFromFile(paths[i], i == 0u);
+                    dialogs.openMany(files::masl_all, [&](const std::vector<std::string>& paths) {
+                        for (std::size_t i = 0u; i < paths.size(); ++i) {
+                            if (melovio::state::isMsvsmPath(paths[i])) {
+                                masl_view.openVisualGraphFromFile(paths[i]);
+                                continue;
+                            }
+                            const auto lang = melovio::ui::detectCodeLanguageFromPath(paths[i]);
+                            masl_view.openScriptFromFile(paths[i], i == 0u && lang == melovio::ui::CodeLanguage::Masl);
+                        }
                     });
                 }
-                if (a.request_save_masl_as) dialogs.save(files::masl, [&](const std::string& p) { masl_view.saveScriptToFile(p); });
+                if (a.request_save_masl_as) dialogs.save(files::masl_all, [&](const std::string& p) { masl_view.saveScriptToFile(p); });
+                if (a.request_open_msvsm) dialogs.open(files::msvsm, [&](const std::string& p) { masl_view.openVisualGraphFromFile(p); });
+                if (a.request_save_msvsm_as) dialogs.save(files::msvsm, [&](const std::string& p) { masl_view.saveVisualGraphToFile(p); });
+                if (a.request_export_mp4) dialogs.save(files::mp4, [&](const std::string& p) { masl_view.startMp4Export(p); });
                 break;
             }
         }
@@ -606,7 +618,8 @@ int main(int argc, char* argv[]) {
         int fb_w = 0, fb_h = 0;
         SDL_GetWindowSizeInPixels(window, &fb_w, &fb_h);
         glViewport(0, 0, fb_w, fb_h);
-        glClearColor(0.065f, 0.072f, 0.092f, 1.0f);
+        const ImVec4 bg = melovio::app::themeClearColor(melovio::app::currentStudioTheme());
+        glClearColor(bg.x, bg.y, bg.z, bg.w);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         SDL_GL_SwapWindow(window);

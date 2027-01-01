@@ -1,0 +1,767 @@
+#include "MaslSourcePatcher.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace melovio::state {
+
+namespace {
+
+bool isIdentStart(char c) noexcept {
+    return std::isalpha(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+bool isIdentChar(char c) noexcept {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+bool isSpace(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+bool isHorizSpace(char c) noexcept {
+    return c == ' ' || c == '\t';
+}
+
+bool isRecognizedDrawFn(std::string_view name) noexcept {
+    static constexpr std::array<std::string_view, 8> kDrawFns = {
+        "rect", "rounded_rect", "circle", "line", "text", "gradient_rect", "shader_rect", "scene3d"
+    };
+    for (std::string_view fn : kDrawFns) {
+        if (name == fn) return true;
+    }
+    return false;
+}
+
+std::string trimCopy(std::string_view sv) {
+    while (!sv.empty() && isSpace(sv.front())) sv.remove_prefix(1);
+    while (!sv.empty() && isSpace(sv.back())) sv.remove_suffix(1);
+    return std::string(sv);
+}
+
+void trimSpan(const std::string& src, std::size_t& s, std::size_t& e) {
+    while (s < e && isSpace(src[s])) ++s;
+    while (e > s && isSpace(src[e - 1])) --e;
+}
+
+int countLinesUpTo(const std::string& src, std::size_t pos) {
+    int line = 1;
+    const std::size_t lim = std::min(pos, src.size());
+    for (std::size_t i = 0u; i < lim; ++i) {
+        if (src[i] == '\n') ++line;
+    }
+    return line;
+}
+
+std::size_t lineStartOffset(const std::string& src, std::size_t pos) {
+    std::size_t i = std::min(pos, src.size());
+    while (i > 0u && src[i - 1] != '\n') --i;
+    return i;
+}
+
+std::string leadingIndentAt(const std::string& src, std::size_t pos) {
+    const std::size_t ls = lineStartOffset(src, pos);
+    std::size_t i = ls;
+    while (i < src.size() && isHorizSpace(src[i])) ++i;
+    return src.substr(ls, i - ls);
+}
+
+std::size_t findLineOffset(const std::string& src, int line_1based) {
+    if (line_1based <= 1) return 0u;
+    int line = 1;
+    for (std::size_t i = 0u; i < src.size(); ++i) {
+        if (src[i] == '\n') {
+            ++line;
+            if (line == line_1based) return i + 1u;
+        }
+    }
+    return src.size();
+}
+
+// Advances past a string literal starting at src[i] == '"'. Returns index after closing quote (or src.size()).
+std::size_t skipString(const std::string& src, std::size_t i) {
+    ++i;
+    while (i < src.size()) {
+        if (src[i] == '\\' && i + 1u < src.size()) {
+            i += 2u;
+            continue;
+        }
+        if (src[i] == '"') return i + 1u;
+        ++i;
+    }
+    return i;
+}
+
+// Advances past line or block comment if present at i. Returns true if skipped.
+bool skipComment(const std::string& src, std::size_t& i) {
+    if (i + 1u >= src.size()) return false;
+    if (src[i] == '/' && src[i + 1u] == '/') {
+        i += 2u;
+        while (i < src.size() && src[i] != '\n') ++i;
+        return true;
+    }
+    if (src[i] == '/' && src[i + 1u] == '*') {
+        i += 2u;
+        while (i + 1u < src.size() && !(src[i] == '*' && src[i + 1u] == '/')) ++i;
+        i = (i + 1u < src.size()) ? i + 2u : src.size();
+        return true;
+    }
+    return false;
+}
+
+std::size_t findMatchingDelim(const std::string& src, std::size_t open_pos, char open_ch, char close_ch) {
+    if (open_pos >= src.size() || src[open_pos] != open_ch) return std::string::npos;
+    int depth = 1;
+    std::size_t i = open_pos + 1u;
+    while (i < src.size()) {
+        if (skipComment(src, i)) continue;
+        if (src[i] == '"') {
+            i = skipString(src, i);
+            continue;
+        }
+        if (src[i] == open_ch) ++depth;
+        else if (src[i] == close_ch) {
+            --depth;
+            if (depth == 0) return i;
+        }
+        ++i;
+    }
+    return std::string::npos;
+}
+
+bool parseFloatExact(std::string_view sv, float& out) {
+    const std::string s = trimCopy(sv);
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    if (end != s.c_str() + s.size() || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool parseHexColor(std::string_view sv, float rgba[4]) {
+    const std::string s = trimCopy(sv);
+    if (s.size() < 4u || s[0] != '#') return false;
+    const std::string_view hex(s.data() + 1, s.size() - 1u);
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (char c : hex) {
+        if (hexVal(c) < 0) return false;
+    }
+    if (hex.size() == 3u) {
+        for (int i = 0; i < 3; ++i) {
+            const int d = hexVal(hex[static_cast<std::size_t>(i)]);
+            rgba[i] = static_cast<float>(d * 17) / 255.0f;
+        }
+        rgba[3] = 1.0f;
+        return true;
+    }
+    if (hex.size() == 6u || hex.size() == 8u) {
+        const int comps = static_cast<int>(hex.size() / 2u);
+        for (int i = 0; i < comps; ++i) {
+            const int hi = hexVal(hex[static_cast<std::size_t>(i * 2)]);
+            const int lo = hexVal(hex[static_cast<std::size_t>(i * 2 + 1)]);
+            rgba[i] = static_cast<float>(hi * 16 + lo) / 255.0f;
+        }
+        if (comps == 3) rgba[3] = 1.0f;
+        return true;
+    }
+    return false;
+}
+
+bool parseStringLiteral(std::string_view sv, std::string& out) {
+    const std::string s = trimCopy(sv);
+    if (s.size() < 2u || s.front() != '"' || s.back() != '"') return false;
+    out.clear();
+    out.reserve(s.size() - 2u);
+    for (std::size_t i = 1u; i + 1u < s.size(); ++i) {
+        if (s[i] == '\\' && i + 2u < s.size()) {
+            const char next = s[i + 1u];
+            if (next == '"') out.push_back('"');
+            else if (next == '\\') out.push_back('\\');
+            else if (next == 'n') out.push_back('\n');
+            else if (next == 't') out.push_back('\t');
+            else out.push_back(next);
+            ++i;
+            continue;
+        }
+        if (s[i] == '"') return false;
+        out.push_back(s[i]);
+    }
+    return true;
+}
+
+bool parseDimRatio(std::string_view sv, char& axis, float& ratio) {
+    const std::string s = trimCopy(sv);
+    if (s == "width") {
+        axis = 'w';
+        ratio = 1.0f;
+        return true;
+    }
+    if (s == "height") {
+        axis = 'h';
+        ratio = 1.0f;
+        return true;
+    }
+    const std::size_t star = s.find('*');
+    if (star == std::string::npos || s.find('*', star + 1u) != std::string::npos) return false;
+    const std::string lhs = trimCopy(std::string_view(s).substr(0u, star));
+    const std::string rhs = trimCopy(std::string_view(s).substr(star + 1u));
+    float k = 0.0f;
+    if (lhs == "width" && parseFloatExact(rhs, k)) {
+        axis = 'w';
+        ratio = k;
+        return true;
+    }
+    if (rhs == "width" && parseFloatExact(lhs, k)) {
+        axis = 'w';
+        ratio = k;
+        return true;
+    }
+    if (lhs == "height" && parseFloatExact(rhs, k)) {
+        axis = 'h';
+        ratio = k;
+        return true;
+    }
+    if (rhs == "height" && parseFloatExact(lhs, k)) {
+        axis = 'h';
+        ratio = k;
+        return true;
+    }
+    return false;
+}
+
+bool parseWithAlphaHex(std::string_view sv, float rgba[4]) {
+    const std::string s = trimCopy(sv);
+    constexpr std::string_view kPrefix = "with_alpha";
+    if (s.rfind(kPrefix, 0) != 0) return false;
+    std::size_t p = kPrefix.size();
+    while (p < s.size() && isSpace(s[p])) ++p;
+    if (p >= s.size() || s[p] != '(' || s.back() != ')') return false;
+    const std::string inner = s.substr(p + 1u, s.size() - p - 2u);
+    const std::size_t comma = inner.find(',');
+    if (comma == std::string::npos || inner.find(',', comma + 1u) != std::string::npos) return false;
+    const std::string col_part = trimCopy(std::string_view(inner).substr(0u, comma));
+    const std::string a_part = trimCopy(std::string_view(inner).substr(comma + 1u));
+    float a = 1.0f;
+    if (!parseHexColor(col_part, rgba) || !parseFloatExact(a_part, a)) return false;
+    rgba[3] = std::clamp(a, 0.0f, 1.0f);
+    return true;
+}
+
+void classifyArgValue(MaslParsedArg& arg) {
+    float f = 0.0f;
+    if (parseFloatExact(arg.raw_value, f)) {
+        arg.is_numeric = true;
+        arg.numeric_val = f;
+        return;
+    }
+    char axis = '\0';
+    float ratio = 0.0f;
+    if (parseDimRatio(arg.raw_value, axis, ratio)) {
+        arg.is_dim_ratio = true;
+        arg.dim_axis = axis;
+        arg.dim_ratio = ratio;
+        return;
+    }
+    if (parseHexColor(arg.raw_value, arg.rgba)) {
+        arg.is_color = true;
+        arg.color_uses_with_alpha = false;
+        return;
+    }
+    if (parseWithAlphaHex(arg.raw_value, arg.rgba)) {
+        arg.is_color = true;
+        arg.color_uses_with_alpha = true;
+        return;
+    }
+    std::string str;
+    if (parseStringLiteral(arg.raw_value, str)) {
+        arg.is_string = true;
+        arg.string_val = std::move(str);
+    }
+}
+
+std::string formatFloatFixedTrim(float v, int decimals) {
+    if (std::fabs(v) < 1e-6f) return "0";
+    char fmt[16];
+    std::snprintf(fmt, sizeof(fmt), "%%.%df", std::clamp(decimals, 0, 6));
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), fmt, v);
+    std::string s(buf);
+    if (s.find('.') != std::string::npos) {
+        while (!s.empty() && s.back() == '0') s.pop_back();
+        if (!s.empty() && s.back() == '.') s.pop_back();
+    }
+    if (s == "-0") s = "0";
+    return s;
+}
+
+} // namespace
+
+const MaslParsedArg* ParsedMaslCall::positional(std::size_t pos_idx) const {
+    std::size_t cur = 0u;
+    for (const auto& a : args) {
+        if (a.key.empty()) {
+            if (cur == pos_idx) return &a;
+            ++cur;
+        }
+    }
+    return nullptr;
+}
+
+const MaslParsedArg* ParsedMaslCall::named(std::string_view key) const {
+    for (const auto& a : args) {
+        if (a.key == key) return &a;
+    }
+    return nullptr;
+}
+
+const MaslParsedArg* ParsedMaslCall::namedOrPositional(std::string_view key, std::size_t pos_idx) const {
+    if (const auto* n = named(key)) return n;
+    return positional(pos_idx);
+}
+
+const std::vector<MaslPreset>& maslPresetCatalog() {
+    static const std::vector<MaslPreset> kCatalog = {
+        {"pulse_circle",      "Pulse Circle",           "Shapes",     "Centered glowing circle with mint-cyan stroke", false},
+        {"accent_card",       "Accent Card",            "Shapes",     "Rounded dark slate card with soft violet border", false},
+        {"solid_rect",        "Solid Rect",             "Shapes",     "Solid mint-cyan rectangle", false},
+        {"title_block",       "Title Block",            "Typography", "Centered display heading text", false},
+        {"accent_line",       "Accent Line",            "Shapes",     "Horizontal amber-gold rule", false},
+        {"backdrop_gradient", "Backdrop Gradient",      "Background", "Full-canvas diagonal studio gradient", true},
+        {"shader_layer",      "Shader Layer (.mssl)",   "Shaders",    "Embedded MSSL custom shader panel", false},
+        {"scene3d_layer",     "3D Scene (.msscene)",    "3D",         "Full-canvas procedural SDF 3D scene", true},
+    };
+    return kCatalog;
+}
+
+std::string formatMaslPreset(std::size_t preset_index,
+                             float canvas_x,
+                             float canvas_y,
+                             float canvas_w,
+                             float canvas_h) {
+    const float cw = std::max(1.0f, canvas_w);
+    const float ch = std::max(1.0f, canvas_h);
+    const float cx = std::round(std::clamp(canvas_x, 0.0f, cw));
+    const float cy = std::round(std::clamp(canvas_y, 0.0f, ch));
+
+    auto boxTopLeft = [&](float w, float h, float& ox, float& oy) {
+        ox = std::round(std::clamp(cx - w * 0.5f, 0.0f, std::max(0.0f, cw - w)));
+        oy = std::round(std::clamp(cy - h * 0.5f, 0.0f, std::max(0.0f, ch - h)));
+    };
+
+    const auto& cat = maslPresetCatalog();
+    if (preset_index >= cat.size()) return {};
+    const std::string_view id = cat[preset_index].id;
+
+    if (id == "pulse_circle") {
+        return "circle(" + formatMaslNumber(cx) + ", " + formatMaslNumber(cy) +
+               ", r: 120, fill: with_alpha(#38D9C8, 0.35), stroke: #38D9C8, stroke_width: 3)";
+    }
+    if (id == "accent_card") {
+        float x = 0.0f, y = 0.0f;
+        boxTopLeft(280.0f, 140.0f, x, y);
+        return "rounded_rect(" + formatMaslNumber(x) + ", " + formatMaslNumber(y) +
+               ", 280, 140, r: 16, fill: with_alpha(#1A1C22, 0.90), stroke: #9678FF, stroke_width: 2.5)";
+    }
+    if (id == "solid_rect") {
+        float x = 0.0f, y = 0.0f;
+        boxTopLeft(220.0f, 120.0f, x, y);
+        return "rect(" + formatMaslNumber(x) + ", " + formatMaslNumber(y) + ", 220, 120, fill: #38D9C8)";
+    }
+    if (id == "title_block") {
+        return "text(\"TITLE\", " + formatMaslNumber(cx) + ", " + formatMaslNumber(cy) +
+               ", size: 72, align: center, valign: middle, color: #ECEFF5)";
+    }
+    if (id == "accent_line") {
+        const float x0 = std::round(std::clamp(cx - 120.0f, 0.0f, cw));
+        const float x1 = std::round(std::clamp(cx + 120.0f, 0.0f, cw));
+        return "line(" + formatMaslNumber(x0) + ", " + formatMaslNumber(cy) + ", " +
+               formatMaslNumber(x1) + ", " + formatMaslNumber(cy) + ", width: 4, color: #F2B84B)";
+    }
+    if (id == "backdrop_gradient") {
+        return "gradient_rect(0, 0, width, height, stops: (#0B0C0F @ 0.0, #1A1C22 @ 1.0), angle: 135)";
+    }
+    if (id == "shader_layer") {
+        float x = 0.0f, y = 0.0f;
+        boxTopLeft(400.0f, 260.0f, x, y);
+        return "shader_rect(" + formatMaslNumber(x) + ", " + formatMaslNumber(y) +
+               ", 400, 260, \"waves.mssl\", p0: 1.5, p1: global_time)";
+    }
+    if (id == "scene3d_layer") {
+        return "scene3d(0, 0, width, height, \"stage_01.msscene\")";
+    }
+    return {};
+}
+
+std::string formatMaslShaderDrop(const std::string& filename,
+                                 float canvas_x,
+                                 float canvas_y,
+                                 float canvas_w,
+                                 float canvas_h) {
+    const float cw = std::max(1.0f, canvas_w);
+    const float ch = std::max(1.0f, canvas_h);
+    const float x = std::round(std::clamp(canvas_x - 200.0f, 0.0f, std::max(0.0f, cw - 400.0f)));
+    const float y = std::round(std::clamp(canvas_y - 130.0f, 0.0f, std::max(0.0f, ch - 260.0f)));
+    return "shader_rect(" + formatMaslNumber(x) + ", " + formatMaslNumber(y) +
+           ", 400, 260, " + formatMaslStringLiteral(filename) + ")";
+}
+
+MaslInsertResult insertMaslStatementInShot(std::string& source,
+                                           const std::string& statement,
+                                           const std::string& active_shot_name) {
+    MaslInsertResult res{};
+    if (statement.empty()) return res;
+
+    struct BlockRange {
+        std::string name;
+        std::size_t keyword_pos = 0u;
+        std::size_t lbrace = 0u;
+        std::size_t rbrace = 0u;
+    };
+
+    auto scanBlocks = [&](std::size_t begin, std::size_t end, const char* kw, bool read_quoted_name) {
+        std::vector<BlockRange> out;
+        int depth = 0;
+        std::size_t i = begin;
+        while (i < end) {
+            if (skipComment(source, i)) continue;
+            if (source[i] == '"') {
+                i = skipString(source, i);
+                continue;
+            }
+            if (source[i] == '{') {
+                ++depth;
+                ++i;
+                continue;
+            }
+            if (source[i] == '}') {
+                if (depth > 0) --depth;
+                ++i;
+                continue;
+            }
+            if (depth == 0 && isIdentStart(source[i])) {
+                const std::size_t start = i;
+                while (i < end && isIdentChar(source[i])) ++i;
+                const std::string_view word(source.data() + start, i - start);
+                if (word == kw) {
+                    std::size_t j = i;
+                    std::string bname;
+                    if (read_quoted_name) {
+                        while (j < end && isSpace(source[j])) ++j;
+                        if (j < end && source[j] == '"') {
+                            const std::size_t se = skipString(source, j);
+                            if (se > j + 1u) parseStringLiteral(std::string_view(source.data() + j, se - j), bname);
+                            j = se;
+                        }
+                    }
+                    // Scan forward to opening '{' skipping comments, strings, and paren groups
+                    while (j < end) {
+                        if (skipComment(source, j)) continue;
+                        if (source[j] == '"') {
+                            j = skipString(source, j);
+                            continue;
+                        }
+                        if (source[j] == '(') {
+                            const std::size_t cp = findMatchingDelim(source, j, '(', ')');
+                            if (cp == std::string::npos) { j = end; break; }
+                            j = cp + 1u;
+                            continue;
+                        }
+                        if (source[j] == '{') {
+                            const std::size_t rb = findMatchingDelim(source, j, '{', '}');
+                            if (rb != std::string::npos && rb < end) {
+                                out.push_back(BlockRange{std::move(bname), start, j, rb});
+                                i = rb + 1u;
+                            } else {
+                                i = end;
+                            }
+                            break;
+                        }
+                        if (source[j] == ';') break;
+                        ++j;
+                    }
+                }
+                continue;
+            }
+            ++i;
+        }
+        return out;
+    };
+
+    const auto shots = scanBlocks(0u, source.size(), "shot", true);
+    if (shots.empty()) {
+        std::string prefix;
+        if (!source.empty() && source.back() != '\n') prefix = "\n";
+        const std::size_t stmt_pos = source.size() + prefix.size();
+        source += prefix + statement + "\n";
+        res.inserted = true;
+        res.inserted_line = countLinesUpTo(source, stmt_pos);
+        return res;
+    }
+
+    const BlockRange* target = &shots.back();
+    if (!active_shot_name.empty()) {
+        for (const auto& s : shots) {
+            if (s.name == active_shot_name) {
+                target = &s;
+                break;
+            }
+        }
+    }
+
+    const auto layers = scanBlocks(target->lbrace + 1u, target->rbrace, "layer", false);
+    if (!layers.empty()) target = &layers.back();
+
+    // Determine indentation matching existing statements inside target block (or block indent + 2 spaces)
+    const std::string block_indent = leadingIndentAt(source, target->keyword_pos);
+    std::string inner_indent = block_indent + "  ";
+    std::size_t scan = target->lbrace + 1u;
+    while (scan < target->rbrace) {
+        while (scan < target->rbrace && isHorizSpace(source[scan])) ++scan;
+        if (scan < target->rbrace && (source[scan] == '\n' || source[scan] == '\r')) {
+            ++scan;
+            continue;
+        }
+        if (scan < target->rbrace && source[scan] != '}') {
+            const std::size_t line_beg = lineStartOffset(source, scan);
+            if (line_beg > target->lbrace) {
+                inner_indent = leadingIndentAt(source, scan);
+            }
+            break;
+        }
+        break;
+    }
+
+    // Insert right before the closing brace's line indentation so brace stays cleanly aligned
+    const std::size_t close_line_start = lineStartOffset(source, target->rbrace);
+    std::size_t insert_at = close_line_start;
+    bool only_ws_before_brace = true;
+    for (std::size_t k = close_line_start; k < target->rbrace; ++k) {
+        if (!isHorizSpace(source[k])) {
+            only_ws_before_brace = false;
+            break;
+        }
+    }
+
+    std::string chunk;
+    std::size_t stmt_offset = 0u;
+    if (only_ws_before_brace && insert_at > target->lbrace) {
+        // Ensure there's a newline right before our inserted line
+        const bool need_lead_nl = (insert_at > 0u && source[insert_at - 1u] != '\n');
+        chunk = (need_lead_nl ? "\n" : "") + inner_indent + statement + "\n";
+        stmt_offset = insert_at + (need_lead_nl ? 1u : 0u) + inner_indent.size();
+    } else {
+        insert_at = target->rbrace;
+        chunk = "\n" + inner_indent + statement + "\n" + block_indent;
+        stmt_offset = insert_at + 1u + inner_indent.size();
+    }
+
+    source.insert(insert_at, chunk);
+    res.inserted = true;
+    res.inserted_line = countLinesUpTo(source, stmt_offset);
+    return res;
+}
+
+ParsedMaslCall parseMaslCallAtLine(const std::string& source, int line_1based) {
+    ParsedMaslCall out{};
+    if (line_1based <= 0 || source.empty()) return out;
+
+    const std::size_t ls = findLineOffset(source, line_1based);
+    if (ls >= source.size()) return out;
+    std::size_t le = source.find('\n', ls);
+    if (le == std::string::npos) le = source.size();
+
+    // Locate recognized draw call on this line
+    std::size_t i = ls;
+    bool found = false;
+    while (i < le) {
+        if (skipComment(source, i)) continue;
+        if (source[i] == '"') {
+            i = skipString(source, i);
+            continue;
+        }
+        if (isIdentStart(source[i])) {
+            const std::size_t id_s = i;
+            while (i < le && isIdentChar(source[i])) ++i;
+            const std::string_view word(source.data() + id_s, i - id_s);
+            if (isRecognizedDrawFn(word)) {
+                std::size_t p = i;
+                while (p < le && isHorizSpace(source[p])) ++p;
+                if (p < le && source[p] == '(') {
+                    const std::size_t rp = findMatchingDelim(source, p, '(', ')');
+                    if (rp != std::string::npos) {
+                        out.fn_name = std::string(word);
+                        out.start_line = line_1based;
+                        out.call_start = id_s;
+                        out.lparen_pos = p;
+                        out.rparen_pos = rp;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        ++i;
+    }
+    if (!found) return out;
+
+    // Split top-level comma-separated arguments inside (...)
+    std::size_t arg_start = out.lparen_pos + 1u;
+    int depth_paren = 0;
+    int depth_brack = 0;
+    int depth_brace = 0;
+
+    auto pushArg = [&](std::size_t s, std::size_t e) {
+        trimSpan(source, s, e);
+        if (s >= e) return;
+
+        MaslParsedArg arg{};
+        // Detect leading `ident : value` at top level
+        std::size_t k = s;
+        if (isIdentStart(source[k])) {
+            while (k < e && isIdentChar(source[k])) ++k;
+            const std::size_t key_end = k;
+            while (k < e && isSpace(source[k])) ++k;
+            if (k < e && source[k] == ':') {
+                arg.key = source.substr(s, key_end - s);
+                s = k + 1u;
+                trimSpan(source, s, e);
+            }
+        }
+        arg.value_start = s;
+        arg.value_end = e;
+        arg.raw_value = source.substr(s, e - s);
+        classifyArgValue(arg);
+        out.args.push_back(std::move(arg));
+    };
+
+    std::size_t j = out.lparen_pos + 1u;
+    while (j < out.rparen_pos) {
+        if (skipComment(source, j)) continue;
+        if (source[j] == '"') {
+            j = skipString(source, j);
+            continue;
+        }
+        const char c = source[j];
+        if (c == '(') ++depth_paren;
+        else if (c == ')' && depth_paren > 0) --depth_paren;
+        else if (c == '[') ++depth_brack;
+        else if (c == ']' && depth_brack > 0) --depth_brack;
+        else if (c == '{') ++depth_brace;
+        else if (c == '}' && depth_brace > 0) --depth_brace;
+        else if (c == ',' && depth_paren == 0 && depth_brack == 0 && depth_brace == 0) {
+            pushArg(arg_start, j);
+            arg_start = j + 1u;
+        }
+        ++j;
+    }
+    pushArg(arg_start, out.rparen_pos);
+    out.valid = true;
+    return out;
+}
+
+bool applyMaslPatches(std::string& source, std::vector<MaslArgPatch> patches) {
+    if (patches.empty()) return false;
+    std::sort(patches.begin(), patches.end(), [](const MaslArgPatch& a, const MaslArgPatch& b) {
+        if (a.start != b.start) return a.start > b.start;
+        return a.end > b.end;
+    });
+
+    for (std::size_t i = 0u; i < patches.size(); ++i) {
+        const auto& p = patches[i];
+        if (p.start > p.end || p.end > source.size()) return false;
+        if (i > 0u && p.end > patches[i - 1u].start) return false;
+    }
+
+    for (const auto& p : patches) {
+        source.replace(p.start, p.end - p.start, p.replacement);
+    }
+    return true;
+}
+
+bool upsertMaslNamedArg(std::string& source,
+                        const ParsedMaslCall& call,
+                        const std::string& key,
+                        const std::string& value_expr) {
+    if (!call.valid || call.rparen_pos > source.size()) return false;
+    if (const auto* existing = call.named(key)) {
+        return applyMaslPatches(source, {{existing->value_start, existing->value_end, value_expr}});
+    }
+    const std::string ins = (call.args.empty() ? "" : ", ") + key + ": " + value_expr;
+    return applyMaslPatches(source, {{call.rparen_pos, call.rparen_pos, ins}});
+}
+
+bool deleteMaslCallAtLine(std::string& source, int line_1based) {
+    const ParsedMaslCall call = parseMaslCallAtLine(source, line_1based);
+    if (!call.valid) return false;
+    const std::size_t start = lineStartOffset(source, call.call_start);
+    std::size_t end = source.find('\n', call.rparen_pos);
+    if (end == std::string::npos) {
+        end = source.size();
+    } else {
+        ++end; // remove trailing newline too
+    }
+    if (start >= end || end > source.size()) return false;
+    source.erase(start, end - start);
+    return true;
+}
+
+std::string formatMaslNumber(float v) {
+    if (!std::isfinite(v)) return "0";
+    if (std::fabs(v - std::round(v)) < 0.005f) {
+        const float r = std::round(v);
+        return formatFloatFixedTrim(r, 0);
+    }
+    return formatFloatFixedTrim(v, 2);
+}
+
+std::string formatMaslCoordForArg(const MaslParsedArg& arg,
+                                  float new_px,
+                                  float canvas_w,
+                                  float canvas_h) {
+    if (arg.is_dim_ratio) {
+        const float dim = (arg.dim_axis == 'h') ? std::max(1.0f, canvas_h) : std::max(1.0f, canvas_w);
+        const char* axis_name = (arg.dim_axis == 'h') ? "height" : "width";
+        const float ratio = new_px / dim;
+        return std::string(axis_name) + " * " + formatFloatFixedTrim(ratio, 4);
+    }
+    return formatMaslNumber(new_px);
+}
+
+std::string formatMaslColor(const float rgba[4], bool prefer_with_alpha) {
+    auto byteOf = [](float f) -> unsigned {
+        return static_cast<unsigned>(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f));
+    };
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "#%02X%02X%02X", byteOf(rgba[0]), byteOf(rgba[1]), byteOf(rgba[2]));
+    if (rgba[3] >= 0.995f && !prefer_with_alpha) {
+        return std::string(hex);
+    }
+    return "with_alpha(" + std::string(hex) + ", " + formatFloatFixedTrim(std::clamp(rgba[3], 0.0f, 1.0f), 2) + ")";
+}
+
+std::string formatMaslStringLiteral(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2u);
+    out.push_back('"');
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+} // namespace melovio::state
