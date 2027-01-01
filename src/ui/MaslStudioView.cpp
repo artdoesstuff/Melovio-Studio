@@ -2475,7 +2475,6 @@ MaslStudioActions MaslStudioView::render() {
                 if (is_masl_stage) {
                     rebuildFramePickItems();
                     const ImVec2 img_min = ImGui::GetItemRectMin();
-                    const ImVec2 img_max = ImGui::GetItemRectMax();
                     const float cw = static_cast<float>(std::max<std::uint32_t>(1u, info.width > 0u ? info.width : gl_w_));
                     const float ch = static_cast<float>(std::max<std::uint32_t>(1u, info.height > 0u ? info.height : gl_h_));
                     const float sx = disp_w / cw;
@@ -2735,8 +2734,6 @@ MaslStudioActions MaslStudioView::render() {
                             }
                         }
                     }
-                    // Keep cursor positioned cleanly below the viewport image for captions
-                    ImGui::SetCursorScreenPos(ImVec2(img_min.x, img_max.y + ImGui::GetStyle().ItemSpacing.y));
                 }
             } else {
                 ImGui::TextDisabled("MASL OpenGL output texture unavailable (verify OpenGL 3.3 Core context).");
