@@ -13,11 +13,11 @@ struct GlyphMetric {
     float v0       = 0.0f;
     float u1       = 0.0f;
     float v1       = 0.0f;
-    float xoff     = 0.0f; // Bearing X relative to cursor, normalized to 1px font size
-    float yoff     = 0.0f; // Bearing Y relative to baseline, normalized to 1px font size
-    float w        = 0.0f; // Quad width, normalized to 1px font size
-    float h        = 0.0f; // Quad height, normalized to 1px font size
-    float xadvance = 0.0f; // Horizontal advance, normalized to 1px font size
+    float xoff     = 0.0f; // Bearing X relative to cursor, normalized to a 1px em
+    float yoff     = 0.0f; // Bearing Y relative to baseline, normalized to a 1px em
+    float w        = 0.0f; // Quad width, normalized to a 1px em
+    float h        = 0.0f; // Quad height, normalized to a 1px em
+    float xadvance = 0.0f; // Horizontal advance, normalized to a 1px em
     bool  visible  = false;
 };
 
@@ -76,6 +76,21 @@ struct FontAtlas {
     float    ascent   = 0.85f;
     float    descent  = -0.15f;
     float    line_gap = 0.0f;
+
+    // Vertical metrics of named font slots [1..7], in ems like `ascent` / `descent`
+    static constexpr uint32_t MAX_SLOTS = 8;
+    float    slot_ascent[MAX_SLOTS]{};
+    float    slot_descent[MAX_SLOTS]{};
+    bool     slot_loaded[MAX_SLOTS]{};
+
+    float ascent_of(uint8_t slot) const noexcept {
+        return (slot > 0 && slot < MAX_SLOTS && slot_loaded[slot]) ? slot_ascent[slot] : ascent;
+    }
+    float descent_of(uint8_t slot) const noexcept {
+        return (slot > 0 && slot < MAX_SLOTS && slot_loaded[slot]) ? slot_descent[slot] : descent;
+    }
+    // Ascender-to-descender height in ems (1.448 for Noto Sans JP)
+    float box_height(uint8_t slot = 0) const noexcept { return ascent_of(slot) - descent_of(slot); }
 
     GlyphMetric             glyphs[CHAR_COUNT]{};
     float                   kerning[CHAR_COUNT * CHAR_COUNT]{};

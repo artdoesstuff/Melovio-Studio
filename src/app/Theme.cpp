@@ -7,10 +7,19 @@
 
 namespace melovio::app {
 
+namespace {
+ImFont* g_code_font = nullptr;
+} // namespace
+
+ImFont* codeFont() noexcept {
+    return g_code_font ? g_code_font : ImGui::GetFont();
+}
+
 void loadStudioFonts(float dpi_scale) {
     ImGuiIO& io = ImGui::GetIO();
     const float scale = (dpi_scale > 0.5f) ? dpi_scale : 1.0f;
     const float base_px = 16.0f * scale;
+    const float code_px = 14.5f * scale;
 
     namespace fs = std::filesystem;
 
@@ -30,7 +39,7 @@ void loadStudioFonts(float dpi_scale) {
         "C:/Windows/Fonts/segoeui.ttf"
     };
 
-    // 2. Probe Japanese / CJK font for Kana & Kanji lyrics in Vocal Synth
+    // 2. Probe Japanese / CJK font for Kana & Kanji lyrics in Vocal Synth & code editors
     const std::vector<const char*> jp_candidates = {
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
@@ -45,6 +54,20 @@ void loadStudioFonts(float dpi_scale) {
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "C:/Windows/Fonts/YuGothM.ttc",
         "C:/Windows/Fonts/meiryo.ttc"
+    };
+
+    // 3. Probe monospace code font for Wauvio Score and MASL script editors
+    const std::vector<const char*> mono_candidates = {
+        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+        "/usr/share/fonts/ubuntu/UbuntuMono-R.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "C:/Windows/Fonts/CascadiaMono.ttf",
+        "C:/Windows/Fonts/consola.ttf"
     };
 
     ImFont* base_font = nullptr;
@@ -65,6 +88,7 @@ void loadStudioFonts(float dpi_scale) {
         base_font = io.Fonts->AddFontDefault(&cfg);
     }
 
+    const char* found_jp = nullptr;
     for (const char* p : jp_candidates) {
         if (fs::exists(p)) {
             ImFontConfig cfg;
@@ -73,10 +97,32 @@ void loadStudioFonts(float dpi_scale) {
             cfg.OversampleV = 1;
             cfg.PixelSnapH = true;
             if (io.Fonts->AddFontFromFileTTF(p, base_px, &cfg, io.Fonts->GetGlyphRangesJapanese())) {
+                found_jp = p;
                 break;
             }
         }
     }
+
+    g_code_font = nullptr;
+    for (const char* p : mono_candidates) {
+        if (fs::exists(p)) {
+            ImFontConfig cfg;
+            cfg.OversampleH = 2;
+            cfg.OversampleV = 1;
+            cfg.PixelSnapH = true;
+            g_code_font = io.Fonts->AddFontFromFileTTF(p, code_px, &cfg);
+            if (g_code_font) break;
+        }
+    }
+    if (g_code_font && found_jp) {
+        ImFontConfig cfg;
+        cfg.MergeMode = true;
+        cfg.OversampleH = 1;
+        cfg.OversampleV = 1;
+        cfg.PixelSnapH = true;
+        io.Fonts->AddFontFromFileTTF(found_jp, code_px, &cfg, io.Fonts->GetGlyphRangesJapanese());
+    }
+    if (!g_code_font) g_code_font = base_font;
 
     if (scale > 1.0f) {
         io.FontGlobalScale = 1.0f / scale;

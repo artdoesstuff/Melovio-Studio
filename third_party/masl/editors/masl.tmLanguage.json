@@ -72,7 +72,7 @@
       "patterns": [
         {
           "name": "support.function.drawing.masl",
-          "match": "\\b(fill|translate|rotate|scale|rect|rounded_rect|gradient_rect|radial_gradient|circle|line|polygon|bezier|text|blit|mist|move_to|line_to|quad_to|cubic_to|close|trace|grain|posterize|threshold|chromatic_shift|blur|letterbox|bloom|vignette|contrast)\\b"
+          "match": "\\b(fill|translate|rotate|scale|rect|rounded_rect|gradient_rect|radial_gradient|circle|line|polygon|bezier|text|blit|shader_rect|mist|move_to|line_to|quad_to|cubic_to|close|trace|grain|posterize|threshold|chromatic_shift|blur|letterbox|bloom|vignette|contrast)\\b"
         },
         {
           "name": "support.function.math.masl",

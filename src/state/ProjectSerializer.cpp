@@ -179,7 +179,7 @@ doc_ns::Document documentFromFile(const Doc& in) {
 
 doc_ns::Document fromStudioV3(const doc_ns::studio_v3::Document& in) {
     doc_ns::Document d = documentFromFile(in);
-    d.masl = {in.masl.script_path, in.masl.enabled, in.masl.time_offset_sec, in.masl.preview_width, in.masl.preview_height};
+    d.masl = {in.masl.script_path, in.masl.enabled, in.masl.time_offset_sec, in.masl.preview_width, in.masl.preview_height, {}};
     for (const auto& a : in.embedded_assets) {
         doc_ns::Asset o;
         o.display_name = a.display_name;
@@ -190,6 +190,26 @@ doc_ns::Document fromStudioV3(const doc_ns::studio_v3::Document& in) {
         o.right = a.right_pcm16.empty() ? floatToPcm16(a.right) : a.right_pcm16;
         d.assets.push_back(std::move(o));
     }
+    return d;
+}
+
+doc_ns::Document fromStudioV6(const doc_ns::studio_v6::Document& in) {
+    doc_ns::Document d;
+    d.schema_version = 7u;
+    d.name = in.name;
+    d.bpm = in.bpm;
+    d.time_sig_num = in.time_sig_num;
+    d.time_sig_den = in.time_sig_den;
+    d.sample_rate = in.sample_rate;
+    d.master_gain = in.master_gain;
+    d.smart_duck = in.smart_duck;
+    d.assets = in.assets;
+    d.tracks = in.tracks;
+    d.master_fx_chain = in.master_fx_chain;
+    d.mastering = in.mastering;
+    d.score_text = in.score_text;
+    d.score_dir = in.score_dir;
+    d.masl = {in.masl.script_path, in.masl.enabled, in.masl.time_offset_sec, in.masl.preview_width, in.masl.preview_height, {}};
     return d;
 }
 
@@ -227,6 +247,8 @@ cask::Result<doc_ns::Document> loadDocument(const std::string& path, bool& conve
     auto now = cask::try_load<doc_ns::Document>(path);
     if (now.ok()) return now;
     converted = true;
+    if (auto v6 = cask::try_load<doc_ns::studio_v6::Document>(path); v6.ok())
+        return cask::Result<doc_ns::Document>::success(fromStudioV6(v6.value()));
     if (auto old = cask::try_load<doc_ns::studio_v3::Document>(path); old.ok())
         return cask::Result<doc_ns::Document>::success(fromStudioV3(old.value()));
     if (auto w = format::loadMvpDocument(path); w.ok())
@@ -250,6 +272,7 @@ doc_ns::Document projectToDocument(const Project& project) {
     d.score_text = project.score_text;
     d.score_dir = project.score_dir;
     d.masl = project.masl;
+    d.export_metadata = project.export_metadata;
 
     const auto trackIndex = [&](std::uint64_t id) -> std::int32_t {
         for (std::size_t i = 0u; i < project.tracks.size(); ++i)
@@ -341,6 +364,7 @@ bool loadProjectMvp(Project& project, const std::string& path, std::uint32_t sam
     loaded.score_text = d.score_text;
     loaded.score_dir = d.score_dir;
     loaded.masl = d.masl;
+    loaded.export_metadata = d.export_metadata;
     if (!std::isfinite(loaded.masl.time_offset_sec)) loaded.masl.time_offset_sec = 0.0;
     if (loaded.masl.preview_width <= 0) loaded.masl.preview_width = 1280;
     if (loaded.masl.preview_height <= 0) loaded.masl.preview_height = 720;

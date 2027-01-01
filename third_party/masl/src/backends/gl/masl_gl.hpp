@@ -2,6 +2,8 @@
 
 #include "../../ir/masl_ir.hpp"
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace masl {
 
@@ -66,7 +68,7 @@ private:
     } blend_u_;
 
     struct PostUniforms {
-        int uTex = -1, uBloomTex = -1, uResolution = -1, uOp = -1, uFlipY = -1, uColor = -1, uParams = -1;
+        int uTex = -1, uBloomTex = -1, uResolution = -1, uOp = -1, uFlipY = -1, uColor = -1, uParams = -1, uLayerMode = -1;
     } post_u_;
 
     struct TransUniforms {
@@ -102,12 +104,21 @@ private:
     CachedLayerSlot cached_layers_[MAX_CACHED_LAYERS]{};
     uint64_t        render_seq_ = 0;
     struct CustomShaderSlot {
-        const char* src_ptr = nullptr;
-        uint32_t    prog    = 0;
-        int         uTex = -1, uResolution = -1, uTime = -1, uParams = -1;
+        std::string src;
+        uint32_t    prog    = 0; // 0 when the shader failed to compile
+        bool        is_draw = false;
+        bool        built   = false;
     };
-    static constexpr uint32_t MAX_CUSTOM_SHADERS = 16;
-    CustomShaderSlot custom_shaders_[MAX_CUSTOM_SHADERS]{};
+    std::vector<CustomShaderSlot> custom_shaders_;
+
+    CustomShaderSlot* get_custom_shader(const FramePacket& pkt, uint32_t idx, bool is_draw);
+    void draw_shader_rect(const FramePacket& pkt, const DrawCmd& cmd, const float cam_xform[6],
+                          int has_clip, bool is_clip_pass);
+    // Runs the passes tagged for one layer (or, with layer_tag 0, for the whole shot)
+    void apply_post_passes(const FramePacket& pkt, const ShotSlice& shot, uint32_t layer_tag,
+                           uint32_t& dst_fbo, uint32_t& dst_tex);
+    void apply_post_pass(const FramePacket& pkt, const PostPass& pass,
+                         uint32_t& dst_fbo, uint32_t& dst_tex);
 
     void create_fallback_font_atlas();
     void sync_font_atlas_if_needed(const FramePacket& pkt);

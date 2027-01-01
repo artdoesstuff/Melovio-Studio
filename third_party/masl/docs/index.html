@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MASL v0.6.1 — Language & Engine Documentation</title>
+  <title>MASL v0.7.0 — Language & Engine Documentation</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -60,7 +60,7 @@
         <div class="flex items-center gap-2.5 truncate">
           <span class="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-gradient-to-br from-accent to-purple-600 font-extrabold text-sm text-white shadow-lg shadow-accent/20">M</span>
           <span class="font-extrabold tracking-tight text-lg text-white">MASL</span>
-          <span class="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-accent/15 text-accentSoft border border-accent/30">v0.6.1</span>
+          <span class="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-accent/15 text-accentSoft border border-accent/30">v0.7.0</span>
         </div>
       </div>
 
@@ -98,6 +98,7 @@
         <a href="#audio-data" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Audio, CSV & SRT</a>
         <a href="#math" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Math & Easing Lab</a>
         <a href="#postfx" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Post-FX & GLSL</a>
+        <a href="#shader-rect" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Drawing Shaders</a>
         <a href="#c-api" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">C API & Embedding</a>
       </nav>
     </aside>
@@ -112,16 +113,33 @@
             <span class="w-2 h-2 rounded-full bg-accent"></span>
             Motion Animation Scripting Language · C++17 Bytecode VM + OpenGL 3.3 SDF Engine
           </div>
-          <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-3">MASL v0.6.1 Documentation</h1>
+          <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-3">MASL v0.7.0 Documentation</h1>
           <p class="text-slate-300 max-w-3xl leading-relaxed">
             MASL is a deterministic motion-graphics scripting language designed for music videos, kinetic typography, and procedural 2D/2.5D animation. Scripts render through an OpenGL 3.3 SDF pipeline with crisp CJK font atlases, 3D layer perspective, inverted stencil clips, beat-synced audio/CSV/SRT hooks, and custom GLSL post-processing.
           </p>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-6">
-            <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Primitives</div><div class="text-lg font-bold text-white mt-0.5">12 + 6 Patterns</div></div>
+            <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Primitives</div><div class="text-lg font-bold text-white mt-0.5">13 + 6 Patterns</div></div>
             <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Post-FX Passes</div><div class="text-lg font-bold text-white mt-0.5">16 + Custom GLSL</div></div>
             <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Font Slots</div><div class="text-lg font-bold text-white mt-0.5">8 Named SDF</div></div>
             <div class="rounded-xl bg-bg/70 border border-border p-3"><div class="text-xs text-slate-400">Easing Curves</div><div class="text-lg font-bold text-white mt-0.5">17 + Spring</div></div>
           </div>
+        </div>
+
+        <div class="rounded-xl border border-accent/40 bg-surface p-5 space-y-3 text-sm text-slate-300">
+          <h3 class="font-semibold text-white">What's new in 0.7.0</h3>
+          <ul class="list-disc pl-5 space-y-1.5">
+            <li><strong class="text-white">Em-based text size.</strong> <code class="text-cyan">size:</code> is now the font's em size, as in CSS and Pillow. Noto Sans JP used to draw at about 69% of the requested size.</li>
+            <li><strong class="text-white">Effects on one layer.</strong> <code class="text-cyan">post { … }</code> inside a <code class="text-cyan">layer { … }</code> affects only that layer. See <a href="#postfx" class="text-accentSoft underline">Post-FX & GLSL</a>.</li>
+            <li><strong class="text-white">Drawing shaders.</strong> <code class="text-cyan">shader_rect()</code> draws a GLSL shader as a shape, with image assets, numbers and colours. See <a href="#shader-rect" class="text-accentSoft underline">Drawing Shaders</a>.</li>
+            <li>The limit of 16 custom shader calls per script is gone, and shader files are watched for live reload.</li>
+          </ul>
+          <h4 class="font-semibold text-white pt-1">Upgrading from 0.6.x</h4>
+          <ul class="list-disc pl-5 space-y-1.5">
+            <li>Text gets larger, by about 1.45x for Noto Sans JP and 1.12x for Arial. Divide each <code class="text-cyan">size:</code> by that factor to keep the old look, then check multi-line and vertical spacing.</li>
+            <li><code class="text-cyan">post</code> inside a layer used to affect the whole shot. Move it out of the layer to keep that.</li>
+            <li><code class="text-cyan">trail()</code> inside a layer is now an error. Use it in the shot's <code class="text-cyan">post</code> block.</li>
+            <li>Re-record golden hashes for scripts with text: <code class="text-gold">python3 tests/run_golden_tests.py --exporter build/masl_export --update-golden</code></li>
+          </ul>
         </div>
 
         <div class="grid md:grid-cols-2 gap-4">
@@ -225,6 +243,7 @@ ctest --test-dir build --output-on-failure</code></pre>
               <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">star / poly / arc</td><td class="px-4 py-2.5 font-mono">star(cx, cy, ro, ri, points:, rot:) · poly(cx, cy, r, sides:, rot:) · arc(cx, cy, r, a0, a1, stroke:, dash:)</td><td class="px-4 py-2.5">Parametric vector primitives with fill, stroke, dash, and shadow.</td></tr>
               <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">path { ... }</td><td class="px-4 py-2.5 font-mono">move_to, line_to, quad_to, cubic_to, close (supports for/if/let inside!)</td><td class="px-4 py-2.5">Exact GPU quadratic Bezier SDF with <code class="text-gold">trim:</code>, <code class="text-gold">dash:</code>, <code class="text-gold">fill_rule: evenodd</code>.</td></tr>
               <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">particles</td><td class="px-4 py-2.5 font-mono">particles(count, seed:, x:, y:, w:, h:, vx:, vy:, size:, shape:, color:, color_b:)</td><td class="px-4 py-2.5">Procedural particle field (<code class="text-gold">circle</code>, <code class="text-gold">diamond</code>, <code class="text-gold">confetti</code>, <code class="text-gold">petal</code>).</td></tr>
+              <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">shader_rect</td><td class="px-4 py-2.5 font-mono">shader_rect(x, y, w, h, "bg.frag", tex0..tex3:, p0..p15:, c0..c7:)</td><td class="px-4 py-2.5">Rectangle drawn by your own GLSL shader. See <a href="#shader-rect" class="text-accentSoft underline">Drawing Shaders</a>.</td></tr>
               <tr class="searchable"><td class="px-4 py-2.5 font-mono text-cyan">blit / mist</td><td class="px-4 py-2.5 font-mono">blit(asset, x, y, w, h, tint:, r:) · mist(x, y, w, h, scale:, color:)</td><td class="px-4 py-2.5">Image textures with rounded corners and animated FBM fog.</td></tr>
             </tbody>
           </table>
@@ -298,6 +317,9 @@ ctest --test-dir build --output-on-failure</code></pre>
 <span class="cm">// Vertical Japanese (tategaki): auto-substitutes 「」『』…（）【】 and rotates ー 90°</span>
 <span class="fn">text</span>(<span class="str">"「わかるよね？」"</span>, <span class="num">1720</span>, <span class="num">540</span>, size: <span class="num">56</span>, font: serif, vertical: true, align: center, color: <span class="col">#F3EFE6</span>)</code></pre>
         </div>
+        <p class="text-xs text-slate-400">
+          <code class="text-cyan">size:</code> is the font's em size. <code class="text-cyan">y</code> is the top of the ascender, or the middle of the ascender-to-descender box with <code class="text-gold">valign: middle</code>. Lines and vertical characters advance by 1.25 × <code class="text-cyan">size</code> by default.
+        </p>
         <p class="text-xs text-slate-400">
           Text helpers: <code class="text-cyan">measure_text(str, size[, font_slot])</code>, <code class="text-cyan">glyph_count(str)</code>, <code class="text-cyan">glyph_at(str, idx)</code>. String interpolation supports format specifiers: <code class="text-gold">"{val:.2f}"</code>, <code class="text-gold">"{idx:03d}"</code>.
         </p>
@@ -426,6 +448,16 @@ ctest --test-dir build --output-on-failure</code></pre>
       <!-- 10. Post-Processing & Custom GLSL -->
       <section id="postfx" class="doc-section scroll-mt-20 space-y-4">
         <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Post-Processing & Custom GLSL Shaders</h2>
+        <div class="rounded-xl border border-border bg-surface p-5 space-y-2">
+          <h3 class="font-semibold text-white text-sm">Whole shot or one layer</h3>
+          <pre class="text-xs overflow-x-auto bg-bg p-3.5 rounded-lg border border-border"><code><span class="kw">layer</span> scene {
+    <span class="fn">blit</span>(photo, <span class="num">0</span>, <span class="num">0</span>, <span class="num">1920</span>, <span class="num">1080</span>)
+    <span class="kw">post</span> { <span class="fn">shader</span>(<span class="str">"melt.frag"</span>, p0: <span class="num">0.6</span>) <span class="fn">grade</span>(sat: <span class="num">0.2</span>) }   <span class="cm">// only this layer</span>
+}
+<span class="kw">layer</span> lyrics { <span class="fn">text</span>(<span class="str">"溶ける"</span>, <span class="num">960</span>, <span class="num">200</span>, size: <span class="num">140</span>, align: center, color: <span class="col">#FFFFFF</span>) }
+<span class="kw">post</span> { <span class="fn">vignette</span>(strength: <span class="num">0.3</span>) }                          <span class="cm">// everything</span></code></pre>
+          <p class="text-xs text-slate-400">Layer effects run after the layer's <code class="text-cyan">blur</code> and before its blend mode, opacity and perspective. In a <code class="text-gold">cache: true</code> layer they are cached too, so they do not animate. On a layer, a custom shader receives premultiplied colour and must return the alpha: passing <code class="text-cyan">texture(uTex, uv)</code> through keeps the transparency. <code class="text-cyan">trail()</code> only works on the whole shot.</p>
+        </div>
         <div class="overflow-x-auto rounded-xl border border-border">
           <table class="w-full text-left text-xs">
             <thead class="bg-panel text-slate-300 uppercase tracking-wider">
@@ -463,6 +495,61 @@ ctest --test-dir build --output-on-failure</code></pre>
     oColor = <span class="fn">texture</span>(uTex, <span class="fn">clamp</span>(uv, <span class="num">0.0</span>, <span class="num">1.0</span>));
 }</code></pre>
         </div>
+      </section>
+
+      <!-- Drawing Shaders -->
+      <section id="shader-rect" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Drawing Shaders (<code class="text-cyan">shader_rect</code>)</h2>
+        <p class="text-sm text-slate-300">Draws a GLSL 330 fragment shader as a rectangle in the scene. It follows <code class="text-cyan">group</code> transforms, the camera, layers and <code class="text-cyan">clip</code>, and can itself be a clip shape.</p>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Script</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code><span class="fn">shader_rect</span>(<span class="num">0</span>, <span class="num">0</span>, width, height, <span class="str">"wall.frag"</span>,
+            tex0: atlas,
+            p0: <span class="num">230</span>, p1: global_time,
+            c0: <span class="col">#3E5CDC</span>, c1: <span class="col">#6236B2</span>)</code></pre>
+        </div>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">wall.frag</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code>#version 330 core
+<span class="kw">uniform sampler2D</span> uTex0;
+<span class="kw">uniform vec4</span> uParams[<span class="num">4</span>];   <span class="cm">// p0..p3 = uParams[0].xyzw, p4..p7 = uParams[1].xyzw, ...</span>
+<span class="kw">uniform vec4</span> uColors[<span class="num">8</span>];   <span class="cm">// c0..c7 as 0..1 RGBA</span>
+<span class="kw">in vec2</span> vPos;
+<span class="kw">out vec4</span> oColor;
+
+<span class="kw">void</span> <span class="fn">main</span>() {
+    <span class="kw">vec2</span> p = (vPos + <span class="num">40.0</span> * <span class="fn">sin</span>(vPos.yx / <span class="num">170.0</span> + uParams[<span class="num">0</span>].y)) / uParams[<span class="num">0</span>].x;
+    <span class="kw">vec4</span> s = <span class="fn">textureLod</span>(uTex0, <span class="fn">fract</span>(p), <span class="num">0.0</span>);
+    <span class="kw">vec3</span> base = uColors[<span class="fn">int</span>(<span class="fn">mod</span>(<span class="fn">floor</span>(p.x) + <span class="fn">floor</span>(p.y), <span class="num">2.0</span>))].rgb;
+    oColor = <span class="kw">vec4</span>(<span class="fn">mix</span>(base, s.rgb, s.a), <span class="num">1.0</span>);
+}</code></pre>
+        </div>
+        <div class="overflow-x-auto rounded-xl border border-border">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-panel text-slate-300"><tr><th class="px-4 py-2">Name in GLSL</th><th class="px-4 py-2">Set by</th><th class="px-4 py-2">Meaning</th></tr></thead>
+            <tbody class="divide-y divide-border">
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">uTex0 … uTex3</td><td class="px-4 py-2 font-mono">tex0: … tex3:</td><td class="px-4 py-2">Image assets, as a name from <code class="text-gold">assets</code> or a slot number. An unset texture is white. (0, 0) is the top-left.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">vec4 uParams[4]</td><td class="px-4 py-2 font-mono">p0: … p15:</td><td class="px-4 py-2">Numbers. Unset values are 0. Declare it as an array.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">vec4 uColors[8]</td><td class="px-4 py-2 font-mono">c0: … c7:</td><td class="px-4 py-2">Colours with straight alpha. Unset colours are transparent. Declare it as an array.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">in vec2 vUV</td><td class="px-4 py-2 font-mono">automatic</td><td class="px-4 py-2">0..1 across the rectangle, with (0, 0) at the top-left. In post shaders (0, 0) is the bottom-left.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">in vec2 vPos</td><td class="px-4 py-2 font-mono">automatic</td><td class="px-4 py-2">Position in the same units and coordinates as the script’s x and y.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">uRect, uResolution, uTime</td><td class="px-4 py-2 font-mono">automatic</td><td class="px-4 py-2">The rectangle (x, y, w, h), the output size in pixels, and the global time in seconds.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">out vec4 oColor</td><td class="px-4 py-2 font-mono">you</td><td class="px-4 py-2">Result with straight alpha. The output must have this name.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <ul class="text-xs text-slate-400 list-disc pl-5 space-y-1">
+          <li>Use <code class="text-cyan">textureLod(tex, uv, 0.0)</code> when coordinates jump, such as after <code class="text-cyan">fract()</code>. Plain <code class="text-cyan">texture()</code> can show thin seams there.</li>
+          <li>GLSL's integer <code class="text-cyan">%</code> is undefined for negative numbers, so add a multiple first.</li>
+          <li>If a shader does not compile, the error goes to stderr and the rectangle is skipped. <code class="text-cyan">--check</code> does not compile shaders.</li>
+          <li>Names starting with <code class="text-cyan">uMasl</code> and <code class="text-cyan">masl_</code> are reserved.</li>
+        </ul>
       </section>
 
       <!-- 11. C API -->

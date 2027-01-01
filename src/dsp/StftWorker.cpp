@@ -123,8 +123,27 @@ std::shared_ptr<SpectrogramImage> StftWorker::computeSync(
     const std::size_t bins = fft_n / 2u;
     const double sr = static_cast<double>(std::max<std::uint32_t>(1u, asset.sample_rate));
     const double nyquist = sr * 0.5;
-    const double f_min = 20.0;
-    const double log_ratio = std::log(std::max(1.01, nyquist / f_min));
+
+    const std::size_t s0 = std::min(settings.start_sample, n_frames - 1u);
+    const std::size_t s1 = (settings.end_sample == 0u || settings.end_sample > n_frames)
+        ? n_frames
+        : std::max(s0 + 1u, settings.end_sample);
+    const std::size_t span = s1 - s0;
+
+    double f_lo = (settings.scale == FreqScale::Logarithmic)
+        ? std::clamp(settings.min_freq_hz, 20.0, std::max(20.0, nyquist * 0.98))
+        : std::clamp(settings.min_freq_hz, 0.0, std::max(0.0, nyquist * 0.98));
+    double f_hi = (settings.max_freq_hz > f_lo && settings.max_freq_hz <= nyquist)
+        ? settings.max_freq_hz
+        : nyquist;
+    if (f_hi <= f_lo) f_hi = std::min(nyquist, f_lo + 1.0);
+    const double log_ratio = std::log(std::max(1.001, f_hi / std::max(1.0, f_lo)));
+
+    img->start_sample = s0;
+    img->end_sample = s1;
+    img->min_freq_hz = f_lo;
+    img->max_freq_hz = f_hi;
+    img->sample_rate = asset.sample_rate;
 
     const float db_span = std::max(1.0f, settings.db_ceil - settings.db_floor);
     const float norm_scale = 2.0f / static_cast<float>(fft_n);
@@ -135,7 +154,9 @@ std::shared_ptr<SpectrogramImage> StftWorker::computeSync(
 
     for (int col = 0; col < width; ++col) {
         const double frac = (width > 1) ? (static_cast<double>(col) / static_cast<double>(width - 1)) : 0.0;
-        const std::size_t center = static_cast<std::size_t>(frac * static_cast<double>(n_frames - 1u));
+        const std::size_t center = (span > 1u)
+            ? (s0 + static_cast<std::size_t>(frac * static_cast<double>(span - 1u)))
+            : s0;
         const std::size_t half = fft_n / 2u;
 
         for (std::size_t i = 0u; i < fft_n; ++i) {
@@ -158,13 +179,13 @@ std::shared_ptr<SpectrogramImage> StftWorker::computeSync(
 
         for (int row = 0; row < height; ++row) {
             const double y_norm = 1.0 - (static_cast<double>(row) / static_cast<double>(height - 1));
-            double bin_f = 0.0;
+            double hz = 0.0;
             if (settings.scale == FreqScale::Logarithmic) {
-                const double hz = f_min * std::exp(y_norm * log_ratio);
-                bin_f = (hz / nyquist) * static_cast<double>(bins - 1u);
+                hz = std::max(1.0, f_lo) * std::exp(y_norm * log_ratio);
             } else {
-                bin_f = y_norm * static_cast<double>(bins - 1u);
+                hz = f_lo + y_norm * (f_hi - f_lo);
             }
+            const double bin_f = (hz / nyquist) * static_cast<double>(bins - 1u);
             const std::size_t bi = std::min<std::size_t>(bins - 1u, static_cast<std::size_t>(std::max(0.0, bin_f)));
             const float norm_val = (mag_db[bi] - settings.db_floor) / db_span;
 

@@ -13,7 +13,8 @@ Write human-readable `.masl` scripts with beat/bar timing, reusable rigs, proced
 - **GPU SDF Vector & Pattern Pipeline:** Anti-aliased `rect`, `rounded_rect`, `gradient_rect`, `radial_gradient`, `circle`, `line`, `star`, `poly`, `arc`, procedural `path {}` Beziers with `trim:`/`dash:`, native `particles()`, and single-draw-call pattern shaders (`sunburst`, `stripes`, `halftone`, `grid_pattern`, `scanlines`, `rings_pattern`).
 - **Typography & Vertical CJK:** Multi-slot named SDF fonts (up to 8 slots), vertical `tategaki` layout with automatic punctuation substitution, `valign: middle`, vertical gradient fills (`fill_end:`), single-pass SDF strokes, double outlines (`outer_stroke:`), 3D `extrude:`, and drop shadows.
 - **Compositing & 2.5D:** Layers with blend modes (`normal`, `multiply`, `screen`, `overlay`, `mask`, `cutout`, `add`), Gaussian blur, static layer caching (`cache: true`), 3D perspective projection (`persp_x`, `persp_y`, `fov`), `skew()`, `clip` / `clip(invert: true)` stencil masks, and shot transitions (`crossfade`, `dip`, `wipe`, `slide`).
-- **Post-Processing & Custom GLSL:** Built-in `bloom`, `vignette`, `grain`, `contrast`, `zoom_blur`, `glitch`, `grade`, `halftone_post`, persistent feedback `trail`, Voronoi glass-shard / barrel `refract`, and custom GLSL 330 fragment shaders via `post { shader("fx.frag", ...) }`.
+- **Post-Processing & Custom GLSL:** Built-in `bloom`, `vignette`, `grain`, `contrast`, `zoom_blur`, `glitch`, `grade`, `halftone_post`, persistent feedback `trail`, Voronoi glass-shard / barrel `refract`, and custom GLSL 330 fragment shaders via `post { shader("fx.frag", ...) }`. Effects apply to the whole shot, or to one layer when `post {}` is inside that `layer {}`.
+- **Drawing Shaders:** `shader_rect(x, y, w, h, "bg.frag", ...)` draws a GLSL fragment shader as a shape, with up to 4 image assets, 16 numbers and 8 colours. It follows transforms, layers and `clip {}`.
 - **Embeddable C API:** Clean `include/masl.h` header for integrating the VM and OpenGL renderer into custom hosts or DAWs.
 
 ---
@@ -39,6 +40,35 @@ shot "opener" (4bars) {
     post {
         vignette(strength: 0.35, exponent: 2.0)
         grain(amount: 0.03, seed: floor(time * 24))
+    }
+}
+```
+
+---
+
+## What's New in 0.7.0
+
+- **Text `size:` is now the font's em size**, as in CSS, Pillow and design tools. It used to be the ascender-to-descender height, which drew Noto Sans JP at about 69% of the requested size.
+- **`post {}` works on a single layer**, so you can warp or grade the picture and leave the lyrics on top untouched.
+- **`shader_rect()`** draws custom GLSL backgrounds and textures inside a scene.
+- The limit of 16 custom shader calls per script is gone, and shader files are watched for live reload.
+
+### Upgrading from 0.6.x
+
+- **Text gets larger by a factor that depends on the font:** about 1.45x for Noto Sans JP and 1.12x for Arial. To keep the old look, divide each `size:` by that factor. Spacing based on `size` (line height and the vertical character step) then shrinks by the same factor, so check multi-line and vertical text.
+- **`post {}` inside a `layer {}` used to affect the whole shot.** Move it out of the layer to keep that behaviour.
+- **`trail()` inside a layer is now an error.** Use it in the shot's `post {}`.
+- **Golden hashes for text need re-recording** on your machine: `python3 tests/run_golden_tests.py --exporter build/masl_export --update-golden`.
+
+```masl
+shot "verse" (4bars) {
+    layer scene {
+        shader_rect(0, 0, width, height, "shaders/vortex.frag",
+                    tex0: atlas, p0: 210, p1: global_time, c0: #6236B2, c1: #C0E854)
+        post { shader("shaders/melt.frag", p0: 0.6, p1: global_time) }
+    }
+    layer lyrics {
+        text("今日も無駄に溶かした", 960, 200, size: 120, align: center, color: #FFFFFF)
     }
 }
 ```

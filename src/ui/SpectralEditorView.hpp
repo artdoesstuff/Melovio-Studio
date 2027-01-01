@@ -5,6 +5,7 @@
 #include "../dsp/LiveAnalyzers.hpp"
 #include "../dsp/StftWorker.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -39,6 +40,26 @@ private:
     melovio::dsp::SpectrogramSettings spec_settings_{};
     std::uint64_t last_spec_asset_id_ = 0u;
     bool spec_dirty_ = true;
+
+    // Spectrogram zoom/pan state (linked to waveform time zoom by default)
+    bool link_spec_wave_zoom_ = true;
+    double spec_view_start_sample_ = 0.0;
+    double spec_samples_per_pixel_ = 128.0;
+    double spec_freq_min_hz_ = 20.0;
+    double spec_freq_max_hz_ = 0.0; // 0 = Nyquist
+    std::size_t rendered_spec_start_ = 0u;
+    std::size_t rendered_spec_end_ = 0u;
+    double rendered_spec_fmin_ = 20.0;
+    double rendered_spec_fmax_ = 24000.0;
+    melovio::dsp::FreqScale rendered_spec_scale_ = melovio::dsp::FreqScale::Logarithmic;
+    std::size_t req_spec_start_ = 0u;
+    std::size_t req_spec_end_ = 0u;
+    double req_spec_fmin_ = 20.0;
+    double req_spec_fmax_ = 0.0;
+    bool spec_zoom_pending_ = false;
+    std::chrono::steady_clock::time_point spec_zoom_dirty_at_{};
+    float last_spec_canvas_w_ = 800.0f;
+    bool need_initial_fit_ = true;
 
     // Sample-accurate waveform view state
     double view_start_sample_ = 0.0;

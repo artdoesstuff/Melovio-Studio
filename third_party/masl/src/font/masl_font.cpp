@@ -361,17 +361,21 @@ bool try_bake_ttf(const fs::path& font_path,
 
     int asc = 0, desc = 0, lgap = 0;
     stbtt_GetFontVMetrics(&font, &asc, &desc, &lgap);
-    const float unit_scale = stbtt_ScaleForPixelHeight(&font, 1.0f);
+    // `size` is the em size, as in CSS, Pillow and design tools
+    const float unit_scale = stbtt_ScaleForMappingEmToPixels(&font, 1.0f);
     if (unit_scale <= 0.0f) return false;
 
     const bool large_atlas = (extra_cps.size() > 40);
-    const float    BAKE_PX = large_atlas ? 56.0f : 64.0f;
-    constexpr int  SDF_PAD = 6;
-    const uint32_t ATLAS_W = large_atlas ? 2048u : 1024u;
-    const uint32_t ATLAS_H = large_atlas ? 2048u : 1024u;
-    constexpr uint32_t GUTTER = 2;
+    const float    BAKE_PX = large_atlas ? 144.0f : 96.0f;
+    const int      SDF_PAD = large_atlas ? 12 : 8;
+    const uint32_t ATLAS_W = large_atlas ? 4096u : 2048u;
+    const uint32_t ATLAS_H = large_atlas ? 4096u : 2048u;
+    constexpr uint32_t GUTTER = 4;
 
+    // Bake to a fixed ascender-to-descender height so atlas capacity does not depend on the
+    // font's vertical metrics; quad metrics are then normalized by the em size this gives.
     const float bake_scale = stbtt_ScaleForPixelHeight(&font, BAKE_PX);
+    const float bake_em_px = bake_scale / unit_scale;
 
     out_atlas.width    = ATLAS_W;
     out_atlas.height   = ATLAS_H;
@@ -426,10 +430,10 @@ bool try_bake_ttf(const fs::path& font_path,
                 m.v0      = float(pen_y) / float(ATLAS_H);
                 m.u1      = float(pen_x + uint32_t(gw)) / float(ATLAS_W);
                 m.v1      = float(pen_y + uint32_t(gh)) / float(ATLAS_H);
-                m.xoff    = float(xoff) / BAKE_PX;
-                m.yoff    = float(yoff) / BAKE_PX;
-                m.w       = float(gw) / BAKE_PX;
-                m.h       = float(gh) / BAKE_PX;
+                m.xoff    = float(xoff) / bake_em_px;
+                m.yoff    = float(yoff) / bake_em_px;
+                m.w       = float(gw) / bake_em_px;
+                m.h       = float(gh) / bake_em_px;
                 m.visible = true;
 
                 pen_x += uint32_t(gw) + GUTTER;
@@ -460,6 +464,17 @@ bool try_bake_ttf(const fs::path& font_path,
         eg.cp = cp;
         bake_glyph(int(cp), eg.metric);
         out_atlas.extra_glyphs.push_back(eg);
+    }
+
+    // Drop the rows no glyph uses. Named fonts are stacked into one texture, and full-size
+    // atlases for more than four of them would exceed the usual 16384 px texture limit.
+    const uint32_t used_h = std::min(ATLAS_H, pen_y + row_h + GUTTER);
+    if (used_h < ATLAS_H) {
+        const float v_scale = float(ATLAS_H) / float(used_h);
+        for (GlyphMetric& m : out_atlas.glyphs) { m.v0 *= v_scale; m.v1 *= v_scale; }
+        for (ExtraGlyph& eg : out_atlas.extra_glyphs) { eg.metric.v0 *= v_scale; eg.metric.v1 *= v_scale; }
+        out_atlas.height = used_h;
+        out_atlas.pixels.resize(size_t(ATLAS_W) * size_t(used_h));
     }
 
     for (uint32_t a = 0; a < FontAtlas::CHAR_COUNT; ++a) {
@@ -736,6 +751,7 @@ bool build_font_atlas_for_fonts(const std::vector<std::string>& font_paths,
     if (!build_font_atlas_for_strings(primary, strings, out_atlas)) {
         return false;
     }
+    std::fill(std::begin(out_atlas.slot_loaded), std::end(out_atlas.slot_loaded), false);
     if (font_paths.size() <= 1) {
         return true;
     }
@@ -788,6 +804,9 @@ bool build_font_atlas_for_fonts(const std::vector<std::string>& font_paths,
     uint32_t cur_y = orig_h;
     for (auto& sub : subs) {
         blit_sub(sub.atlas, cur_y);
+        out_atlas.slot_ascent[sub.slot]  = sub.atlas.ascent;
+        out_atlas.slot_descent[sub.slot] = sub.atlas.descent;
+        out_atlas.slot_loaded[sub.slot]  = true;
         const uint32_t slot_bits = uint32_t(sub.slot) << 21;
         for (uint32_t g = 0; g < FontAtlas::CHAR_COUNT; ++g) {
             GlyphMetric m = sub.atlas.glyphs[g];

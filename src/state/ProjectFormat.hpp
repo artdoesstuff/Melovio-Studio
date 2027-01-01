@@ -80,7 +80,7 @@ struct Track {
 };
 
 struct Document {
-    std::uint32_t schema_version = 6u;
+    std::uint32_t schema_version = 7u;
     std::string name;
     double bpm = 120.0;
     std::int32_t time_sig_num = 4;
@@ -95,7 +95,36 @@ struct Document {
     std::string score_text;
     std::string score_dir;
     state::MaslAnimationState masl;
+    state::ExportMetadata export_metadata;
 };
+
+/// Studio 1.2's layout (schema v6), kept for seamless upgrades.
+namespace studio_v6 {
+struct MaslLink {
+    std::string script_path;
+    bool enabled = true;
+    double time_offset_sec = 0.0;
+    int preview_width = 1280;
+    int preview_height = 720;
+};
+struct Document {
+    std::uint32_t schema_version = 6u;
+    std::string name;
+    double bpm = 120.0;
+    std::int32_t time_sig_num = 4;
+    std::int32_t time_sig_den = 4;
+    std::uint32_t sample_rate = 48000u;
+    float master_gain = 0.85f;
+    float smart_duck = 0.0f;
+    std::vector<Asset> assets;
+    std::vector<Track> tracks;
+    std::vector<state::FxSlotState> master_fx_chain;
+    state::MasterData mastering;
+    std::string score_text;
+    std::string score_dir;
+    MaslLink masl;
+};
+} // namespace studio_v6
 
 /// Studio 1.0's layout, the same field for field as its own schema header had it.
 namespace studio_v3 {
@@ -200,8 +229,10 @@ MELOVIO_CASK_STRUCT(melovio::state::SidechainData, "melovio.Sidechain",
                     enabled, threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db)
 MELOVIO_CASK_STRUCT(melovio::state::MasterData, "melovio.Mastering",
                     enabled, preset, target_lufs, ceiling_dbtp, glue, saturation, width, tilt_db, bass_mono)
+MELOVIO_CASK_STRUCT(melovio::state::ExportMetadata, "melovio.ExportMetadata",
+                    title, artist, composer, album, album_artist, genre, year, track, copyright, comment)
 MELOVIO_CASK_STRUCT(melovio::state::MaslAnimationState, "melovio.Masl",
-                    script_path, enabled, time_offset_sec, preview_width, preview_height)
+                    script_path, enabled, time_offset_sec, preview_width, preview_height, open_scripts)
 MELOVIO_CASK_STRUCT(melovio::project::Singer, "melovio.Singer", id, gen)
 MELOVIO_CASK_STRUCT(melovio::project::Asset, "melovio.Asset",
                     display_name, source_path, sample_rate, is_edited, provenance, sub_flags, watermarked, singers, left, right)
@@ -209,6 +240,12 @@ MELOVIO_CASK_STRUCT(melovio::project::Track, "melovio.Track",
                     name, type, color, gain, pan, mute, solo, record_arm, in_front, send_reverb, send_delay, clips, fx_chain,
                     vocoder_voice, vocoder, sidechain_key, sidechain, vocal, midi)
 MELOVIO_CASK_STRUCT(melovio::project::Document, "melovio.Project",
+                    schema_version, name, bpm, time_sig_num, time_sig_den, sample_rate, master_gain, smart_duck, assets, tracks,
+                    master_fx_chain, mastering, score_text, score_dir, masl, export_metadata)
+
+MELOVIO_CASK_STRUCT(melovio::project::studio_v6::MaslLink, "melovio.Masl",
+                    script_path, enabled, time_offset_sec, preview_width, preview_height)
+MELOVIO_CASK_STRUCT(melovio::project::studio_v6::Document, "melovio.Project",
                     schema_version, name, bpm, time_sig_num, time_sig_den, sample_rate, master_gain, smart_duck, assets, tracks,
                     master_fx_chain, mastering, score_text, score_dir, masl)
 

@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -50,7 +52,201 @@ void applyOrigin(wauvio::StereoBuffer& audio, const wauvio::StereoBuffer& origin
     audio.singers = origin.singers;
 }
 
+std::uint32_t readLe32(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8u) |
+           (static_cast<std::uint32_t>(p[2]) << 16u) |
+           (static_cast<std::uint32_t>(p[3]) << 24u);
+}
+
+void writeLe32(std::uint8_t* p, std::uint32_t v) noexcept {
+    p[0] = static_cast<std::uint8_t>(v & 0xFFu);
+    p[1] = static_cast<std::uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<std::uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<std::uint8_t>((v >> 24u) & 0xFFu);
+}
+
+void appendSynchsafe32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>((v >> 21u) & 0x7Fu));
+    out.push_back(static_cast<std::uint8_t>((v >> 14u) & 0x7Fu));
+    out.push_back(static_cast<std::uint8_t>((v >> 7u) & 0x7Fu));
+    out.push_back(static_cast<std::uint8_t>(v & 0x7Fu));
+}
+
+void appendInfoSubchunk(std::vector<std::uint8_t>& body, const char id[4], const std::string& val) {
+    if (val.empty()) return;
+    const std::size_t str_len = val.size() + 1u;
+    const std::size_t padded = (str_len + 1u) & ~std::size_t(1u);
+    const std::size_t off = body.size();
+    body.resize(off + 8u + padded, 0u);
+    std::memcpy(body.data() + off, id, 4u);
+    writeLe32(body.data() + off + 4u, static_cast<std::uint32_t>(str_len));
+    std::memcpy(body.data() + off + 8u, val.data(), val.size());
+}
+
+void appendUserInfoSubchunks(std::vector<std::uint8_t>& body, const melovio::state::ExportMetadata& m) {
+    // Do NOT touch ISFT or ICMT (reserved by Wauvio for origin and WAUVIO_SIG).
+    appendInfoSubchunk(body, "INAM", m.title);
+    appendInfoSubchunk(body, "IART", m.artist);
+    appendInfoSubchunk(body, "IMUS", m.composer);
+    appendInfoSubchunk(body, "IPRD", m.album);
+    appendInfoSubchunk(body, "IGNR", m.genre);
+    appendInfoSubchunk(body, "ICRD", m.year);
+    appendInfoSubchunk(body, "ITRK", m.track);
+    appendInfoSubchunk(body, "ICOP", m.copyright);
+    appendInfoSubchunk(body, "ISBJ", m.comment);
+}
+
+std::vector<std::uint8_t> buildId3v24Chunk(const melovio::state::ExportMetadata& m) {
+    std::vector<std::uint8_t> frames;
+    auto addText = [&](const char id[4], const std::string& val) {
+        if (val.empty()) return;
+        const std::uint32_t payload_sz = static_cast<std::uint32_t>(1u + val.size());
+        frames.insert(frames.end(), id, id + 4);
+        appendSynchsafe32(frames, payload_sz);
+        frames.push_back(0u);
+        frames.push_back(0u);
+        frames.push_back(0x03u); // UTF-8
+        frames.insert(frames.end(), val.begin(), val.end());
+    };
+    addText("TIT2", m.title);
+    addText("TPE1", m.artist);
+    addText("TCOM", m.composer);
+    addText("TALB", m.album);
+    addText("TPE2", m.album_artist);
+    addText("TCON", m.genre);
+    addText("TDRC", m.year);
+    addText("TRCK", m.track);
+    addText("TCOP", m.copyright);
+    if (!m.comment.empty()) {
+        const std::uint32_t payload_sz = static_cast<std::uint32_t>(5u + m.comment.size());
+        static constexpr char kComm[4] = {'C', 'O', 'M', 'M'};
+        frames.insert(frames.end(), kComm, kComm + 4);
+        appendSynchsafe32(frames, payload_sz);
+        frames.push_back(0u);
+        frames.push_back(0u);
+        frames.push_back(0x03u); // UTF-8
+        frames.push_back('e');
+        frames.push_back('n');
+        frames.push_back('g');
+        frames.push_back(0x00u); // empty short description
+        frames.insert(frames.end(), m.comment.begin(), m.comment.end());
+    }
+    if (frames.empty()) return {};
+
+    std::vector<std::uint8_t> tag;
+    tag.reserve(10u + frames.size());
+    tag.push_back('I');
+    tag.push_back('D');
+    tag.push_back('3');
+    tag.push_back(0x04u); // ID3v2.4
+    tag.push_back(0x00u);
+    tag.push_back(0x00u);
+    appendSynchsafe32(tag, static_cast<std::uint32_t>(frames.size()));
+    tag.insert(tag.end(), frames.begin(), frames.end());
+
+    const std::size_t padded = (tag.size() + 1u) & ~std::size_t(1u);
+    std::vector<std::uint8_t> chunk(8u + padded, 0u);
+    std::memcpy(chunk.data(), "id3 ", 4u);
+    writeLe32(chunk.data() + 4u, static_cast<std::uint32_t>(tag.size()));
+    std::memcpy(chunk.data() + 8u, tag.data(), tag.size());
+    return chunk;
+}
+
 } // namespace
+
+bool writeWavMetadata(const std::string& wav_path,
+                      const melovio::state::ExportMetadata& meta,
+                      std::string* err_out) {
+    if (meta.empty()) return true;
+    std::ifstream in(wav_path, std::ios::binary);
+    if (!in) {
+        if (err_out) *err_out = "Cannot open WAV for metadata update: " + wav_path;
+        return false;
+    }
+    std::vector<std::uint8_t> wav((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+
+    if (wav.size() < 12u ||
+        std::memcmp(wav.data(), "RIFF", 4u) != 0 ||
+        std::memcmp(wav.data() + 8u, "WAVE", 4u) != 0) {
+        if (err_out) *err_out = "Invalid RIFF/WAVE header: " + wav_path;
+        return false;
+    }
+
+    // Check if there is an existing LIST/INFO chunk so we preserve Wauvio's ISFT/ICMT intact.
+    std::vector<std::uint8_t> out;
+    out.reserve(wav.size() + 512u);
+    out.insert(out.end(), wav.begin(), wav.begin() + 12);
+
+    bool merged_list_info = false;
+    std::size_t pos = 12u;
+    while (pos + 8u <= wav.size()) {
+        const std::uint8_t* hdr = wav.data() + pos;
+        const std::uint32_t chunk_sz = readLe32(hdr + 4u);
+        const std::size_t data_pos = pos + 8u;
+        const std::size_t padded_sz = (static_cast<std::size_t>(chunk_sz) + 1u) & ~std::size_t(1u);
+        if (data_pos + static_cast<std::size_t>(chunk_sz) > wav.size()) {
+            // Copy remaining trailing bytes verbatim and stop.
+            out.insert(out.end(), wav.begin() + static_cast<std::ptrdiff_t>(pos), wav.end());
+            pos = wav.size();
+            break;
+        }
+        const std::size_t next_pos = std::min(wav.size(), data_pos + padded_sz);
+
+        if (!merged_list_info && std::memcmp(hdr, "LIST", 4u) == 0 && chunk_sz >= 4u &&
+            std::memcmp(wav.data() + data_pos, "INFO", 4u) == 0) {
+            merged_list_info = true;
+            std::vector<std::uint8_t> body(wav.begin() + static_cast<std::ptrdiff_t>(data_pos),
+                                           wav.begin() + static_cast<std::ptrdiff_t>(data_pos + chunk_sz));
+            if ((body.size() & 1u) != 0u) body.push_back(0u);
+            appendUserInfoSubchunks(body, meta);
+            const std::size_t info_padded = (body.size() + 1u) & ~std::size_t(1u);
+            const std::size_t dst = out.size();
+            out.resize(dst + 8u + info_padded, 0u);
+            std::memcpy(out.data() + dst, "LIST", 4u);
+            writeLe32(out.data() + dst + 4u, static_cast<std::uint32_t>(body.size()));
+            std::memcpy(out.data() + dst + 8u, body.data(), body.size());
+        } else {
+            out.insert(out.end(), wav.begin() + static_cast<std::ptrdiff_t>(pos),
+                       wav.begin() + static_cast<std::ptrdiff_t>(next_pos));
+        }
+        pos = next_pos;
+    }
+
+    if ((out.size() & 1u) != 0u) out.push_back(0u);
+
+    if (!merged_list_info) {
+        std::vector<std::uint8_t> body = {'I', 'N', 'F', 'O'};
+        appendUserInfoSubchunks(body, meta);
+        if (body.size() > 4u) {
+            const std::size_t info_padded = (body.size() + 1u) & ~std::size_t(1u);
+            const std::size_t dst = out.size();
+            out.resize(dst + 8u + info_padded, 0u);
+            std::memcpy(out.data() + dst, "LIST", 4u);
+            writeLe32(out.data() + dst + 4u, static_cast<std::uint32_t>(body.size()));
+            std::memcpy(out.data() + dst + 8u, body.data(), body.size());
+        }
+    }
+
+    const auto id3 = buildId3v24Chunk(meta);
+    if (!id3.empty()) out.insert(out.end(), id3.begin(), id3.end());
+
+    writeLe32(out.data() + 4u, static_cast<std::uint32_t>(out.size() - 8u));
+
+    std::ofstream ofs(wav_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err_out) *err_out = "Cannot write WAV metadata: " + wav_path;
+        return false;
+    }
+    ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    ofs.close();
+    if (!ofs) {
+        if (err_out) *err_out = "Failed flushing WAV metadata: " + wav_path;
+        return false;
+    }
+    return true;
+}
 
 OfflineExporter::~OfflineExporter() {
     if (worker_.joinable()) worker_.join();
@@ -180,6 +376,12 @@ wauvio::StereoBuffer OfflineExporter::mixDown(const melovio::state::Project& pro
             ro.bit_depth = opts.bit_depth;
             ro.normalize = false;
             wauvio::render(audio, stem_path.string(), ro);
+            if (!opts.metadata.empty()) {
+                auto stem_meta = opts.metadata;
+                const std::string& tr_name = project.tracks[track].name;
+                stem_meta.title = stem_meta.title.empty() ? tr_name : (stem_meta.title + " - " + tr_name);
+                writeWavMetadata(stem_path.string(), stem_meta);
+            }
         }
     }
 
@@ -220,13 +422,33 @@ bool OfflineExporter::exportSync(const melovio::state::Project& project,
 
         if (ext == ".wav" || ext.empty()) {
             wauvio::render(master_mix, opts.output_path, ro);
+            if (!opts.metadata.empty()) {
+                std::string meta_err;
+                if (!writeWavMetadata(opts.output_path, opts.metadata, &meta_err)) {
+                    if (err_out) *err_out = meta_err;
+                    return false;
+                }
+            }
         } else {
             const fs::path tmp_wav = fs::path(opts.output_path).replace_extension(".tmp_export.wav");
             wauvio::render(master_mix, tmp_wav.string(), ro);
             wauvio::files::ConvertOptions co;
             co.format = wauvio::files::Format::Auto;
+            co.bit_depth = opts.bit_depth;
             co.overwrite = true;
             co.delete_source = true;
+            co.metadata.title = opts.metadata.title;
+            co.metadata.artist = opts.metadata.artist;
+            co.metadata.album = opts.metadata.album;
+            co.metadata.album_artist = opts.metadata.album_artist;
+            co.metadata.genre = opts.metadata.genre;
+            co.metadata.year = opts.metadata.year;
+            co.metadata.track = opts.metadata.track;
+            co.metadata.comment = opts.metadata.comment;
+            if (!opts.metadata.composer.empty())
+                co.metadata.custom.emplace_back("composer", opts.metadata.composer);
+            if (!opts.metadata.copyright.empty())
+                co.metadata.custom.emplace_back("copyright", opts.metadata.copyright);
             wauvio::files::convert(tmp_wav.string(), opts.output_path, co);
         }
         if (progress_out) progress_out->store(1.0f, std::memory_order_relaxed);

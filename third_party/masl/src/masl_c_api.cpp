@@ -348,8 +348,10 @@ void masl_hud_text(masl_engine_t* engine, const char* text,
                    float x, float y, float size, float align, uint32_t color_rgba) {
     if (!engine || !engine->hud_active || !engine->packet.commands || !text || !*text) return;
     auto* cmds = const_cast<masl::DrawCmd*>(engine->packet.commands);
+    // HUD sizes are the text's full line height, so host overlays fit whatever font is loaded
+    const float em_size = size / std::max(0.1f, engine->font_atlas.box_height());
     masl::emit_text_glyph_cmds(engine->font_atlas,
-                               text, x, y, size, align,
+                               text, x, y, em_size, align,
                                color_rgba, masl::PRIM_SCREEN_SPACE, kIdXform,
                                cmds, engine->packet.command_count,
                                engine->packet.command_capacity);

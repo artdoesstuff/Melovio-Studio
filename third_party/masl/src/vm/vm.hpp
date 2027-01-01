@@ -18,6 +18,7 @@ struct CpuCachedLayer {
     std::vector<DrawCmd> cmds;
     std::vector<PathSeg> segs;
     std::vector<AuxVec4> auxs;
+    std::vector<PostPass> posts;
 };
 
 struct CpuLayerCache {
@@ -42,7 +43,8 @@ struct CpuLayerCache {
     void store(uint64_t key, bool has_clear, uint32_t clear_color,
                const DrawCmd* cmds_ptr, uint32_t c_count,
                const PathSeg* segs_ptr, uint32_t s_base, uint32_t s_count,
-               const AuxVec4* auxs_ptr = nullptr, uint32_t a_base = 0, uint32_t a_count = 0) {
+               const AuxVec4* auxs_ptr = nullptr, uint32_t a_base = 0, uint32_t a_count = 0,
+               const PostPass* posts_ptr = nullptr, uint32_t p_count = 0) {
         if (key == 0 || c_count == 0) return;
         CpuCachedLayer* target = nullptr;
         for (auto& s : slots) {
@@ -72,11 +74,19 @@ struct CpuLayerCache {
             } else if (c.type == static_cast<uint32_t>(PrimType::Glyph) && (c.flags & PRIM_GRADIENT_V) != 0u && c.asset_id > a_base && a_count > 0) {
                 c.asset_id -= a_base;
             }
+            if (c.type == static_cast<uint32_t>(PrimType::ShaderRect)) {
+                c.stroke_color -= a_base;
+            }
             uint32_t sh_idx = (c.flags >> 16u) & 0xFFFFu;
             if (sh_idx > 0u && a_count > 0 && sh_idx > a_base) {
                 sh_idx -= a_base;
                 c.flags = (c.flags & 0xFFFFu) | ((sh_idx & 0xFFFFu) << 16u);
             }
+        }
+        if (posts_ptr && p_count > 0) {
+            target->posts.assign(posts_ptr, posts_ptr + p_count);
+        } else {
+            target->posts.clear();
         }
         target->segs.assign(segs_ptr + s_base, segs_ptr + s_base + s_count);
         if (auxs_ptr && a_count > 0) {

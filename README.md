@@ -32,7 +32,7 @@ Most of them can also be dropped onto the window.
 - `src/app`, `src/ui`: window and screens
 - `src/voice`: `.mvc` voices, and where voices are looked for
 - `tests/`: tests that need no window
-- `third_party/`: Wauvio 2.22.0, Cask and MASL v0.3 (vendored). SDL3, Dear ImGui, `stb` and `miniaudio` are fetched by CMake
+- `third_party/`: Wauvio 2.22.0, Cask and MASL v0.7.1 (vendored). SDL3, Dear ImGui, `stb` and `miniaudio` are fetched by CMake
 
 ## Building
 

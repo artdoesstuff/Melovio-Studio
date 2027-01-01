@@ -1,5 +1,6 @@
 #include "masl.h"
 #include "ir/masl_ir.hpp"
+#include "font/masl_font.hpp"
 #undef NDEBUG
 #include <cassert>
 #include <cmath>
@@ -690,7 +691,151 @@ shot "ext" (1.0s) {
         assert(pkt1->commands[1].asset_id == 4u);
     }
 
+    // Test 37: v0.7 `size` is the em size, whatever the font's ascender/descender metrics are
+    {
+        // A new engine, so no font loaded by an earlier test is still active
+        masl_engine_t* fresh = masl_create(8 * 1024 * 1024);
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (1.0s) {
+                text("H", 500, 500, size: 100, color: #FFFFFF)
+                text("H", 500, 500, size: 200, valign: middle, color: #FFFFFF)
+                text("H", 500, 500, size: 100, vertical: true, align: left, color: #FFFFFF)
+            }
+        )";
+        if (!masl_compile(fresh, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(fresh)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(fresh, 0.1f));
+        assert(pkt && pkt->command_count == 3);
+        assert(std::fabs(pkt->commands[1].geom[3] - 2.0f * pkt->commands[0].geom[3]) < 0.01f);
+
+        masl::FontAtlas atlas;
+        masl::build_default_font_atlas(atlas);
+        const float asc = atlas.ascent, desc = atlas.descent;
+        const float yoff = atlas.lookup_glyph('H').yoff;
+        assert(asc > 0.0f && desc <= 0.0f && atlas.box_height() > 0.5f);
+        assert(std::fabs(pkt->commands[0].geom[1] - (500.0f + (asc + yoff) * 100.0f)) < 0.01f);
+        // valign: middle centres the ascender-to-descender box on y
+        assert(std::fabs(pkt->commands[1].geom[1] - (500.0f + ((asc + desc) * 0.5f + yoff) * 200.0f)) < 0.01f);
+        assert(std::fabs(pkt->commands[2].geom[1] - (550.0f + ((asc + desc) * 0.5f + yoff) * 100.0f)) < 0.01f);
+        masl_destroy(fresh);
+    }
+
+    // Test 38: v0.7 post {} inside a layer is tagged for that layer, elsewhere for the shot
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (1.0s) {
+                layer a { rect(0, 0, 10, 10, fill: #FFFFFF) }
+                layer b { rect(0, 0, 10, 10, fill: #FFFFFF) post { contrast(amount: 0.5) } }
+                post { vignette(strength: 0.4) }
+            }
+            shot "implicit" (1.0s) {
+                rect(0, 0, 10, 10, fill: #FFFFFF)
+                post { vignette(strength: 0.4) }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.1f));
+        assert(pkt && pkt->layer_count == 2 && pkt->post_count == 2);
+        assert(pkt->post_passes[0].op == masl::PostOpType::Contrast && pkt->post_passes[0].layer_tag == 2u);
+        assert(pkt->post_passes[1].op == masl::PostOpType::Vignette && pkt->post_passes[1].layer_tag == 0u);
+        pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 1.5f));
+        assert(pkt && pkt->post_count == 1 && pkt->post_passes[0].layer_tag == 0u);
+    }
+
+    // Test 39: v0.7 cached layers replay their post passes on later frames
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (2.0s) {
+                if time > 0.4 { layer extra { rect(0, 0, 10, 10, fill: #FFFFFF) } }
+                layer c(cache: true) { rect(0, 0, 10, 10, fill: #FFFFFF) post { contrast(amount: 0.5) } }
+            }
+            shot "t" (1.0s) {
+                layer c(cache: true) { rect(0, 0, 10, 10, fill: #FFFFFF) post { contrast(amount: 0.5) } }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        for (float t : {2.1f, 2.5f}) {
+            const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, t));
+            assert(pkt && pkt->post_count == 1 && pkt->post_passes[0].layer_tag == 1u);
+            assert(std::fabs(pkt->post_passes[0].params[0] - 0.5f) < 1e-4f);
+        }
+    }
+
+    // Test 40: v0.7 trail() inside a layer is reported instead of silently affecting the shot
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (1.0s) { layer a { rect(0, 0, 10, 10, fill: #FFFFFF) post { trail(decay: 0.5) } } }
+        )";
+        assert(masl_compile(eng, src, std::strlen(src)));
+        assert(masl_eval_frame(eng, 0.1f) == nullptr);
+        assert(std::strstr(masl_get_error(eng), "trail()") != nullptr);
+    }
+
+    // Test 41: v0.7 shader_rect() parameters, colours, assets, shader reuse and cached-layer rebasing
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            assets { host: 7 }
+            shot "s" (2.0s) {
+                layer dyn {
+                    if time < 0.4 { rect(0, 0, 50, 50, fill: #FFFFFF, shadow: (4, 4, 4, #000000)) }
+                }
+                layer l(cache: true) {
+                    shader_rect(1, 2, 3, 4, "tests/scripts/09_window_wall.frag", tex1: host, p0: 1.5, p15: 9, c0: #FF0000, c7: #11223344)
+                    shader_rect(0, 0, 9, 9, "tests/scripts/09_window_wall.frag")
+                }
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        for (float t : {0.1f, 0.2f, 0.5f}) {
+            const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, t));
+            assert(pkt && pkt->custom_shader_count == 1);
+            const masl::DrawCmd& c = pkt->commands[pkt->command_count - 2];
+            assert(c.type == static_cast<uint32_t>(masl::PrimType::ShaderRect));
+            assert(c.geom[0] == 1.0f && c.geom[3] == 4.0f && c.params[0] == 0.0f && c.params[1] == 7.0f);
+            assert(c.stroke_color + 12u == pkt->aux_count);
+            const masl::AuxVec4* aux = pkt->aux_vec4 + c.stroke_color;
+            assert(aux[0].x == 1.5f && aux[3].w == 9.0f);
+            uint32_t cols[8];
+            std::memcpy(cols, aux + 4, sizeof(cols));
+            assert(cols[0] == masl::pack_rgba(255, 0, 0) && cols[1] == 0u);
+            assert(cols[7] == masl::pack_rgba(0x11, 0x22, 0x33, 0x44));
+        }
+        const char* bad = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (1.0s) { shader_rect(0, 0, 9, 9, "tests/scripts/09_window_wall.frag", p16: 1) }
+        )";
+        assert(!masl_compile(eng, bad, std::strlen(bad)));
+        assert(std::strstr(masl_get_error(eng), "p16") != nullptr);
+    }
+
+    // Test 42: pulse() and since_last() read the array they are given, not always the first one
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            let first  = [0.25]
+            let second = [0.5, 1.0, 1.5]
+            let third  = [0.75]
+            let words  = ["a", "b"]
+            fn since(arr, t) { return since_last(t, arr) }
+            shot "s" (3.0s) {
+                rect(since_last(time, first), since_last(time, second), since_last(time, third), since(second, time), fill: #FFFFFF)
+                rect(pulse(time, first, 0.2), pulse(time, second, 0.2), pulse(time, third, 0.2), since_last(time, words), fill: #FFFFFF)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 1.1f));
+        assert(pkt && pkt->command_count == 2);
+        const float since[4] = {0.85f, 0.1f, 0.35f, 0.1f};
+        for (int i = 0; i < 4; ++i) assert(std::fabs(pkt->commands[0].geom[i] - since[i]) < 1e-4f);
+        for (int i = 0; i < 3; ++i) assert(std::fabs(pkt->commands[1].geom[i] - std::exp(-since[i] / 0.2f)) < 1e-4f);
+        assert(pkt->commands[1].geom[3] == 999.0f);  // a string array holds no times
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 36 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 42 VM/compiler regression tests passed.\n");
     return 0;
 }

@@ -51,7 +51,8 @@ enum class PrimType : uint32_t {
     BeginClip    = 9,
     EndClipShape = 10,
     EndClip      = 11,
-    Pattern      = 12
+    Pattern      = 12,
+    ShaderRect   = 13
 };
 
 enum PrimFlags : uint32_t {
@@ -101,6 +102,8 @@ struct alignas(16) DrawCmd {
     //   Line: [0, stroke_width, 0, packed_dash]
     //   Glyph/Blit: [u0, v0, u1, v1]
     //   Path: [float(seg_offset), stroke_width, float(seg_count), packed_dash]
+    //   ShaderRect: [tex0..tex3 asset slots]; asset_id = custom shader index,
+    //               stroke_color = aux offset of 4 param vec4s + 8 packed colours
     float    params[4];
 };
 
@@ -184,8 +187,8 @@ enum class PostOpType : uint32_t {
 struct alignas(16) PostPass {
     PostOpType op;
     uint32_t   color;
-    uint32_t   pad0;
-    uint32_t   pad1;
+    uint32_t   shader_idx; // CustomShader: index into FramePacket::custom_shaders
+    uint32_t   layer_tag;  // 0 = whole shot, otherwise 1 + index into FramePacket::layers
     float      params[4];
 };
 

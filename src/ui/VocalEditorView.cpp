@@ -942,7 +942,7 @@ void VocalEditorView::knob(melovio::state::Track& t, const char* what, T& value,
 }
 
 void VocalEditorView::slider(melovio::state::Track& t, const char* label, float& value, float lo, float hi, const char* format) {
-    knob(t, label, value, [&](float& v) { return ImGui::SliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); });
+    knob(t, label, value, [&](float& v) { return melovio::ui::sliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); });
 }
 
 void VocalEditorView::check(melovio::state::Track& t, const char* label, bool VocalData::*field) {
@@ -1057,7 +1057,7 @@ void VocalEditorView::personaSettings(melovio::state::Track& t) {
     check(t, "Automatic expression", &VocalData::auto_expression);
     check(t, "Humanize", &VocalData::humanize_on);
     if (v.vocal_generation != 3) return;
-    knob(t, "Take", v.take, [](int& n) { return ImGui::SliderInt("Take", &n, 1, 20, "%d", ImGuiSliderFlags_AlwaysClamp); });
+    knob(t, "Take", v.take, [](int& n) { return melovio::ui::sliderInt("Take", &n, 1, 20, "%d", ImGuiSliderFlags_AlwaysClamp); });
     hint("Another take of the small irregularities");
     static constexpr std::array<const char*, 8> kPhrasing = {"", "jpop", "ballad", "fast_rock", "intimate", "classic_v36", "classic_v37", "classic_v38"};
     static constexpr std::array<const char*, 8> kPhrasingNames = {"As the voice does", "J-pop", "Ballad", "Fast rock", "Intimate", "Yune 3.6", "Yune 3.7", "Yune 3.8"};
@@ -1106,9 +1106,9 @@ void VocalEditorView::soundSettings(melovio::state::Track& t) {
 void VocalEditorView::ensembleSettings(melovio::state::Track& t) {
     auto& v = t.vocal;
     const auto semitones = [&](int& value) {
-        knob(t, "Harmony", value, [](int& n) { return ImGui::SliderInt("Semitones", &n, -12, 12, n == 0 ? "Off" : "%+d", ImGuiSliderFlags_AlwaysClamp); });
+        knob(t, "Harmony", value, [](int& n) { return melovio::ui::sliderInt("Semitones", &n, -12, 12, n == 0 ? "Off" : "%+d", ImGuiSliderFlags_AlwaysClamp); });
     };
-    knob(t, "Doubles", v.ensemble_doubles, [](int& n) { return ImGui::SliderInt("Doubles", &n, 0, 2, "%d", ImGuiSliderFlags_AlwaysClamp); });
+    knob(t, "Doubles", v.ensemble_doubles, [](int& n) { return melovio::ui::sliderInt("Doubles", &n, 0, 2, "%d", ImGuiSliderFlags_AlwaysClamp); });
     ImGui::TextDisabled("Harmony");
     semitones(v.ensemble_harmony_semitones);
     if (v.ensemble_harmony_semitones != 0) {
@@ -1192,7 +1192,7 @@ void VocalEditorView::noteSettings(melovio::state::Track& t) {
         ImGui::SameLine();
         ImGui::BeginDisabled(value < 0.0f);
         ImGui::SetNextItemWidth(ImGui::CalcItemWidth() - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
-        if (value < 0.0f) { float shown = 0.0f; ImGui::SliderFloat(label, &shown, 0.0f, 1.0f, "As the voice does"); }
+        if (value < 0.0f) { float shown = 0.0f; melovio::ui::sliderFloat(label, &shown, 0.0f, 1.0f, "As the voice does"); }
         else slider(t, label, value, lo, hi, format);
         ImGui::EndDisabled();
         ImGui::PopID();
@@ -1235,7 +1235,7 @@ void VocalEditorView::noteSettings(melovio::state::Track& t) {
             int kind = 0;
             for (int i = 0; i < 5; ++i) if (n.speech_kind == kSpeechKinds[i]) kind = i;
             if (ImGui::Combo("Melody of speech", &kind, kSpeechKinds, 5)) edit("Change Speech", [&](auto& x) { x.speech_kind = kSpeechKinds[kind]; });
-            knob(t, "Accent", n.speech_accent, [](int& v) { return ImGui::SliderInt("Accent", &v, -1, 12, v < 0 ? "None" : "%d", ImGuiSliderFlags_AlwaysClamp); });
+            knob(t, "Accent", n.speech_accent, [](int& v) { return melovio::ui::sliderInt("Accent", &v, -1, 12, v < 0 ? "None" : "%d", ImGuiSliderFlags_AlwaysClamp); });
             hint("The mora after which the pitch falls");
         }
     }

@@ -87,7 +87,7 @@ void MasterViews::renderMastering() {
 
     const auto slider = [&](const char* label, double MasterData::*field, float lo, float hi, const char* format, const char* help) {
         float v = static_cast<float>(m.*field);
-        const bool changed = ImGui::SliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp);
+        const bool changed = melovio::ui::sliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp);
         if (ImGui::IsItemActivated()) held_ = m;
         if (changed) {
             m.*field = v;

@@ -20,10 +20,16 @@ struct ExportOptions {
     bool apply_mastering = false;
     wauvio::fx::MasterSettings master_settings =
         wauvio::fx::MasterSettings::for_preset(wauvio::fx::MasterPreset::Clean);
+    melovio::state::ExportMetadata metadata;
 };
 
 /// The mastering settings of a project in Wauvio's terms.
 wauvio::fx::MasterSettings masterSettings(const melovio::state::MasterData& mastering);
+
+/// Writes artist/credit metadata to a WAV file (RIFF LIST/INFO + ID3v2.4 `id3 ` chunk) while preserving Wauvio's `wauv` chunk and `ISFT`/`ICMT`.
+bool writeWavMetadata(const std::string& wav_path,
+                      const melovio::state::ExportMetadata& meta,
+                      std::string* err_out = nullptr);
 
 /// Offline mixdown & stem bounce engine with thread-safe status & atomic progress reporting.
 class OfflineExporter {

@@ -1,21 +1,28 @@
 #include "MaslStudioView.hpp"
 
+#include "DslDocs.hpp"
+#include "SliderWidgets.hpp"
+#include "Widgets.hpp"
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
 #include <imgui.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace melovio::ui {
 
 namespace {
-constexpr std::size_t kEditorBufCapacity = 262144u; // 256 KB .masl script buffer
+constexpr std::size_t kMaxScriptBytes = 2u * 1024u * 1024u; // 2 MB safety guard
 
 void restoreGlStateAfterMasl() noexcept {
     using ActiveTexFn = void (APIENTRY*)(GLenum);
@@ -30,7 +37,15 @@ void restoreGlStateAfterMasl() noexcept {
     if (fn_use_prog) fn_use_prog(0);
 }
 
-constexpr const char* kStarterMaslTemplate = R"MASL(// Melovio Studio — MASL Animation Script
+std::string normalizePath(const std::string& p) {
+    if (p.empty()) return {};
+    std::error_code ec;
+    auto abs = std::filesystem::weakly_canonical(p, ec);
+    if (ec) return std::filesystem::path(p).lexically_normal().string();
+    return abs.string();
+}
+
+constexpr const char* kStarterMaslTemplate = R"MASL(// Melovio Studio — MASL v0.7.1 Animation Script
 canvas 1280x720 @ 60fps
 
 palette {
@@ -62,19 +77,32 @@ shot "01_intro" (4.0s) {
          width: 3.0 * U, color: cyan, trim: (0.0, sweep))
 
     text("MELOVIO STUDIO", width * 0.5, height * 0.42,
-         size: 64 * U, align: center, color: ink)
-    text("Audio + MASL Motion Sync", width * 0.5, height * 0.70,
+         size: 72 * U, align: center, valign: middle, color: ink)
+    text("Audio + MASL v0.7.1 Motion Sync", width * 0.5, height * 0.71,
          size: 26 * U, align: center, color: with_alpha(ink, 0.78))
   }
 }
 )MASL";
+
+constexpr const char* kStarterModuleTemplate = R"MASL(// Reusable MASL module — import it from your entry script:
+//   import "this_file.masl"
+
+fn pulse_ease(t, period) {
+  return ease(clamp(fract(t / period), 0.0, 1.0), quint_out)
+}
+
+rig corner_badge(label, x, y, col) {
+  rounded_rect(x, y, 180, 40, r: 8, fill: with_alpha(col, 0.2), stroke: col, stroke_width: 2)
+  text(label, x + 90, y + 20, size: 18, align: center, valign: middle, color: col)
+}
+)MASL";
+
 } // namespace
 
 MaslStudioView::MaslStudioView(melovio::state::Project& project,
                                melovio::engine::EngineBridge& engine)
     : project_(project)
-    , engine_(engine)
-    , editor_buf_(kEditorBufCapacity, '\0') {
+    , engine_(engine) {
     loadStarterTemplate();
 }
 
@@ -108,42 +136,141 @@ void MaslStudioView::ensureEngineReady() {
     }
 }
 
+bool MaslStudioView::hasUnsavedScript() const noexcept {
+    for (const auto& t : tabs_) {
+        if (t.dirty) return true;
+    }
+    return false;
+}
+
+void MaslStudioView::updateTabTitle(MaslScriptTab& tab, int index) {
+    if (!tab.path.empty()) {
+        tab.title = std::filesystem::path(tab.path).filename().string();
+    } else if (tab.title.empty()) {
+        tab.title = "untitled_" + std::to_string(index + 1) + ".masl";
+    }
+}
+
+void MaslStudioView::syncProjectPaths() {
+    if (tabs_.empty()) {
+        project_.masl.script_path.clear();
+        project_.masl.open_scripts.clear();
+        return;
+    }
+    entry_tab_ = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
+    active_tab_ = std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1);
+    project_.masl.script_path = tabs_[static_cast<std::size_t>(entry_tab_)].path;
+    project_.masl.open_scripts.clear();
+    for (const auto& t : tabs_) {
+        if (!t.path.empty()) project_.masl.open_scripts.push_back(t.path);
+    }
+    loaded_entry_path_ = project_.masl.script_path;
+}
+
 void MaslStudioView::loadStarterTemplate() {
-    std::memset(editor_buf_.data(), 0, editor_buf_.size());
-    std::strncpy(editor_buf_.data(), kStarterMaslTemplate, editor_buf_.size() - 1u);
-    script_dirty_ = false;
-    script_too_large_ = false;
-    loaded_path_.clear();
+    tabs_.clear();
+    MaslScriptTab t;
+    t.uid = next_tab_uid_++;
+    t.text = kStarterMaslTemplate;
+    t.text.reserve(8192u);
+    t.title = "main.masl";
+    t.dirty = false;
+    tabs_.push_back(std::move(t));
+    active_tab_ = 0;
+    entry_tab_ = 0;
+    pending_select_tab_ = 0;
     compile_error_.clear();
+    error_line_ = 0;
+    error_file_.clear();
+    imported_paths_.clear();
+    loaded_entry_path_.clear();
     initial_compile_attempted_ = false;
-    status_msg_ = "Loaded starter MASL template";
+    status_msg_ = "Loaded starter MASL v0.7.1 template";
+    syncProjectPaths();
     if (masl_engine_) compileCurrentScript();
+}
+
+void MaslStudioView::newModuleTab() {
+    MaslScriptTab t;
+    t.uid = next_tab_uid_++;
+    t.text = kStarterModuleTemplate;
+    t.text.reserve(4096u);
+    t.title = "module_" + std::to_string(untitled_counter_++) + ".masl";
+    t.dirty = true;
+    tabs_.push_back(std::move(t));
+    active_tab_ = static_cast<int>(tabs_.size()) - 1;
+    pending_select_tab_ = active_tab_;
+    status_msg_ = "Created new module tab (save and import \"...\" from entry script)";
+}
+
+void MaslStudioView::parseErrorLine() {
+    error_line_ = 0;
+    error_file_.clear();
+    if (compile_error_.empty()) return;
+    if (const auto at = compile_error_.find("line "); at != std::string::npos) {
+        error_line_ = std::atoi(compile_error_.c_str() + at + 5u);
+    } else {
+        // Fallback: look for ":<number>" pattern
+        for (std::size_t i = 0u; i + 1u < compile_error_.size(); ++i) {
+            if (compile_error_[i] == ':' && std::isdigit(static_cast<unsigned char>(compile_error_[i + 1u]))) {
+                error_line_ = std::atoi(compile_error_.c_str() + i + 1u);
+                break;
+            }
+        }
+    }
+}
+
+std::vector<std::string> MaslStudioView::collectOtherTabSymbols(int exclude_tab) const {
+    std::vector<std::string> syms;
+    std::unordered_set<std::string> seen;
+    for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+        if (i == exclude_tab) continue;
+        for (auto& s : extractDeclaredSymbols(CodeLanguage::Masl, tabs_[static_cast<std::size_t>(i)].text)) {
+            if (seen.insert(s).second) syms.push_back(std::move(s));
+        }
+    }
+    return syms;
 }
 
 bool MaslStudioView::compileCurrentScript() {
     initial_compile_attempted_ = true;
     ensureEngineReady();
-    if (!masl_engine_) {
+    if (!masl_engine_ || tabs_.empty()) {
         compiled_ok_ = false;
         compile_error_ = "Failed to initialize MASL engine.";
+        error_line_ = 0;
         status_msg_ = "MASL engine unavailable";
         return false;
     }
 
-    const std::size_t len = std::strlen(editor_buf_.data());
-    const bool ok = !project_.masl.script_path.empty()
-        ? masl_compile_with_path(masl_engine_, editor_buf_.data(), len, project_.masl.script_path.c_str())
-        : masl_compile(masl_engine_, editor_buf_.data(), len);
+    entry_tab_ = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
+    const auto& entry = tabs_[static_cast<std::size_t>(entry_tab_)];
+    const bool ok = !entry.path.empty()
+        ? masl_compile_with_path(masl_engine_, entry.text.data(), entry.text.size(), entry.path.c_str())
+        : masl_compile(masl_engine_, entry.text.data(), entry.text.size());
 
     compiled_ok_ = ok;
+    imported_paths_.clear();
     if (!ok) {
         const char* err = masl_get_error(masl_engine_);
         compile_error_ = err ? err : "Unknown MASL compilation error";
+        parseErrorLine();
         status_msg_ = "Compile failed";
         return false;
     }
 
     compile_error_.clear();
+    error_line_ = 0;
+    error_file_.clear();
+
+    const std::uint32_t imp_n = masl_get_import_count(masl_engine_);
+    imported_paths_.reserve(imp_n);
+    for (std::uint32_t i = 0u; i < imp_n; ++i) {
+        if (const char* ip = masl_get_import_path(masl_engine_, i); ip && ip[0] != '\0') {
+            imported_paths_.emplace_back(ip);
+        }
+    }
+
     const masl_info_t info = masl_get_info(masl_engine_);
     const std::uint32_t target_w = std::clamp(info.width > 0u ? info.width : 1280u, 320u, 3840u);
     const std::uint32_t target_h = std::clamp(info.height > 0u ? info.height : 720u, 180u, 2160u);
@@ -160,14 +287,28 @@ bool MaslStudioView::compileCurrentScript() {
         restoreGlStateAfterMasl();
     }
 
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "Compiled OK (%ux%u @ %.0f fps, %.2fs, %u shots)",
-                  info.width, info.height, info.fps, info.total_duration_sec, info.shot_count);
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "Compiled OK (%ux%u @ %.0f fps, %.2fs, %u shots%s)",
+                  info.width, info.height, info.fps, info.total_duration_sec, info.shot_count,
+                  imported_paths_.empty() ? "" : ", imports linked");
     status_msg_ = buf;
     return true;
 }
 
-bool MaslStudioView::openScriptFromFile(const std::string& path) {
+bool MaslStudioView::loadFileIntoTab(const std::string& path, bool make_entry, bool compile_after) {
+    const std::string norm = normalizePath(path);
+    for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+        if (!tabs_[static_cast<std::size_t>(i)].path.empty() &&
+            normalizePath(tabs_[static_cast<std::size_t>(i)].path) == norm) {
+            active_tab_ = i;
+            pending_select_tab_ = i;
+            if (make_entry) entry_tab_ = i;
+            syncProjectPaths();
+            if (compile_after) compileCurrentScript();
+            return true;
+        }
+    }
+
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
         status_msg_ = "Failed to open .masl: " + path;
@@ -175,31 +316,51 @@ bool MaslStudioView::openScriptFromFile(const std::string& path) {
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    const std::string content = oss.str();
+    std::string content = oss.str();
 
-    if (content.size() >= editor_buf_.size()) {
-        script_too_large_ = true;
-        compiled_ok_ = false;
-        compile_error_ = "Script exceeds 256 KB editor buffer limit (" +
-            std::to_string(content.size() / 1024u) + " KB). Refusing to truncate to prevent data loss.";
-        status_msg_ = "File too large to edit (>256 KB)";
+    MaslScriptTab tab;
+    tab.uid = next_tab_uid_++;
+    tab.path = path;
+    tab.title = std::filesystem::path(path).filename().string();
+    tab.dirty = false;
+    if (content.size() > kMaxScriptBytes) {
+        tab.too_large = true;
+        tab.text.clear();
+        compile_error_ = "Script exceeds 2 MB editor limit (" +
+            std::to_string(content.size() / 1024u) + " KB). Refusing to truncate.";
+        status_msg_ = "File too large to edit (>2 MB)";
         return false;
     }
+    tab.text = std::move(content);
+    tab.text.reserve(std::max<std::size_t>(4096u, tab.text.size() + 1024u));
 
-    script_too_large_ = false;
-    std::memset(editor_buf_.data(), 0, editor_buf_.size());
-    std::memcpy(editor_buf_.data(), content.data(), content.size());
+    // Replace unmodified starter tab when opening the first file
+    if (tabs_.size() == 1u && tabs_[0].path.empty() && !tabs_[0].dirty && make_entry) {
+        tabs_[0] = std::move(tab);
+        active_tab_ = 0;
+        entry_tab_ = 0;
+        pending_select_tab_ = 0;
+    } else {
+        tabs_.push_back(std::move(tab));
+        active_tab_ = static_cast<int>(tabs_.size()) - 1;
+        pending_select_tab_ = active_tab_;
+        if (make_entry) entry_tab_ = active_tab_;
+    }
 
-    project_.masl.script_path = path;
     project_.markDirty();
-    loaded_path_ = path;
-    script_dirty_ = false;
-    compileCurrentScript();
+    syncProjectPaths();
+    if (compile_after) compileCurrentScript();
     return true;
 }
 
+bool MaslStudioView::openScriptFromFile(const std::string& path, bool set_as_entry) {
+    return loadFileIntoTab(path, set_as_entry, true);
+}
+
 bool MaslStudioView::saveScriptToFile(const std::string& path) {
-    if (script_too_large_) {
+    if (tabs_.empty()) return false;
+    auto& tab = tabs_[static_cast<std::size_t>(active_tab_)];
+    if (tab.too_large) {
         status_msg_ = "Refusing to overwrite oversized script";
         return false;
     }
@@ -211,73 +372,124 @@ bool MaslStudioView::saveScriptToFile(const std::string& path) {
         status_msg_ = "Failed to save .masl: " + out_path;
         return false;
     }
-    const std::size_t len = std::strlen(editor_buf_.data());
-    ofs.write(editor_buf_.data(), static_cast<std::streamsize>(len));
+    ofs.write(tab.text.data(), static_cast<std::streamsize>(tab.text.size()));
     ofs.close();
     if (!ofs) {
         status_msg_ = "Write error saving .masl: " + out_path;
         return false;
     }
 
-    const bool path_changed = (project_.masl.script_path != out_path);
-    project_.masl.script_path = out_path;
-    loaded_path_ = out_path;
-    script_dirty_ = false;
-    if (path_changed) {
-        project_.markDirty();
-        compileCurrentScript(); // Re-resolve relative asset/data paths against new script directory
-    }
-    status_msg_ = "Saved " + std::filesystem::path(out_path).filename().string();
+    const bool path_changed = (tab.path != out_path);
+    tab.path = out_path;
+    tab.dirty = false;
+    updateTabTitle(tab, active_tab_);
+    syncProjectPaths();
+    if (path_changed) project_.markDirty();
+    // Always recompile entry script when saving any tab so imported modules update immediately
+    compileCurrentScript();
+    status_msg_ = "Saved " + tab.title;
     return true;
 }
 
 bool MaslStudioView::saveCurrentScript() {
-    if (project_.masl.script_path.empty()) return false;
-    return saveScriptToFile(project_.masl.script_path);
+    if (tabs_.empty()) return false;
+    const auto& tab = tabs_[static_cast<std::size_t>(active_tab_)];
+    if (tab.path.empty()) return false;
+    return saveScriptToFile(tab.path);
+}
+
+bool MaslStudioView::saveAllScripts() {
+    bool all_saved = true;
+    bool any_written = false;
+    for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+        auto& tab = tabs_[static_cast<std::size_t>(i)];
+        if (!tab.dirty) continue;
+        if (tab.path.empty()) {
+            all_saved = false;
+            continue;
+        }
+        if (tab.too_large) {
+            all_saved = false;
+            continue;
+        }
+        std::ofstream ofs(tab.path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            status_msg_ = "Failed to save .masl: " + tab.path;
+            all_saved = false;
+            continue;
+        }
+        ofs.write(tab.text.data(), static_cast<std::streamsize>(tab.text.size()));
+        ofs.close();
+        if (!ofs) {
+            all_saved = false;
+            continue;
+        }
+        tab.dirty = false;
+        any_written = true;
+    }
+    if (any_written) compileCurrentScript();
+    return all_saved;
+}
+
+void MaslStudioView::closeTab(int index) {
+    if (tabs_.size() <= 1u || index < 0 || index >= static_cast<int>(tabs_.size())) return;
+    tabs_.erase(tabs_.begin() + index);
+    if (entry_tab_ == index) entry_tab_ = 0;
+    else if (entry_tab_ > index) --entry_tab_;
+    if (active_tab_ >= static_cast<int>(tabs_.size())) active_tab_ = static_cast<int>(tabs_.size()) - 1;
+    else if (active_tab_ > index) --active_tab_;
+    pending_select_tab_ = active_tab_;
+    syncProjectPaths();
+    project_.markDirty();
 }
 
 void MaslStudioView::syncFromProject() {
-    if (project_.masl.script_path.empty()) {
-        if (!loaded_path_.empty() || script_dirty_) {
+    if (project_.masl.script_path.empty() && project_.masl.open_scripts.empty()) {
+        if (!loaded_entry_path_.empty() || hasUnsavedScript()) {
             loadStarterTemplate();
         }
         return;
     }
-    if (project_.masl.script_path != loaded_path_) {
-        std::error_code ec;
-        if (std::filesystem::exists(project_.masl.script_path, ec)) {
-            std::ifstream ifs(project_.masl.script_path, std::ios::binary);
-            if (ifs) {
-                std::ostringstream oss;
-                oss << ifs.rdbuf();
-                const std::string content = oss.str();
-                if (content.size() < editor_buf_.size()) {
-                    script_too_large_ = false;
-                    std::memset(editor_buf_.data(), 0, editor_buf_.size());
-                    std::memcpy(editor_buf_.data(), content.data(), content.size());
-                    loaded_path_ = project_.masl.script_path;
-                    script_dirty_ = false;
-                    compileCurrentScript();
-                    return;
-                }
-                script_too_large_ = true;
-                std::memset(editor_buf_.data(), 0, editor_buf_.size());
+    if (project_.masl.script_path != loaded_entry_path_) {
+        tabs_.clear();
+        active_tab_ = 0;
+        entry_tab_ = 0;
+        std::vector<std::string> extras = project_.masl.open_scripts;
+        const std::string entry_path = project_.masl.script_path;
+
+        if (!entry_path.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(entry_path, ec)) {
+                loadFileIntoTab(entry_path, true, false);
+            } else {
+                MaslScriptTab missing;
+                missing.uid = next_tab_uid_++;
+                missing.path = entry_path;
+                missing.title = std::filesystem::path(entry_path).filename().string();
+                tabs_.push_back(std::move(missing));
                 compiled_ok_ = false;
-                compile_error_ = "Linked .masl exceeds 256 KB editor limit.";
-                status_msg_ = "Linked .masl too large (>256 KB)";
-                loaded_path_ = project_.masl.script_path;
-                script_dirty_ = false;
-                return;
+                compile_error_ = "Linked .masl file not found on disk: " + entry_path;
+                parseErrorLine();
+                status_msg_ = "Linked .masl not found";
             }
         }
-        // Clear stale editor state when linked file is missing so previous project's script isn't shown
-        std::memset(editor_buf_.data(), 0, editor_buf_.size());
-        compiled_ok_ = false;
-        script_dirty_ = false;
-        script_too_large_ = false;
-        compile_error_ = "Linked .masl file not found on disk: " + project_.masl.script_path;
-        status_msg_ = "Linked .masl not found";
-        loaded_path_ = project_.masl.script_path;
+        for (const auto& extra : extras) {
+            if (extra.empty()) continue;
+            if (normalizePath(extra) == normalizePath(entry_path)) continue;
+            std::error_code ec;
+            if (std::filesystem::exists(extra, ec)) {
+                loadFileIntoTab(extra, false, false);
+            }
+        }
+        if (tabs_.empty()) {
+            loadStarterTemplate();
+            return;
+        }
+        entry_tab_ = 0;
+        active_tab_ = 0;
+        pending_select_tab_ = 0;
+        syncProjectPaths();
+        if (compile_error_.empty()) compileCurrentScript();
     }
 }
 
@@ -285,6 +497,7 @@ MaslStudioActions MaslStudioView::render() {
     MaslStudioActions actions{};
     ensureEngineReady();
 
+    if (tabs_.empty()) loadStarterTemplate();
     if (!compiled_ok_ && !initial_compile_attempted_ && compile_error_.empty()) {
         compileCurrentScript();
     }
@@ -296,66 +509,149 @@ MaslStudioActions MaslStudioView::render() {
 
     // ==================== LEFT PANEL: MASL SCRIPT EDITOR ====================
     if (ImGui::Begin("MASL Script Editor")) {
-        if (ImGui::Button("New Template")) {
-            project_.masl.script_path.clear();
-            project_.markDirty();
-            loadStarterTemplate();
+        if (ImGui::Button("New")) ImGui::OpenPopup("##NewMaslPopup");
+        if (ImGui::BeginPopup("##NewMaslPopup")) {
+            if (ImGui::MenuItem("Starter entry script")) {
+                loadStarterTemplate();
+                project_.markDirty();
+            }
+            if (ImGui::MenuItem("New module tab")) newModuleTab();
+            ImGui::EndPopup();
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Open .masl...")) actions.request_open_masl = true;
-        ImGui::SameLine();
-        if (ImGui::Button("Save .masl")) {
+        flow("Open...");
+        if (ImGui::Button("Open...")) actions.request_open_masl = true;
+        hint("Open one or more .masl scripts as tabs (imported modules can be edited side by side).");
+        flow("Save");
+        if (ImGui::Button("Save")) {
             if (!saveCurrentScript()) actions.request_save_masl_as = true;
         }
-        ImGui::SameLine();
+        flow("Save All");
+        if (ImGui::Button("Save All")) {
+            if (!saveAllScripts()) actions.request_save_masl_as = true;
+        }
+        flow("Save As...");
         if (ImGui::Button("Save As...")) actions.request_save_masl_as = true;
-        ImGui::SameLine(0.0f, 12.0f);
+        if (active_tab_ != entry_tab_) {
+            flow("Set as Entry");
+            if (ImGui::Button("Set as Entry")) {
+                entry_tab_ = active_tab_;
+                syncProjectPaths();
+                project_.markDirty();
+                compileCurrentScript();
+            }
+            hint("Compile and preview this tab as the main entry script.");
+        }
+        flow("Compile", 12.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.42f, 1.0f));
-        if (ImGui::Button("Compile")) compileCurrentScript();
+        if (ImGui::Button("Compile")) {
+            saveAllScripts();
+            compileCurrentScript();
+        }
         ImGui::PopStyleColor();
-        ImGui::SameLine();
+        flow("Auto");
         ImGui::Checkbox("Auto", &auto_compile_);
-        ImGui::SameLine(0.0f, 12.0f);
-        if (ImGui::Button("Docs")) {
-            constexpr const char* kMaslDocsUrl = "https://artdoesstuff.github.io/MASL/";
-            if (!SDL_OpenURL(kMaslDocsUrl)) {
-                ImGui::SetClipboardText(kMaslDocsUrl);
-                status_msg_ = "Copied MASL docs URL to clipboard: https://artdoesstuff.github.io/MASL/";
+        flow("Docs", 12.0f);
+        ImGui::Checkbox("Docs", &show_docs_);
+        hint("Toggle in-app MASL v0.7.1 language reference.");
+
+        // Multi-script tab bar
+        int tab_to_close = -1;
+        if (ImGui::BeginTabBar("##MaslScriptTabs", ImGuiTabBarFlags_AutoSelectNewTabs | ImGuiTabBarFlags_Reorderable | ImGuiTabBarFlags_FittingPolicyScroll)) {
+            for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+                auto& tab = tabs_[static_cast<std::size_t>(i)];
+                bool keep_open = true;
+                ImGuiTabItemFlags tflags = ImGuiTabItemFlags_None;
+                if (tab.dirty) tflags |= ImGuiTabItemFlags_UnsavedDocument;
+                if (pending_select_tab_ == i) {
+                    tflags |= ImGuiTabItemFlags_SetSelected;
+                    pending_select_tab_ = -1;
+                }
+                const std::string label =
+                    (i == entry_tab_ ? "[Entry] " : "") + tab.title + "###masl_tab_" + std::to_string(tab.uid);
+                const bool can_close = tabs_.size() > 1u;
+                if (ImGui::BeginTabItem(label.c_str(), can_close ? &keep_open : nullptr, tflags)) {
+                    active_tab_ = i;
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginPopupContextItem()) {
+                    if (ImGui::MenuItem("Set as Entry Script", nullptr, i == entry_tab_)) {
+                        entry_tab_ = i;
+                        syncProjectPaths();
+                        project_.markDirty();
+                        compileCurrentScript();
+                    }
+                    if (ImGui::MenuItem("Save")) {
+                        active_tab_ = i;
+                        if (!saveCurrentScript()) actions.request_save_masl_as = true;
+                    }
+                    if (ImGui::MenuItem("Save As...")) {
+                        active_tab_ = i;
+                        actions.request_save_masl_as = true;
+                    }
+                    if (tabs_.size() > 1u && ImGui::MenuItem("Close Tab")) tab_to_close = i;
+                    ImGui::EndPopup();
+                }
+                if (!keep_open) tab_to_close = i;
+            }
+            if (ImGui::TabItemButton("+", ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) {
+                newModuleTab();
+            }
+            ImGui::EndTabBar();
+        }
+        if (tab_to_close >= 0) closeTab(tab_to_close);
+
+        active_tab_ = std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1);
+        auto& cur = tabs_[static_cast<std::size_t>(active_tab_)];
+        const auto other_syms = collectOtherTabSymbols(active_tab_);
+
+        if (!cur.path.empty()) {
+            ImGui::TextDisabled("%s: %s%s", (active_tab_ == entry_tab_) ? "Entry" : "Module",
+                                cur.path.c_str(), cur.dirty ? "*" : "");
+        } else {
+            ImGui::TextDisabled("%s: (Unsaved — save to link with .mvp & resolve relative imports)%s",
+                                (active_tab_ == entry_tab_) ? "Entry" : "Module", cur.dirty ? "*" : "");
+        }
+
+        const ImVec2 room = ImGui::GetContentRegionAvail();
+        const float docs_w = show_docs_ ? std::min(360.0f, room.x * 0.38f) : 0.0f;
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float left_w = std::max(160.0f, room.x - (show_docs_ ? docs_w + gap : 0.0f));
+        const float diag_h = 112.0f;
+        const float ed_h = std::max(140.0f, room.y - diag_h - ImGui::GetStyle().ItemSpacing.y);
+
+        ImGui::BeginGroup();
+        const int highlight_err = (active_tab_ == entry_tab_) ? error_line_ : 0;
+        const std::string editor_id = "##MaslCodeEditor_" + std::to_string(cur.uid);
+        if (cur.editor.render(editor_id.c_str(), cur.text, ImVec2(left_w, ed_h),
+                              CodeLanguage::Masl, highlight_err, cur.too_large, other_syms)) {
+            cur.dirty = true;
+            if (active_tab_ == entry_tab_) {
+                if (auto_compile_) compileCurrentScript();
+            } else if (auto_compile_) {
+                status_msg_ = "Edited module — Save (Ctrl+S) or click Compile to update preview";
             }
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Open MASL documentation in browser\nhttps://artdoesstuff.github.io/MASL/");
-        }
 
-        if (!project_.masl.script_path.empty()) {
-            ImGui::TextDisabled("File: %s%s",
-                                std::filesystem::path(project_.masl.script_path).filename().string().c_str(),
-                                script_dirty_ ? "*" : "");
-        } else {
-            ImGui::TextDisabled("File: (Unsaved .masl — save to link with .mvp)%s", script_dirty_ ? "*" : "");
-        }
-
-        ImGui::Separator();
-
-        const float diag_h = 104.0f;
-        const ImVec2 avail = ImGui::GetContentRegionAvail();
-        const float ed_h = std::max(140.0f, avail.y - diag_h - 8.0f);
-
-        const ImGuiInputTextFlags ed_flags =
-            ImGuiInputTextFlags_AllowTabInput | (script_too_large_ ? ImGuiInputTextFlags_ReadOnly : 0);
-        if (ImGui::InputTextMultiline("##MaslCodeEditor", editor_buf_.data(), editor_buf_.size(),
-                                      ImVec2(-1.0f, ed_h), ed_flags)) {
-            script_dirty_ = true;
-            if (auto_compile_) compileCurrentScript();
-        }
-
-        // Diagnostics & Status Box
-        ImGui::BeginChild("##MaslDiag", ImVec2(-1.0f, diag_h), true);
+        // Diagnostics, Shots & Clickable Imports Box
+        ImGui::BeginChild("##MaslDiag", ImVec2(left_w, diag_h), ImGuiChildFlags_Borders);
         if (!compile_error_.empty()) {
             ImGui::TextColored(ImVec4(0.96f, 0.38f, 0.38f, 1.0f), "MASL Diagnostic:");
             ImGui::TextWrapped("%s", compile_error_.c_str());
         } else {
             ImGui::TextColored(ImVec4(0.38f, 0.88f, 0.68f, 1.0f), "%s", status_msg_.c_str());
+            if (!imported_paths_.empty()) {
+                ImGui::TextDisabled("Imports:");
+                for (std::size_t i = 0u; i < imported_paths_.size(); ++i) {
+                    ImGui::SameLine();
+                    const std::string& ip = imported_paths_[i];
+                    const std::string fname = std::filesystem::path(ip).filename().string();
+                    const std::string btn = fname + "##imp" + std::to_string(i);
+                    if (ImGui::SmallButton(btn.c_str())) {
+                        loadFileIntoTab(ip, false, false);
+                    }
+                    hint(ip.c_str());
+                }
+            }
             if (masl_engine_ && compiled_ok_) {
                 const std::uint32_t nshots = masl_get_shot_count(masl_engine_);
                 if (nshots > 0u) {
@@ -377,6 +673,15 @@ MaslStudioActions MaslStudioView::render() {
             }
         }
         ImGui::EndChild();
+        ImGui::EndGroup();
+
+        if (show_docs_) {
+            ImGui::SameLine();
+            renderDslDocs("##MaslDocs", DslDocLang::Masl, ImVec2(docs_w, room.y), doc_search_,
+                          [&](const char* snippet) {
+                              tabs_[static_cast<std::size_t>(active_tab_)].editor.requestInsert(std::string(snippet) + "\n");
+                          });
+        }
     }
     ImGui::End();
 
@@ -396,7 +701,7 @@ MaslStudioActions MaslStudioView::render() {
         if (!sync_to_audio_) {
             ImGui::SameLine(0.0f, 12.0f);
             ImGui::SetNextItemWidth(180.0f);
-            ImGui::SliderFloat("Time", &manual_time_sec_, 0.0f, max_dur, "%.2fs");
+            melovio::ui::sliderFloat("Time", &manual_time_sec_, 0.0f, max_dur, "%.2fs");
         } else {
             ImGui::SameLine(0.0f, 12.0f);
             ImGui::TextDisabled("Playhead: %.2fs / %.2fs", playhead_sec + project_.masl.time_offset_sec, max_dur);

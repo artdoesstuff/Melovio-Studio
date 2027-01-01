@@ -1,5 +1,6 @@
 // Saving and opening projects: every setting, projects of Studio 1.0, and Wauvio's own .mvp files.
 #include "check.hpp"
+#include "state/ProjectFormat.hpp"
 #include "state/ProjectSerializer.hpp"
 
 #include <wauvio/melovio.hpp>
@@ -55,6 +56,9 @@ static int keepsEverySetting() {
     p.score_text = "title: x\n";
     p.score_dir = "/songs";
     p.mastering = {true, 3, -9.0, -0.5, 0.4, 0.3, 1.2, 0.5, false};
+    p.masl.script_path = "entry.masl";
+    p.masl.open_scripts = {"entry.masl", "shared/palette.masl"};
+    p.export_metadata = {"My Song", "Art", "Composer", "Album", "Album Artist", "Pop", "2027", "1/4", "(c) 2027", "Note"};
 
     Track a = p.makeTrack(TrackType::VocalSynth, "Voice");
     a.in_front = true;
@@ -122,6 +126,7 @@ static int keepsEverySetting() {
 
     // And the values that were set are in it.
     CHECK(near(q.smart_duck, 0.6) && q.score_text == p.score_text && q.score_dir == "/songs" && q.mastering.preset == 3 && !q.mastering.bass_mono);
+    CHECK(q.export_metadata == p.export_metadata && q.masl.script_path == "entry.masl" && q.masl.open_scripts == p.masl.open_scripts);
     const auto& w = q.tracks[0].vocal;
     CHECK(q.tracks[0].in_front && w.controls == v.controls && w.realism == v.realism && w.realism_on && w.controls_custom);
     CHECK(w.phrasing_preset == "ballad" && w.take == 4 && w.persona_b == "Power" && w.expr_lanes[14] == v.expr_lanes[14]);
@@ -218,9 +223,31 @@ static int refusesOtherFiles() {
     return 0;
 }
 
+static int opensStudio12V6Projects() {
+    melovio::project::studio_v6::Document v6;
+    v6.name = "Studio 1.2 Song";
+    v6.bpm = 132.0;
+    v6.score_text = "tempo 132\n";
+    v6.masl = {"legacy.masl", true, 0.5, 1920, 1080};
+    const auto path = (kDir / "v6.mvp").string();
+    CHECK(cask::try_save(path, v6).ok());
+
+    Project p;
+    std::string err;
+    bool converted = false;
+    CHECK(loadProjectMvp(p, path, 48000u, &err, &converted));
+    CHECK(converted);
+    CHECK(p.name == "Studio 1.2 Song" && near(p.bpm, 132.0));
+    CHECK(p.score_text == "tempo 132\n");
+    CHECK(p.masl.script_path == "legacy.masl" && near(p.masl.time_offset_sec, 0.5) && p.masl.preview_width == 1920);
+    CHECK(p.masl.open_scripts.empty() && p.export_metadata.empty());
+    return 0;
+}
+
 int main() {
     fs::create_directories(kDir);
     RUN(opensStudio1Projects);
+    RUN(opensStudio12V6Projects);
     RUN(keepsEverySetting);
     RUN(keepsWhereAudioComesFrom);
     RUN(exchangesWithWauvio);

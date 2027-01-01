@@ -1,4 +1,5 @@
 #include "TransportBar.hpp"
+#include "SliderWidgets.hpp"
 
 #include "../engine/Transport.hpp"
 
@@ -163,7 +164,7 @@ bool TransportBar::render() {
     if (ImGui::Checkbox("Click", &metronome_enabled_)) engine_.setMetronomeEnabled(metronome_enabled_);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(58.0f);
-    if (ImGui::SliderFloat("##ClickVol", &metronome_gain_, 0.0f, 1.2f, "%.2f")) engine_.setMetronomeGain(metronome_gain_);
+    if (melovio::ui::sliderFloat("##ClickVol", &metronome_gain_, 0.0f, 1.2f, "%.2f")) engine_.setMetronomeGain(metronome_gain_);
 
     ImGui::SameLine(0.0f, 10.0f);
     if (ImGui::Checkbox("Test tone", &test_tone_enabled_)) engine_.setTestToneEnabled(test_tone_enabled_);

@@ -2,6 +2,7 @@
 
 #include "../app/Studio.hpp"
 #include "../engine/ScoreBridge.hpp"
+#include "CodeEditor.hpp"
 
 #include <imgui.h>
 
@@ -29,8 +30,10 @@ private:
     void check();
     void use(Into into);
     void fail(const std::string& error);
+    void ensureInstrumentNames();
 
     melovio::app::Studio& studio_;
+    CodeEditor code_editor_;
     std::string path_;
     std::string error_;
     int error_line_ = 0;
@@ -39,6 +42,8 @@ private:
     std::string checked_text_;
     std::chrono::steady_clock::time_point edited_{};
     bool show_help_ = true;
+    std::string doc_search_;
+    std::vector<std::string> instrument_names_;
 };
 
 } // namespace melovio::ui

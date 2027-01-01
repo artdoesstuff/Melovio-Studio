@@ -345,6 +345,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
                                   : 0.0f;
 
     bool        in_layer = false;
+    bool        explicit_layer = false; // inside a `layer {}` block, not the implicit default layer
+    uint32_t    layer_start_post = 0;
     bool        layer_cache_hit = false;
     uint32_t    layer_start_seg = 0;
     uint32_t layer_start_aux = 0;
@@ -429,6 +431,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
         layer_start_seg = seg_count;
         layer_start_aux = aux_count;
         in_layer       = true;
+        explicit_layer = false;
         return true;
     };
 
@@ -727,7 +730,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
             }
             case OpCode::PULSE: {
                 float decay  = std::max(pop(), 0.001f);
-                uint32_t aid = static_cast<uint32_t>(std::max(0.0f, pop()));
+                uint32_t aid = f32_to_u32_bits(pop());
                 float tv     = pop();
                 float out    = 0.0f;
                 if (aid < prog.arrays.size()) {
@@ -747,7 +750,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 break;
             }
             case OpCode::SINCE_LAST: {
-                uint32_t aid = static_cast<uint32_t>(std::max(0.0f, pop()));
+                uint32_t aid = f32_to_u32_bits(pop());
                 float tv     = pop();
                 float out    = 999.0f;
                 if (aid < prog.arrays.size()) {
@@ -1051,15 +1054,18 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 layer_cache_hit = false;
                 layer_start_seg = seg_count;
                 layer_start_aux = aux_count;
+                layer_start_post = post_count;
                 ++layer_ordinal;
                 in_layer = true;
+                explicit_layer = true;
 
                 if (L.cache_static && cpu_cache != nullptr && end_ip > ip && end_ip <= code_size) {
                     if (const CpuCachedLayer* cached = cpu_cache->find(key)) {
                         const uint32_t add_c = static_cast<uint32_t>(cached->cmds.size());
                         const uint32_t add_s = static_cast<uint32_t>(cached->segs.size());
                         const uint32_t add_a = static_cast<uint32_t>(cached->auxs.size());
-                        if (cmd_count + add_c <= max_cmds && seg_count + add_s <= max_segs && aux_count + add_a <= max_aux) {
+                        if (cmd_count + add_c <= max_cmds && seg_count + add_s <= max_segs && aux_count + add_a <= max_aux &&
+                            post_count + cached->posts.size() <= max_posts) {
                             const uint32_t base_s = seg_count;
                             const uint32_t base_a = aux_count;
                             if (add_s > 0) {
@@ -1083,6 +1089,9 @@ bool eval_shot_slice(const CompiledProgram& prog,
                                 } else if (dc.type == static_cast<uint32_t>(PrimType::Glyph) && (dc.flags & PRIM_GRADIENT_V) != 0u && dc.asset_id > 0u && add_a > 0) {
                                     dc.asset_id += base_a;
                                 }
+                                if (dc.type == static_cast<uint32_t>(PrimType::ShaderRect)) {
+                                    dc.stroke_color += base_a;
+                                }
                                 uint32_t sh_idx = (dc.flags >> 16u) & 0xFFFFu;
                                 if (sh_idx > 0u && add_a > 0) {
                                     sh_idx += base_a;
@@ -1090,6 +1099,10 @@ bool eval_shot_slice(const CompiledProgram& prog,
                                 }
                             }
                             cmd_count += add_c;
+                            for (PostPass cp : cached->posts) {
+                                cp.layer_tag = layer_count + 1;
+                                posts[post_count++] = cp;
+                            }
                             L.has_clear   = cached->has_clear;
                             L.clear_color = cached->clear_color;
                             layer_cache_hit = true;
@@ -1107,10 +1120,12 @@ bool eval_shot_slice(const CompiledProgram& prog,
                         cpu_cache->store(L.cache_key, L.has_clear, L.clear_color,
                                          cmds + L.cmd_offset, L.cmd_count,
                                          segs, layer_start_seg, seg_count - layer_start_seg,
-                                         auxs, layer_start_aux, aux_count - layer_start_aux);
+                                         auxs, layer_start_aux, aux_count - layer_start_aux,
+                                         posts + layer_start_post, post_count - layer_start_post);
                     }
                     ++layer_count;
                     in_layer = false;
+                    explicit_layer = false;
                     layer_cache_hit = false;
                 }
                 break;
@@ -1518,6 +1533,32 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 }
                 break;
             }
+            case OpCode::DRAW_SHADER_RECT: {
+                uint16_t sidx = read_u16();
+                uint32_t cols[8];
+                float    p[16], tex[4];
+                for (int i = 7; i >= 0; --i)  cols[i] = f32_to_u32_bits(pop());
+                for (int i = 15; i >= 0; --i) p[i]    = pop();
+                for (int i = 3; i >= 0; --i)  tex[i]  = pop();
+                float h = pop(), w = pop(), y = pop(), x = pop();
+                if (!ensure_layer()) return false;
+                if (cmd_count >= max_cmds) { out_error = "Max DrawCmds exceeded"; return false; }
+                if (aux_count + 6 > max_aux) { out_error = "Max aux buffer entries exceeded"; return false; }
+                DrawCmd& c = cmds[cmd_count++];
+                std::memset(&c, 0, sizeof(DrawCmd));
+                c.type         = static_cast<uint32_t>(PrimType::ShaderRect);
+                c.flags        = PRIM_HAS_FILL;
+                c.asset_id     = sidx;
+                c.stroke_color = aux_count;
+                std::memcpy(c.xform, xform_stack[xsp].m, sizeof(c.xform));
+                c.geom[0] = x; c.geom[1] = y; c.geom[2] = w; c.geom[3] = h;
+                for (int i = 0; i < 4; ++i) c.params[i] = tex[i];
+                static_assert(sizeof(p) == 4 * sizeof(AuxVec4) && sizeof(cols) == 2 * sizeof(AuxVec4));
+                std::memcpy(auxs + aux_count, p, sizeof(p));
+                std::memcpy(auxs + aux_count + 4, cols, sizeof(cols));
+                aux_count += 6;
+                break;
+            }
             case OpCode::DRAW_STAR: {
                 uint16_t flags  = read_u16();
                 uint32_t sh_idx = static_cast<uint32_t>(std::max(0.0f, pop()));
@@ -1915,14 +1956,13 @@ bool eval_shot_slice(const CompiledProgram& prog,
             case OpCode::POST_SHADER: {
                 uint16_t sidx = read_u16();
                 float p3 = pop(), p2 = pop(), p1 = pop(), p0 = pop();
-                if (post_count < max_posts) {
-                    PostPass& P = posts[post_count++];
-                    P.op        = PostOpType::CustomShader;
-                    P.color     = 0;
-                    P.pad0      = sidx;
-                    P.pad1      = 0;
-                    P.params[0] = p0; P.params[1] = p1; P.params[2] = p2; P.params[3] = p3;
-                }
+                if (post_count >= max_posts) { out_error = "Max PostPasses exceeded"; return false; }
+                PostPass& P  = posts[post_count++];
+                P.op         = PostOpType::CustomShader;
+                P.color      = 0;
+                P.shader_idx = sidx;
+                P.layer_tag  = explicit_layer ? layer_count + 1 : 0;
+                P.params[0] = p0; P.params[1] = p1; P.params[2] = p2; P.params[3] = p3;
                 break;
             }
             case OpCode::POST_OP: {
@@ -1930,8 +1970,13 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 float p3 = pop(), p2 = pop(), p1 = pop(), p0 = pop();
                 uint32_t col = f32_to_u32_bits(pop());
                 if (post_count >= max_posts) { out_error = "Max PostPasses exceeded"; return false; }
+                if (ptype == PostOpType::Trail && explicit_layer) {
+                    out_error = "trail() is not supported in a layer's post block; use it in the shot's post block";
+                    return false;
+                }
                 PostPass& p = posts[post_count++];
                 std::memset(&p, 0, sizeof(PostPass));
+                p.layer_tag = explicit_layer ? layer_count + 1 : 0;
                 p.op        = ptype;
                 p.color     = col;
                 p.params[0] = p0; p.params[1] = p1; p.params[2] = p2; p.params[3] = p3;
@@ -2064,7 +2109,9 @@ static void emit_vertical_col(const FontAtlas& font, std::string_view col_str,
             c.flags      = flags | PRIM_HAS_FILL;
             c.fill_color = color;
             const float gx = col_x - g.xadvance * size * 0.5f + g.xoff * size;
-            const float gy = cur_y + font.ascent * size + g.yoff * size;
+            // Centre the ascender-to-descender box on the 1em cell
+            const float base_y = cur_y + size * (0.5f + 0.5f * (font.ascent_of(font_slot) + font.descent_of(font_slot)));
+            const float gy = base_y + g.yoff * size;
             const float gw = g.w * size;
             const float gh = g.h * size;
             if (!use_mapped && is_vertical_rot_cp(cp)) {
@@ -2202,7 +2249,7 @@ static void emit_text_glyph_pass(const FontAtlas& font,
     if ((flags & PRIM_VALIGN_MIDDLE) != 0u && (flags & PRIM_TEXT_VERTICAL) == 0u) {
         int line_cnt = 1;
         for (char ch : text) if (ch == '\n') ++line_cnt;
-        float total_h = size * (1.0f + float(line_cnt - 1) * lh);
+        float total_h = size * (font.box_height(font_slot) + float(line_cnt - 1) * lh);
         y -= total_h * 0.5f;
     }
     if ((flags & PRIM_TEXT_VERTICAL) != 0u) {
@@ -2235,7 +2282,7 @@ static void emit_text_glyph_pass(const FontAtlas& font,
                                     ? text.substr(pos)
                                     : text.substr(pos, nl - pos);
         if (max_width <= 0.0f) {
-            emit_text_line(font, para, x, y + font.ascent * size + float(line_idx) * size * lh,
+            emit_text_line(font, para, x, y + font.ascent_of(font_slot) * size + float(line_idx) * size * lh,
                            size, align, tracking, color, flags, xform, cmds, cmd_count, max_cmds, font_slot);
             ++line_idx;
         } else {
@@ -2252,15 +2299,15 @@ static void emit_text_glyph_pass(const FontAtlas& font,
                     while (we < para.size() && para[we] != ' ') ++we;
                     if (we == ws) { p = we; break; }
                     std::string_view cand = para.substr(line_start, we - line_start);
-                    if (line_end > line_start && measure_span(font, cand, size, tracking) > max_width) {
+                    if (line_end > line_start && measure_span(font, cand, size, tracking, font_slot) > max_width) {
                         break;
                     }
                     line_end = we;
                     p = we;
                 }
                 emit_text_line(font, para.substr(line_start, line_end - line_start),
-                               x, y + font.ascent * size + float(line_idx) * size * lh,
-                               size, align, tracking, color, flags, xform, cmds, cmd_count, max_cmds);
+                               x, y + font.ascent_of(font_slot) * size + float(line_idx) * size * lh,
+                               size, align, tracking, color, flags, xform, cmds, cmd_count, max_cmds, font_slot);
                 ++line_idx;
             }
             if (para.empty()) ++line_idx;
@@ -2431,10 +2478,11 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         capL.dissolve   = 1.0f;
         capL.cmd_offset = cmd_count;
 
-        const float text_size  = std::max(20.0f, float(prog.height) * 0.032f);
+        const float text_size  = std::max(20.0f, float(prog.height) * 0.032f) / std::max(0.1f, font.box_height());
         const float measured_w = font.measure_text(*active_cap_str, text_size);
         const float box_w      = std::min(float(prog.width) * 0.86f, measured_w + 48.0f);
-        const float box_h      = text_size + 26.0f;
+        const float text_h     = text_size * font.box_height();
+        const float box_h      = text_h + 26.0f;
         const float box_x      = (float(prog.width) - box_w) * 0.5f;
         const float box_y      = float(prog.height) - box_h - std::max(28.0f, float(prog.height) * 0.045f);
 
@@ -2453,7 +2501,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
 
         emit_text_glyph_cmds(font, *active_cap_str,
                              float(prog.width) * 0.5f,
-                             box_y + (box_h - text_size) * 0.5f,
+                             box_y + (box_h - text_h) * 0.5f,
                              text_size, 0.5f,
                              pack_rgba(246, 243, 236, 255),
                              PRIM_SCREEN_SPACE,

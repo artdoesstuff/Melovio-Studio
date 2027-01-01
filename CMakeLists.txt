@@ -139,6 +139,9 @@ if(MELOVIO_BUILD_APP)
         src/ui/MasterViews.cpp
         src/ui/MaslStudioView.cpp
         src/ui/ExportModal.cpp
+        src/ui/SliderWidgets.cpp
+        src/ui/CodeEditor.cpp
+        src/ui/DslDocs.cpp
     )
     target_include_directories(melovio_studio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(melovio_studio PRIVATE
@@ -158,7 +161,7 @@ endif()
 # 5. Headless Unit Tests
 if(MELOVIO_BUILD_TESTS)
     enable_testing()
-    foreach(t phase1_engine_test phase2_timeline_test full_suite_test project_format_test mixing_test writing_test)
+    foreach(t phase1_engine_test phase2_timeline_test full_suite_test project_format_test mixing_test writing_test features_test)
         add_executable(melovio_${t} tests/${t}.cpp)
         target_link_libraries(melovio_${t} PRIVATE melovio_engine)
         if(MSVC)

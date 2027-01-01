@@ -2,7 +2,7 @@
 """
 Golden-frame regression test runner for masl_export.
 Verifies:
-  - Offscreen rendering succeeds on all 5 test scripts
+  - Offscreen rendering succeeds on every test script
   - Rendering is deterministic across identical runs
   - Expected visual invariants (trim progression, clip masking, --var override diff)
   - Optional exact SHA-256 golden hash verification (--update-golden to record)
@@ -21,6 +21,7 @@ TESTS = [
     ("04_data_vars",  "tests/scripts/04_data_vars.masl",  ["--var", "title=Q4"]),
     ("05_cache_layer","tests/scripts/05_cache_layer.masl",[]),
     ("06_camera_fx",  "tests/scripts/06_camera_fx.masl",  []),
+    ("09_layer_post_shader", "tests/scripts/09_layer_post_shader.masl", []),
 ]
 
 W, H, FPS, DUR = 320, 180, 10, 0.5
@@ -100,6 +101,17 @@ def main() -> int:
             assert frames[0] != frames[-1], "05_cache_layer offset_x parallax did not move cached layer"
         elif name == "06_camera_fx":
             assert frames[0] != frames[-1], "06_camera_fx camera rotate/zoom did not animate"
+
+        elif name == "09_layer_post_shader":
+            assert frames[0] != frames[-1], "09 shader_rect did not animate"
+            wall = {pixel_at(frames[0], x, y)[:3] for x in range(5, 155, 10) for y in range(5, 175, 10)}
+            assert len(wall) >= 3, f"09 shader_rect pattern missing: {wall}"
+            assert max(pixel_at(frames[0], 190, 60)[:3]) < 8, "09 shader_rect ignored clip {}"
+            assert max(pixel_at(frames[0], 210, 30)[:3]) < 8, "09 layer post did not move its layer"
+            r, g, b, _ = pixel_at(frames[0], 290, 30)
+            assert r > 40 and abs(r - g) < 10, f"09 layer post chain not applied: {(r, g, b)}"
+            r, g, b, _ = pixel_at(frames[0], 210, 110)
+            assert g > 245 and r < 8 and b < 8, f"09 layer post leaked into another layer: {(r, g, b)}"
 
         if name in golden and not args.update_golden:
             if golden[name] != digest:

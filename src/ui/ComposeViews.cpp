@@ -66,7 +66,7 @@ void BandSettings::render() {
     searchCombo("##genre", genre, genreNames(), "None");
     if (!genre.empty()) {
         label("Genre strength");
-        ImGui::SliderFloat("##strength", &genre_strength, 0.0f, 1.0f, "%.2f");
+        melovio::ui::sliderFloat("##strength", &genre_strength, 0.0f, 1.0f, "%.2f");
     }
     label("Chords play");
     combo("##acc", accompaniment, kAccompaniments);
@@ -190,7 +190,7 @@ void ComposerView::sections() {
             ImGui::TableNextColumn();
             ImGui::SetNextItemWidth(-1.0f);
             float energy = static_cast<float>(s.energy);
-            if (ImGui::SliderFloat("##energy", &energy, 0.0f, 1.0f, "%.2f")) s.energy = energy;
+            if (melovio::ui::sliderFloat("##energy", &energy, 0.0f, 1.0f, "%.2f")) s.energy = energy;
             for (bool* on : {&s.enable_melody, &s.enable_chords, &s.enable_bass, &s.enable_drums, &s.enable_counter}) {
                 ImGui::TableNextColumn();
                 ImGui::PushID(on);
@@ -230,7 +230,7 @@ void ComposerView::render() {
     combo("##scale", scale_, kScales);
     label("Length");
     ImGui::BeginDisabled(own_sections_);
-    if (ImGui::SliderInt("##bars", &band_.bars, 4, 64, "%d bars")) band_.bars = std::clamp(band_.bars, 1, 256);
+    if (melovio::ui::sliderInt("##bars", &band_.bars, 4, 64, "%d bars")) band_.bars = std::clamp(band_.bars, 1, 256);
     ImGui::EndDisabled();
     label("Tempo");
     ImGui::Text("%.1f BPM, %d/%d", studio_.project.bpm, studio_.project.time_sig_num, studio_.project.time_sig_den);
@@ -517,7 +517,7 @@ void HumView::render() {
     ImGui::SeparatorText("Band");
     band_.render();
     label("Extra bars");
-    ImGui::SliderInt("##bars", &band_.bars, 4, 64, "%d bars");
+    melovio::ui::sliderInt("##bars", &band_.bars, 4, 64, "%d bars");
     ImGui::EndChild();
 
     ImGui::SameLine();
@@ -532,12 +532,12 @@ void HumView::render() {
     inputLines("##lyrics", lyrics_, ImVec2(-1.0f, ImGui::GetFontSize() * 6.0f));
     ImGui::Checkbox("Move into the voice's range", &follow_.auto_octave);
     label("Transpose");
-    ImGui::SliderInt("##transpose", &follow_.transpose, -24, 24, "%d semitones");
+    melovio::ui::sliderInt("##transpose", &follow_.transpose, -24, 24, "%d semitones");
     label("In tune");
-    ImGui::SliderFloat("##tune", &follow_.tune, 0.0f, 1.0f, "%.2f");
+    melovio::ui::sliderFloat("##tune", &follow_.tune, 0.0f, 1.0f, "%.2f");
     hint("1 puts every note in tune, 0 keeps exactly the pitch you hummed.");
     label("Loud and soft");
-    ImGui::SliderFloat("##dynamics", &follow_.dynamics, 0.0f, 1.0f, "%.2f");
+    melovio::ui::sliderFloat("##dynamics", &follow_.dynamics, 0.0f, 1.0f, "%.2f");
     hint("How much of the loudness of your humming stays.");
 
     ImGui::SeparatorText("Make");

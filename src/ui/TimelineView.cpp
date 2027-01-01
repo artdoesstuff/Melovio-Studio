@@ -1,4 +1,5 @@
 #include "TimelineView.hpp"
+#include "SliderWidgets.hpp"
 
 #include "../engine/AudioImporter.hpp"
 #include "../state/ProjectCommands.hpp"
@@ -162,7 +163,7 @@ TimelineActions TimelineView::render() {
 
     ImGui::SameLine(0.0f, 12.0f);
     ImGui::SetNextItemWidth(72.0f);
-    ImGui::SliderFloat("Track H", &track_height_, 48.0f, 140.0f, "%.0fpx");
+    melovio::ui::sliderFloat("Track H", &track_height_, 48.0f, 140.0f, "%.0fpx");
 
     if (!status_msg_.empty()) {
         ImGui::SameLine(0.0f, 12.0f);

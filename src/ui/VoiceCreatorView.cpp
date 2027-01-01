@@ -220,28 +220,28 @@ void VoiceCreatorView::render() {
             if (ImGui::InputText("Display Name", name_buf_, sizeof(name_buf_))) voice_.display_name = name_buf_;
             if (ImGui::InputText("Author", author_buf_, sizeof(author_buf_))) voice_.author = author_buf_;
             if (ImGui::InputText("Notes", notes_buf_, sizeof(notes_buf_))) voice_.notes = notes_buf_;
-            ImGui::SliderFloat("Natural Default", &voice_.natural_amount, 0.0f, 1.0f);
+            melovio::ui::sliderFloat("Natural Default", &voice_.natural_amount, 0.0f, 1.0f);
         }
 
         if (ImGui::CollapsingHeader("2. Vocal Tract & Formants", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::SliderFloat("Global Tract Scale", &voice_.model.formant_scale, 0.72f, 1.35f, "%.3f");
-            ImGui::SliderFloat("F1 Scale (Jaw)", &voice_.model.f1_scale, 0.75f, 1.30f, "%.3f");
-            ImGui::SliderFloat("F2 Scale (Tongue)", &voice_.model.f2_scale, 0.75f, 1.30f, "%.3f");
-            ImGui::SliderFloat("F3 Scale (Color)", &voice_.model.f3_scale, 0.75f, 1.30f, "%.3f");
-            ImGui::SliderFloat("Bandwidth Scale", &voice_.model.bw_scale, 0.50f, 1.80f, "%.2f");
-            ImGui::SliderFloat("Singer Formant Hz", &voice_.model.singer_formant_hz, 2200.f, 4200.f, "%.0f Hz");
-            ImGui::SliderFloat("F4 Hz", &voice_.model.f4, 3200.f, 5200.f, "%.0f Hz");
-            ImGui::SliderFloat("F5 Hz", &voice_.model.f5, 4200.f, 6800.f, "%.0f Hz");
+            melovio::ui::sliderFloat("Global Tract Scale", &voice_.model.formant_scale, 0.72f, 1.35f, "%.3f");
+            melovio::ui::sliderFloat("F1 Scale (Jaw)", &voice_.model.f1_scale, 0.75f, 1.30f, "%.3f");
+            melovio::ui::sliderFloat("F2 Scale (Tongue)", &voice_.model.f2_scale, 0.75f, 1.30f, "%.3f");
+            melovio::ui::sliderFloat("F3 Scale (Color)", &voice_.model.f3_scale, 0.75f, 1.30f, "%.3f");
+            melovio::ui::sliderFloat("Bandwidth Scale", &voice_.model.bw_scale, 0.50f, 1.80f, "%.2f");
+            melovio::ui::sliderFloat("Singer Formant Hz", &voice_.model.singer_formant_hz, 2200.f, 4200.f, "%.0f Hz");
+            melovio::ui::sliderFloat("F4 Hz", &voice_.model.f4, 3200.f, 5200.f, "%.0f Hz");
+            melovio::ui::sliderFloat("F5 Hz", &voice_.model.f5, 4200.f, 6800.f, "%.0f Hz");
         }
 
         if (ImGui::CollapsingHeader("3. Glottal Source & Vibrato", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::SliderFloat("Rd Base (Tenseness)", &voice_.model.rd_base, 0.45f, 1.80f, "%.2f");
-            ImGui::SliderFloat("Aspiration Floor", &voice_.model.aspiration, 0.0f, 0.12f, "%.4f");
-            ImGui::SliderFloat("Tilt Min Hz", &voice_.model.tilt_hz_min, 1200.f, 5000.f, "%.0f Hz");
-            ImGui::SliderFloat("Tilt Max Hz", &voice_.model.tilt_hz_max, 5000.f, 16000.f, "%.0f Hz");
-            ImGui::SliderFloat("Synthetic Axis", &voice_.model.synthetic, 0.0f, 1.0f, "%.2f");
-            ImGui::SliderFloat("Vib Depth (st)", &voice_.model.vib_depth_st, 0.0f, 1.2f, "%.2f");
-            ImGui::SliderFloat("Vib Rate (Hz)", &voice_.model.vib_rate_hz, 3.5f, 8.5f, "%.2f");
+            melovio::ui::sliderFloat("Rd Base (Tenseness)", &voice_.model.rd_base, 0.45f, 1.80f, "%.2f");
+            melovio::ui::sliderFloat("Aspiration Floor", &voice_.model.aspiration, 0.0f, 0.12f, "%.4f");
+            melovio::ui::sliderFloat("Tilt Min Hz", &voice_.model.tilt_hz_min, 1200.f, 5000.f, "%.0f Hz");
+            melovio::ui::sliderFloat("Tilt Max Hz", &voice_.model.tilt_hz_max, 5000.f, 16000.f, "%.0f Hz");
+            melovio::ui::sliderFloat("Synthetic Axis", &voice_.model.synthetic, 0.0f, 1.0f, "%.2f");
+            melovio::ui::sliderFloat("Vib Depth (st)", &voice_.model.vib_depth_st, 0.0f, 1.2f, "%.2f");
+            melovio::ui::sliderFloat("Vib Rate (Hz)", &voice_.model.vib_rate_hz, 3.5f, 8.5f, "%.2f");
         }
 
         ImGui::TableNextColumn();
@@ -290,7 +290,7 @@ void VoiceCreatorView::render() {
             }
             auto styleSlider = [&](const char* label, const char* key, float lo, float hi, float def_val) {
                 float v = voice_.style_overrides.count(key) ? voice_.style_overrides[key] : def_val;
-                if (ImGui::SliderFloat(label, &v, lo, hi, "%.2f")) {
+                if (melovio::ui::sliderFloat(label, &v, lo, hi, "%.2f")) {
                     voice_.style_overrides[key] = v;
                 }
             };
@@ -315,10 +315,10 @@ void VoiceCreatorView::render() {
             if (ImGui::Combo("Default Vocal FX", &fx_i, kFxNames, 5)) {
                 voice_.post.vocal_fx_preset = kFxNames[fx_i];
             }
-            ImGui::SliderFloat("Mic Proximity", &voice_.post.mic_proximity, 0.0f, 1.0f);
-            ImGui::SliderFloat("Mic Air", &voice_.post.mic_air, 0.0f, 1.0f);
-            ImGui::SliderFloat("Mic De-Ess", &voice_.post.mic_de_ess, 0.0f, 1.0f);
-            ImGui::SliderFloat("Mic Mouth Noise", &voice_.post.mic_mouth_noise, 0.0f, 1.0f);
+            melovio::ui::sliderFloat("Mic Proximity", &voice_.post.mic_proximity, 0.0f, 1.0f);
+            melovio::ui::sliderFloat("Mic Air", &voice_.post.mic_air, 0.0f, 1.0f);
+            melovio::ui::sliderFloat("Mic De-Ess", &voice_.post.mic_de_ess, 0.0f, 1.0f);
+            melovio::ui::sliderFloat("Mic Mouth Noise", &voice_.post.mic_mouth_noise, 0.0f, 1.0f);
         }
 
         ImGui::EndTable();

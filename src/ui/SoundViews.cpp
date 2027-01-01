@@ -399,7 +399,7 @@ void SoundViews::renderDesigner() {
             std::replace(name.begin(), name.end(), '_', ' ');
             if (!name.empty()) name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
             float& v = values_[s.name];
-            if (ImGui::SliderFloat(name.c_str(), &v, static_cast<float>(s.min), static_cast<float>(s.max), format) && s.integer) v = std::round(v);
+            if (melovio::ui::sliderFloat(name.c_str(), &v, static_cast<float>(s.min), static_cast<float>(s.max), format) && s.integer) v = std::round(v);
             v = std::clamp(v, static_cast<float>(s.min), static_cast<float>(s.max));
             hint(s.description.c_str());
         }
@@ -437,7 +437,7 @@ void SoundViews::renderScenes() {
     else ImGui::TextColored(kWarn, "%s", scene_problem_.c_str());
 
     ImGui::PushItemWidth(std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.5f));
-    ImGui::SliderFloat("Length", &scene_seconds_, 5.0f, 300.0f, "%.0f s", ImGuiSliderFlags_Logarithmic);
+    melovio::ui::sliderFloat("Length", &scene_seconds_, 5.0f, 300.0f, "%.0f s", ImGuiSliderFlags_Logarithmic);
     scene_seconds_ = std::clamp(scene_seconds_, 1.0f, 3600.0f);
     ImGui::InputInt("Seed", &scene_seed_);
     scene_seed_ = std::max(1, scene_seed_);

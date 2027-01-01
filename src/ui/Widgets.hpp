@@ -3,6 +3,7 @@
 // Small controls that several screens use.
 
 #include <imgui.h>
+#include "SliderWidgets.hpp"
 
 #include <algorithm>
 #include <array>

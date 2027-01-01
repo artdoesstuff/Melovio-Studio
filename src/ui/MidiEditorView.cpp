@@ -616,13 +616,13 @@ void MidiEditorView::samplerSettings(melovio::state::Track& t) {
     int mode = s.slice_mode;
     if (combo("Keys play", mode, kSlices)) studio_.editMidi(t, "Slice Recording", [&](MidiData& d) { d.sampler.slice_mode = mode; if (mode == 2) d.sampler.slices = 128; else if (mode == 1) d.sampler.slices = 8; });
     const auto key = [&](const char* label, int& note) {
-        knob(t, label, note, [&](int& v) { return ImGui::SliderInt(label, &v, 0, 127, midiNoteName(note).c_str(), ImGuiSliderFlags_AlwaysClamp); });
+        knob(t, label, note, [&](int& v) { return melovio::ui::sliderInt(label, &v, 0, 127, midiNoteName(note).c_str(), ImGuiSliderFlags_AlwaysClamp); });
     };
     if (s.slice_mode == 0) {
         key("Recorded note", s.root_note);
         hint("The key that plays the recording as it is");
     } else {
-        knob(t, "Slices", s.slices, [](int& v) { return ImGui::SliderInt("Slices", &v, 1, 128, "%d", ImGuiSliderFlags_AlwaysClamp); });
+        knob(t, "Slices", s.slices, [](int& v) { return melovio::ui::sliderInt("Slices", &v, 1, 128, "%d", ImGuiSliderFlags_AlwaysClamp); });
         key("First key", s.slice_base);
         bool lock = s.pitch_lock;
         if (ImGui::Checkbox("Slices keep their own pitch", &lock)) studio_.editMidi(t, "Slice Pitch", [&](MidiData& d) { d.sampler.pitch_lock = lock; });
@@ -633,7 +633,7 @@ void MidiEditorView::samplerSettings(melovio::state::Track& t) {
     bool loop = s.loop;
     if (ImGui::Checkbox("Loop", &loop)) studio_.editMidi(t, "Loop Recording", [&](MidiData& d) { d.sampler.loop = loop; });
     const auto num = [&](const char* label, float& value, float lo, float hi, const char* format, int flags = 0) {
-        knob(t, label, value, [&](float& v) { return ImGui::SliderFloat(label, &v, lo, hi, format, flags | ImGuiSliderFlags_AlwaysClamp); });
+        knob(t, label, value, [&](float& v) { return melovio::ui::sliderFloat(label, &v, lo, hi, format, flags | ImGuiSliderFlags_AlwaysClamp); });
     };
     if (loop) {
         num("Loop from", s.loop_start, 0.0f, 20.0f, "%.3f s", ImGuiSliderFlags_Logarithmic);
@@ -668,7 +668,7 @@ void MidiEditorView::genreSettings(melovio::state::Track& t) {
     }
     hint("Open a genre file (.wgp)");
     if (m.genre.empty()) return;
-    knob(t, "Genre Strength", m.genre_strength, [](float& v) { return ImGui::SliderFloat("Strength", &v, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp); });
+    knob(t, "Genre Strength", m.genre_strength, [](float& v) { return melovio::ui::sliderFloat("Strength", &v, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp); });
     bool bass = m.genre_bass;
     if (ImGui::Checkbox("This is the bass", &bass)) studio_.editMidi(t, "Genre Bass", [&](MidiData& d) { d.genre_bass = bass; });
 }
@@ -686,7 +686,7 @@ void MidiEditorView::noteSettings(melovio::state::Track& t) {
     ImGui::SameLine();
     ImGui::TextDisabled("%.2f s, %.2f s long", n.start_sec, n.duration_sec);
     const auto num = [&](const char* label, float& value, float lo, float hi, const char* format) {
-        knob(t, label, value, [&](float& v) { return ImGui::SliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); });
+        knob(t, label, value, [&](float& v) { return melovio::ui::sliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); });
     };
     const auto edit = [&](const char* what, auto&& change) {
         studio_.editMidi(t, what, [&, id = n.id](MidiData& d) { for (auto& x : d.notes) if (x.id == id) change(x); });
@@ -717,7 +717,7 @@ void MidiEditorView::noteSettings(melovio::state::Track& t) {
     if (glide) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(-1.0f);
-        knob(t, "Slide", n.glide_from, [&](int& v) { return ImGui::SliderInt("##glide", &v, 0, 127, midiNoteName(n.glide_from).c_str(), ImGuiSliderFlags_AlwaysClamp); });
+        knob(t, "Slide", n.glide_from, [&](int& v) { return melovio::ui::sliderInt("##glide", &v, 0, 127, midiNoteName(n.glide_from).c_str(), ImGuiSliderFlags_AlwaysClamp); });
     }
     if (!n.bend_curve.empty() || !n.level_curve.empty()) {
         ImGui::TextDisabled("This note has%s%s%s.", n.bend_curve.empty() ? "" : " a pitch curve", !n.bend_curve.empty() && !n.level_curve.empty() ? " and" : "",

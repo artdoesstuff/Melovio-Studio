@@ -354,6 +354,28 @@ struct Track {
     MidiTrackData midi;
 };
 
+/// Optional artist/credit metadata written to exported audio files.
+struct ExportMetadata {
+    std::string title;
+    std::string artist;
+    std::string composer;
+    std::string album;
+    std::string album_artist;
+    std::string genre;
+    std::string year;
+    std::string track;
+    std::string copyright;
+    std::string comment;
+
+    bool empty() const noexcept {
+        return title.empty() && artist.empty() && composer.empty() &&
+               album.empty() && album_artist.empty() && genre.empty() &&
+               year.empty() && track.empty() && copyright.empty() && comment.empty();
+    }
+
+    bool operator==(const ExportMetadata&) const = default;
+};
+
 /// Linked MASL animation script metadata persisted in .mvp (animation script itself lives in .masl file).
 struct MaslAnimationState {
     std::string script_path;
@@ -361,6 +383,7 @@ struct MaslAnimationState {
     double time_offset_sec = 0.0;
     int preview_width = 1280;
     int preview_height = 720;
+    std::vector<std::string> open_scripts; ///< Additional/all open .masl script paths for cross-script editing
 };
 
 inline std::array<float, 4> defaultColorForTrackType(TrackType t, std::size_t index) noexcept {
@@ -398,6 +421,7 @@ public:
     std::string score_text;             ///< The .wscore page of the Write tab
     std::string score_dir;              ///< Folder that relative paths in the score start from
     MaslAnimationState masl;
+    ExportMetadata export_metadata;     ///< Optional artist/credit tags written during export
     std::uint64_t selected_track_id = 0;
     std::uint64_t selected_clip_id = 0;
     bool follow_playhead = true;

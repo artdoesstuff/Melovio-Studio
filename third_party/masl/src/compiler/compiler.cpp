@@ -516,6 +516,7 @@ private:
 
     std::unordered_map<std::string, uint32_t> palette_;
     std::unordered_map<std::string, uint32_t> assets_;
+    std::unordered_map<std::string, uint16_t> shader_ids_;
     std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> asset_dims_;
     struct LoopContext {
         bool                is_for        = false;
@@ -1913,6 +1914,111 @@ private:
         error("Unknown post option '" + key_name + "'");
     }
 
+    // Loads a GLSL file once per use kind; repeated uses share a program.
+    uint16_t add_custom_shader(const std::string& spath, bool is_draw) {
+        fs::path full_p = current_file_.empty() ? fs::path(spath) : (current_file_.parent_path() / spath);
+        const std::string key = (is_draw ? "draw:" : "post:") + full_p.lexically_normal().string();
+        auto it = shader_ids_.find(key);
+        if (it != shader_ids_.end()) return it->second;
+        std::ifstream sf(full_p);
+        if (!sf) error("Cannot open custom shader file: " + full_p.string());
+        track_external_file(full_p);
+        std::stringstream sss; sss << sf.rdbuf();
+        if (prog_.custom_shaders.size() >= 65535u) error("Custom shader pool overflow (max 65535)");
+        const auto sidx = static_cast<uint16_t>(prog_.custom_shaders.size());
+        prog_.custom_shaders.push_back(is_draw ? wrap_draw_shader(sss.str()) : sss.str());
+        shader_ids_[key] = sidx;
+        return sidx;
+    }
+
+    // Renames the script's main() so clip {} masking can run after it.
+    static std::string wrap_draw_shader(const std::string& src) {
+        std::string head = "#version 330 core\n";
+        std::string body = src;
+        int         line = 1;
+        const size_t vpos = src.find("#version");
+        if (vpos != std::string::npos) {
+            size_t eol = src.find('\n', vpos);
+            if (eol == std::string::npos) eol = src.size() - 1;
+            head = src.substr(vpos, eol - vpos + 1);
+            body = src.substr(eol + 1);
+            line = 1 + int(std::count(src.begin(), src.begin() + std::ptrdiff_t(eol) + 1, '\n'));
+        }
+        return head + "#define main masl_user_main\n#line " + std::to_string(line) + "\n" + body + R"GLSL(
+#undef main
+uniform sampler2D uMaslClipTex;
+uniform int       uMaslHasClip;
+uniform int       uMaslIsClipPass;
+uniform vec2      uMaslTarget;
+void main() {
+    masl_user_main();
+    if (uMaslIsClipPass != 0) {
+        oColor = vec4(1.0, 1.0, 1.0, oColor.a);
+    } else if (uMaslHasClip != 0) {
+        float m = texture(uMaslClipTex, gl_FragCoord.xy / max(uMaslTarget, vec2(1.0))).r;
+        oColor.a *= (uMaslHasClip == 2) ? (1.0 - m) : m;
+    }
+    if (oColor.a <= 0.001) discard;
+}
+)GLSL";
+    }
+
+    // shader_rect(x, y, w, h, "bg.frag", tex0..tex3: asset, p0..p15: number, c0..c7: color)
+    void parse_shader_rect() {
+        TempScope temp_scope(*this);
+        uint8_t slots[4 + 4 + 16 + 8];
+        for (uint8_t& s : slots) s = alloc_temp_local();
+        uint8_t* tex_s = slots + 4;
+        uint8_t* p_s   = slots + 8;
+        uint8_t* c_s   = slots + 24;
+        for (int i = 0; i < 4; ++i) {
+            parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(slots[i]);
+            expect(TokKind::Comma, "Expected ',' in shader_rect(x, y, w, h, \"file.frag\", ...)");
+        }
+        for (int i = 4; i < 24; ++i) {
+            emit_f32(0.0f); emit_op(OpCode::STORE_LOCAL); emit_u8(slots[i]);
+        }
+        for (int i = 0; i < 8; ++i) {
+            emit_u32(0); emit_op(OpCode::STORE_LOCAL); emit_u8(c_s[i]);
+        }
+        const uint16_t sidx = add_custom_shader(
+            expect_string_or_var("Expected GLSL fragment shader path"), true);
+
+        while (match(TokKind::Comma)) {
+            const std::string key = expect(TokKind::Ident, "Expected shader_rect option (tex0..tex3, p0..p15, c0..c7)").text;
+            expect(TokKind::Colon, "Expected ':'");
+            auto index_after = [&](const char* prefix, int count) -> int {
+                const std::string pre(prefix);
+                if (key.rfind(pre, 0) != 0) return -1;
+                for (int i = 0; i < count; ++i) {
+                    if (key == pre + std::to_string(i)) return i;
+                }
+                return -1;
+            };
+            int i = -1;
+            if ((i = index_after("tex", 4)) >= 0) {
+                auto ait = check(TokKind::Ident) ? assets_.find(peek().text) : assets_.end();
+                if (ait != assets_.end()) {
+                    advance();
+                    emit_f32(float(ait->second));
+                } else {
+                    parse_expr();
+                }
+                emit_op(OpCode::STORE_LOCAL); emit_u8(tex_s[i]);
+            } else if ((i = index_after("p", 16)) >= 0) {
+                parse_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(p_s[i]);
+            } else if ((i = index_after("c", 8)) >= 0) {
+                parse_color_expr(); emit_op(OpCode::STORE_LOCAL); emit_u8(c_s[i]);
+            } else {
+                error("Unknown shader_rect option: " + key);
+            }
+        }
+        expect(TokKind::RParen, "Expected ')' closing shader_rect()");
+        for (uint8_t s : slots) { emit_op(OpCode::LOAD_LOCAL); emit_u8(s); }
+        emit_op(OpCode::DRAW_SHADER_RECT);
+        emit_u16(sidx);
+    }
+
     void parse_post() {
         TempScope temp_scope(*this);
         expect(TokKind::LBrace, "Expected '{' after post");
@@ -1938,12 +2044,7 @@ private:
             else if (fn.text == "refract")         op_type = PostOpType::Refract;
             else if (fn.text == "shader") {
                 std::string spath = expect_string_or_var("Expected GLSL fragment shader path");
-                fs::path full_p = current_file_.empty() ? fs::path(spath) : (current_file_.parent_path() / spath);
-                std::ifstream sf(full_p);
-                if (!sf) error("Cannot open custom shader file: " + full_p.string());
-                std::stringstream sss; sss << sf.rdbuf();
-                uint16_t sidx = static_cast<uint16_t>(prog_.custom_shaders.size());
-                prog_.custom_shaders.push_back(sss.str());
+                const uint16_t sidx = add_custom_shader(spath, false);
                 uint8_t sp_slots[4];
                 for (int i = 0; i < 4; ++i) {
                     sp_slots[i] = alloc_temp_local();
@@ -2215,6 +2316,8 @@ private:
             parse_text();
         } else if (id.text == "blit") {
             parse_blit();
+        } else if (id.text == "shader_rect") {
+            parse_shader_rect();
         } else if (id.text == "mist") {
             parse_mist();
         } else if (id.text == "sunburst") {

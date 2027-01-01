@@ -569,7 +569,10 @@ int main(int argc, char** argv) {
             cmd_ss << "-i \"" << audio_path << "\" ";
         }
 
-        cmd_ss << "-c:v libx264 -pix_fmt yuv420p -crf 18 ";
+        // Name the HD colour matrix: ffmpeg otherwise converts with BT.601 and players decode as BT.709
+        cmd_ss << "-vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p "
+               << "-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "
+               << "-c:v libx264 -pix_fmt yuv420p -crf 18 ";
         if (!audio_path.empty()) {
             cmd_ss << "-map 0:v:0 -map 1:a:0 -c:a aac -b:a 192k -shortest ";
         }

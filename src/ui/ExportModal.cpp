@@ -19,7 +19,7 @@ void ExportModal::render() {
 
     const float em = ImGui::GetFontSize();
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(em * 34.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(em * 38.0f, 0.0f), ImGuiCond_Always);
     if (!ImGui::BeginPopupModal("Export Audio", nullptr, ImGuiWindowFlags_NoResize)) return;
 
     const bool running = exporter_.isRunning();
@@ -42,6 +42,39 @@ void ExportModal::render() {
         ImGui::SameLine();
         ImGui::TextDisabled("to %.1f LUFS", mastering.target_lufs);
     }
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Metadata & Credits", ImGuiTreeNodeFlags_DefaultOpen)) {
+        auto& md = studio_.project.export_metadata;
+        bool md_changed = false;
+        const auto cell = [&](const char* label, std::string& value, const char* placeholder) {
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", label);
+            ImGui::SetNextItemWidth(-1.0f);
+            const std::string widget_id = std::string("##md_") + label;
+            if (inputText(widget_id.c_str(), value, placeholder)) md_changed = true;
+        };
+        if (ImGui::BeginTable("##ExportMetadataTable", 2, ImGuiTableFlags_SizingStretchSame)) {
+            cell("Title", md.title, studio_.project.name.empty() ? "Song title" : studio_.project.name.c_str());
+            cell("Artist", md.artist, "Artist / performer");
+            cell("Composer", md.composer, "Composer / songwriter");
+            cell("Album", md.album, "Album or EP");
+            cell("Album Artist", md.album_artist, "Album artist");
+            cell("Genre", md.genre, "Genre");
+            cell("Year", md.year, "2027");
+            cell("Track #", md.track, "1/10");
+            ImGui::EndTable();
+        }
+        ImGui::TextDisabled("Copyright");
+        ImGui::SetNextItemWidth(-1.0f);
+        if (inputText("##md_Copyright", md.copyright, "© Year Artist")) md_changed = true;
+        ImGui::TextDisabled("Comment");
+        ImGui::SetNextItemWidth(-1.0f);
+        if (inputText("##md_Comment", md.comment, "Credits, vocalists, notes...")) md_changed = true;
+        if (md_changed) studio_.project.markDirty();
+    }
+
+    ImGui::Spacing();
     ImGui::TextDisabled("Exports carry Wauvio's hidden watermark, which says how the audio was made.");
     ImGui::EndDisabled();
 
@@ -62,6 +95,7 @@ void ExportModal::render() {
         opts.export_stems = export_stems_;
         opts.apply_mastering = mastering.enabled;
         opts.master_settings = melovio::engine::masterSettings(mastering);
+        opts.metadata = studio_.project.export_metadata;
         exporter_.startExport(studio_.project, opts);
     }
     ImGui::EndDisabled();

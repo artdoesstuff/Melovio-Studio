@@ -124,9 +124,9 @@ void MixerView::renderMixer() {
 
         // Aux Sends
         ImGui::SetNextItemWidth(strip_w - 18.0f);
-        knob(tr.id, "Reverb Send", tr.send_reverb, [](float& v) { return ImGui::SliderFloat("##Rv", &v, 0.0f, 1.0f, "Rev %.2f"); });
+        knob(tr.id, "Reverb Send", tr.send_reverb, [](float& v) { return melovio::ui::sliderFloat("##Rv", &v, 0.0f, 1.0f, "Rev %.2f"); });
         ImGui::SetNextItemWidth(strip_w - 18.0f);
-        knob(tr.id, "Delay Send", tr.send_delay, [](float& v) { return ImGui::SliderFloat("##Dl", &v, 0.0f, 1.0f, "Dly %.2f"); });
+        knob(tr.id, "Delay Send", tr.send_delay, [](float& v) { return melovio::ui::sliderFloat("##Dl", &v, 0.0f, 1.0f, "Dly %.2f"); });
 
         // Pan knob + M/S buttons
         knob(tr.id, "Pan", tr.pan, [this](float& v) { return drawPanKnob("##Pan", &v); });
@@ -151,7 +151,7 @@ void MixerView::renderMixer() {
 
         // Vertical Fader + Peak Meter
         const float fader_h = std::max(44.0f, strip_h - 142.0f);
-        knob(tr.id, "Volume", tr.gain, [&](float& v) { return ImGui::VSliderFloat("##Fader", ImVec2(28.0f, fader_h), &v, 0.0f, 1.5f, ""); });
+        knob(tr.id, "Volume", tr.gain, [&](float& v) { return melovio::ui::vSliderFloat("##Fader", ImVec2(28.0f, fader_h), &v, 0.0f, 1.5f, ""); });
         ImGui::SameLine();
         const float pk = (ti < melovio::engine::EngineTelemetry::kMaxMeterTracks)
             ? linToMeter(tel.track_peak[ti].load(std::memory_order_relaxed))
@@ -186,7 +186,7 @@ void MixerView::renderMixer() {
     }
     ImGui::TextDisabled("FX: %zu", project_.master_fx_chain.size());
     const float fader_h = std::max(54.0f, total_h - 92.0f);
-    knob(0u, "Master Volume", project_.master_gain, [&](float& v) { return ImGui::VSliderFloat("##MasterFader", ImVec2(32.0f, fader_h), &v, 0.0f, 1.5f, ""); });
+    knob(0u, "Master Volume", project_.master_gain, [&](float& v) { return melovio::ui::vSliderFloat("##MasterFader", ImVec2(32.0f, fader_h), &v, 0.0f, 1.5f, ""); });
     ImGui::SameLine();
     const float ml = linToMeter(tel.master_peak_l.load(std::memory_order_relaxed));
     const float mr = linToMeter(tel.master_peak_r.load(std::memory_order_relaxed));
@@ -278,7 +278,7 @@ void MixerView::renderFxRack() {
                         return false;
                     }
                     const char* format = p.max - p.min > 200.0f ? "%.0f" : "%.2f";
-                    return ImGui::SliderFloat(p.label, &v, p.min, p.max, format, (p.logarithmic ? ImGuiSliderFlags_Logarithmic : 0) | ImGuiSliderFlags_AlwaysClamp);
+                    return melovio::ui::sliderFloat(p.label, &v, p.min, p.max, format, (p.logarithmic ? ImGuiSliderFlags_Logarithmic : 0) | ImGuiSliderFlags_AlwaysClamp);
                 });
             }
             if (slot.type == FxType::ConvolutionReverb) {
@@ -319,7 +319,7 @@ void MixerView::renderRouting() {
     using namespace melovio::state;
     if (!ImGui::Begin("Between Tracks")) { ImGui::End(); return; }
     const auto slider = [&](std::uint64_t id, const char* label, float& value, float lo, float hi, const char* format, int flags = 0) {
-        knob(id, label, value, [&](float& v) { return ImGui::SliderFloat(label, &v, lo, hi, format, flags | ImGuiSliderFlags_AlwaysClamp); });
+        knob(id, label, value, [&](float& v) { return melovio::ui::sliderFloat(label, &v, lo, hi, format, flags | ImGuiSliderFlags_AlwaysClamp); });
     };
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.52f);
 
@@ -369,7 +369,7 @@ void MixerView::renderRouting() {
         auto& v = t->vocoder;
         trackMenu("Words from", t->id, v.voice_track, [&](std::uint64_t key) { change(t->id, "Vocoder", [&](MixState& m) { m.vocoder.voice_track = key; }); });
         hint("Mute that track if you only want to hear the vocoder.");
-        knob(t->id, "Vocoder", v.bands, [](int& n) { return ImGui::SliderInt("Bands", &n, 8, 64, "%d", ImGuiSliderFlags_AlwaysClamp); });
+        knob(t->id, "Vocoder", v.bands, [](int& n) { return melovio::ui::sliderInt("Bands", &n, 8, 64, "%d", ImGuiSliderFlags_AlwaysClamp); });
         hint("Few bands sound like an old robot, many are easier to understand.");
         slider(t->id, "Lowest", v.low_hz, 40.0f, 1000.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic);
         slider(t->id, "Highest", v.high_hz, 2000.0f, 16000.0f, "%.0f Hz", ImGuiSliderFlags_Logarithmic);

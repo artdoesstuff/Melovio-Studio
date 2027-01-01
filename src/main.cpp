@@ -127,6 +127,7 @@ int main(int argc, char* argv[]) {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.ConfigDragClickToInputText = true;
     io.IniFilename = nullptr;   // the tabs lay themselves out
 #ifdef NDEBUG
     io.ConfigDebugHighlightIdConflicts = false;     // a warning for programmers, not for people making music
@@ -254,7 +255,7 @@ int main(int argc, char* argv[]) {
             if (project.revision() != saved_revision) saveProject(false, then);
             else if (then) then();
         };
-        if (masl_view.hasUnsavedScript() && !masl_view.saveCurrentScript())
+        if (masl_view.hasUnsavedScript() && !masl_view.saveAllScripts())
             dialogs.save(files::masl, [&, rest](const std::string& p) { if (masl_view.saveScriptToFile(p)) rest(); });
         else
             rest();
@@ -457,7 +458,7 @@ int main(int argc, char* argv[]) {
         const auto now = std::chrono::steady_clock::now();
         const bool holding = ImGui::IsMouseDown(ImGuiMouseButton_Left);
         if (unsaved() && !holding && now - last_save >= std::chrono::seconds(30)) {
-            if (masl_view.hasUnsavedScript() && !project.masl.script_path.empty()) masl_view.saveCurrentScript();
+            if (masl_view.hasUnsavedScript()) masl_view.saveAllScripts();
             if (!project_path.empty() && project.revision() != saved_revision) writeProject(project_path, true);
             last_save = now;
         }
@@ -548,7 +549,12 @@ int main(int argc, char* argv[]) {
                 break;
             case Tab::Animate: {
                 const auto a = masl_view.render();
-                if (a.request_open_masl) dialogs.open(files::masl, [&](const std::string& p) { masl_view.openScriptFromFile(p); });
+                if (a.request_open_masl) {
+                    dialogs.openMany(files::masl, [&](const std::vector<std::string>& paths) {
+                        for (std::size_t i = 0u; i < paths.size(); ++i)
+                            masl_view.openScriptFromFile(paths[i], i == 0u);
+                    });
+                }
                 if (a.request_save_masl_as) dialogs.save(files::masl, [&](const std::string& p) { masl_view.saveScriptToFile(p); });
                 break;
             }

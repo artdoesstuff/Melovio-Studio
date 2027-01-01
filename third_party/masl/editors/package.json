@@ -2,7 +2,7 @@
   "name": "masl-language",
   "displayName": "MASL (Melovio Animated Scripting Language)",
   "description": "Syntax highlighting, diagnostics, and completions for Melovio .masl scripts",
-  "version": "0.3.0",
+  "version": "0.7.0",
   "engines": { "vscode": "^1.70.0" },
   "categories": ["Programming Languages"],
   "activationEvents": ["onLanguage:masl"],

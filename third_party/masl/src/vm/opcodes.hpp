@@ -85,6 +85,7 @@ enum class OpCode : uint8_t {
     DRAW_BLIT,         // [u8 flags] -> pops (asset_id, x, y, w, h, u0, v0, u1, v1, tint)
     DRAW_MIST,         // [u8 flags] -> pops (x, y, w, h, scale, offset_x, top_w, bot_w, color)
     DRAW_PATTERN,      // [u8 subtype, u16 flags] -> pops (x, y, w, h, p0, p1, p2, p3, col_a, col_b, feather)
+    DRAW_SHADER_RECT,  // [u16 shader_idx] -> pops (x, y, w, h, tex0..3, p0..15, c0..7)
     DRAW_STAR,         // [u16 flags] -> pops (cx, cy, r_out, r_in, pts, rot_deg, fill, stroke, stroke_w, sh_idx)
     DRAW_POLY,         // [u16 flags] -> pops (cx, cy, r, sides, rot_deg, fill, stroke, stroke_w, sh_idx)
     DRAW_ARC,          // [u16 flags] -> pops (cx, cy, r, start_deg, end_deg, stroke, stroke_w, dash, gap, doff, sh_idx)
@@ -210,7 +211,7 @@ struct CompiledProgram {
     std::vector<std::string>        imported_files;
     std::string                     font_path;
     std::vector<std::string>        font_paths; // [0]=default, [1..7]=named font slots
-    std::vector<std::string>        custom_shaders; // GLSL fragment shaders for post { shader(...) }
+    std::vector<std::string>        custom_shaders; // GLSL fragment shaders for post { shader(...) } and shader_rect(...)
     AudioTrackDef                   audio;
 
     float total_duration() const noexcept {

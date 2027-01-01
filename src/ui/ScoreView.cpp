@@ -1,8 +1,8 @@
 #include "ScoreView.hpp"
 
+#include "DslDocs.hpp"
 #include "Widgets.hpp"
-
-#include <imgui_internal.h>
+#include "../engine/InstrumentFactory.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -46,18 +46,6 @@ section verse bars=4 {
 
 arrange verse
 )";
-
-struct HelpLine { const char* title; const char* text; };
-constexpr HelpLine kHelp[] = {
-    {"The head", "title \"Name\"\ntempo 120\nmeter 4/4\nkey A minor\nswing 0.2\ngenre \"lofi\"\nmaster warm lufs=-14\nsmart_duck on"},
-    {"A section", "section verse bars=4 {\n    track piano : AcousticGrandPiano gain=0.8 {\n        C4/4 E4 G4/2 | Am7/1\n    }\n}\narrange verse verse*2"},
-    {"Notes", "C4/4   a quarter note\nE4     as long as the last one\nr/8    rest\n-/2    hold on\n(C4 E4 G4)/2   together\nC4~D4/2   slide\n@mf    from here on this loud"},
-    {"Chords", "Cmaj7/1   a chord by name\n[Am7/2 Dm7/2]*4   repeat"},
-    {"Drums", "pattern beat {\n    kick  X... X...\n    hat   E(7,16) @p\n}\ndrums kit : Kit808 {\n    use beat*4\n}"},
-    {"Singing", "vocal lead : yune {\n    A4:さ/4 A4:く/4 B4:ら/2\n}"},
-    {"Effects", "fx=reverb(decay=2,mix=0.3)\nfx=eq(high=3)\nfx=chorus(mix=0.25)"},
-    {"Sounds", "sfx boom : \"cinematic_impact\" at=4 gain=0.6\nemoji 🥑 : \"splat\""},
-};
 
 std::string readFile(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
@@ -203,40 +191,29 @@ void ScoreView::toolbar() {
     if (ImGui::Button("Add as audio")) use(Into::Stems);
     hint("Every part as finished audio, exactly as Wauvio renders it.");
     ImGui::EndDisabled();
-    flow("Help", 20.0f);
-    ImGui::Checkbox("Help", &show_help_);
+    flow("Docs", 20.0f);
+    ImGui::Checkbox("Docs", &show_help_);
+    hint("Toggle in-app Wauvio Score language reference.");
+}
+
+void ScoreView::ensureInstrumentNames() {
+    if (!instrument_names_.empty()) return;
+    const auto& cat = melovio::engine::instrumentCatalog();
+    instrument_names_.reserve(cat.size() + 8u);
+    for (const auto& entry : cat) {
+        if (entry.name && entry.name[0]) instrument_names_.emplace_back(entry.name);
+    }
+    instrument_names_.emplace_back("yune");
 }
 
 void ScoreView::editor(ImVec2 size) {
+    ensureInstrumentNames();
     auto& text = studio_.project.score_text;
-    const float line_h = ImGui::GetFontSize();
-    const float gutter = ImGui::CalcTextSize("0000 ").x;
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    ImGui::SetCursorScreenPos(ImVec2(at.x + gutter, at.y));
-    if (inputLines("##ScoreText", text, ImVec2(size.x - gutter, size.y), ImGuiInputTextFlags_AllowTabInput)) {
+    if (code_editor_.render("##ScoreText", text, size, CodeLanguage::WauvioScore, error_line_, false, {}, instrument_names_)) {
         studio_.project.markDirty();
         edited_ = std::chrono::steady_clock::now();
         if (studio_.project.score_text != checked_text_) error_line_ = 0;
     }
-    // The text scrolls in a window of its own; the line numbers follow it.
-    char name[256];
-    const ImGuiWindow* self = ImGui::GetCurrentWindow();
-    std::snprintf(name, sizeof(name), "%s/%s_%08X", self->Name, "##ScoreText", ImGui::GetID("##ScoreText"));
-    const ImGuiWindow* inner = ImGui::FindWindowByName(name);
-    const float scroll = inner ? inner->Scroll.y : 0.0f;
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->PushClipRect(at, ImVec2(at.x + size.x, at.y + size.y), true);
-    const int lines = 1 + static_cast<int>(std::count(text.begin(), text.end(), '\n'));
-    const float top = at.y + ImGui::GetStyle().FramePadding.y - scroll;
-    for (int i = std::max(0, static_cast<int>((at.y - top) / line_h)); i < lines && top + static_cast<float>(i) * line_h < at.y + size.y; ++i) {
-        const float y = top + static_cast<float>(i) * line_h;
-        const bool wrong = i + 1 == error_line_;
-        if (wrong) dl->AddRectFilled(ImVec2(at.x, y), ImVec2(at.x + gutter - 3.0f, y + line_h), IM_COL32(200, 60, 60, 160), 3.0f);
-        char num[12];
-        std::snprintf(num, sizeof(num), "%d", i + 1);
-        dl->AddText(ImVec2(at.x + gutter - 8.0f - ImGui::CalcTextSize(num).x, y), wrong ? IM_COL32(255, 235, 235, 255) : IM_COL32(110, 122, 145, 255), num);
-    }
-    dl->PopClipRect();
 }
 
 void ScoreView::messages(ImVec2 size) {
@@ -249,7 +226,7 @@ void ScoreView::messages(ImVec2 size) {
     } else if (!facts_.empty()) {
         ImGui::TextColored(kGood, "%s", facts_.c_str());
     } else {
-        ImGui::TextDisabled("A score is a page of text. Write one, or start with New.");
+        ImGui::TextDisabled("A score is a page of text. Write one, or start with New. (Ctrl+Space for suggestions)");
     }
     ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
     for (const auto& w : warnings_) ImGui::TextWrapped("%s", w.c_str());
@@ -262,7 +239,7 @@ void ScoreView::render() {
     if (ImGui::Begin("Score")) {
         toolbar();
         const ImVec2 room = ImGui::GetContentRegionAvail();
-        const float help_w = show_help_ ? std::min(320.0f, room.x * 0.32f) : 0.0f;
+        const float help_w = show_help_ ? std::min(380.0f, room.x * 0.36f) : 0.0f;
         const float below = std::clamp(room.y * 0.18f, 54.0f, 130.0f);
         const float gap = ImGui::GetStyle().ItemSpacing.x;
         const float left = room.x - (show_help_ ? help_w + gap : 0.0f);
@@ -272,14 +249,10 @@ void ScoreView::render() {
         ImGui::EndGroup();
         if (show_help_) {
             ImGui::SameLine();
-            ImGui::BeginChild("##ScoreHelp", ImVec2(help_w, room.y), ImGuiChildFlags_Borders);
-            for (const auto& h : kHelp) {
-                ImGui::SeparatorText(h.title);
-                ImGui::TextUnformatted(h.text);
-                if (ImGui::IsItemClicked()) ImGui::SetClipboardText(h.text);
-                hint("Click to copy");
-            }
-            ImGui::EndChild();
+            renderDslDocs("##ScoreHelp", DslDocLang::WauvioScore, ImVec2(help_w, room.y), doc_search_,
+                          [this](const char* snippet) {
+                              code_editor_.requestInsert(std::string(snippet) + "\n");
+                          });
         }
     }
     ImGui::End();

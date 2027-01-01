@@ -26,6 +26,10 @@ struct SpectrogramSettings {
     float db_ceil = -6.0f;
     int max_width = 1024;
     int height = 256;
+    std::size_t start_sample = 0u; ///< Inclusive start frame (0 = beginning)
+    std::size_t end_sample = 0u;   ///< Exclusive end frame (0 = full asset length)
+    double min_freq_hz = 20.0;     ///< Lower frequency bound in Hz
+    double max_freq_hz = 0.0;      ///< Upper frequency bound in Hz (0 = Nyquist)
 };
 
 struct SpectrogramImage {
@@ -33,6 +37,11 @@ struct SpectrogramImage {
     std::uint64_t generation = 0;
     int width = 0;
     int height = 0;
+    std::size_t start_sample = 0u;
+    std::size_t end_sample = 0u;
+    double min_freq_hz = 20.0;
+    double max_freq_hz = 0.0;
+    std::uint32_t sample_rate = 48000u;
     std::vector<std::uint8_t> rgba; ///< width * height * 4
 };
 
