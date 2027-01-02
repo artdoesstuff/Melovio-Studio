@@ -57,7 +57,7 @@ void FileDialogs::poll() {
 void SDLCALL FileDialogs::onAnswer(void* userdata, const char* const* files, int) {
     const std::unique_ptr<Request> r(static_cast<Request*>(userdata));
     std::vector<std::string> paths;
-    for (int i = 0; files && files[i]; ++i) paths.emplace_back(files[i]);
+    for (int i = 0; files && files[i]; ++i) if (files[i][0]) paths.emplace_back(files[i]);      // some dialogs give an empty name when they are closed with Escape
     std::lock_guard<std::mutex> lk(r->answers->mtx);
     if (!paths.empty()) r->answers->ready.push_back([then = r->then, paths] { then(paths); });
     else if (r->cancelled) r->answers->ready.push_back(r->cancelled);

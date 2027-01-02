@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../app/Studio.hpp"
+#include "RollTools.hpp"
 #include "../engine/VocalRenderWorker.hpp"
 
 #include <cstdint>
@@ -26,13 +26,17 @@ public:
     /// Loads a .txt / .lrc lyric file into the Bulk Lyric Assigner modal.
     void loadLyricsFromFile(const std::string& path);
 
-    void deleteSelectedNote();
-    void setActiveTrack(std::uint64_t id) noexcept { active_track_id_ = id; }
+    void act(Act a);
+    /// Shows this track, with its notes in view.
+    void setActiveTrack(std::uint64_t id) noexcept { active_track_id_ = id; fit_ = true; }
     std::uint64_t activeVocalTrackId() const noexcept { return active_track_id_; }
 
 private:
     using VocalData = melovio::state::VocalTrackData;
     melovio::state::Track* resolveActiveVocalTrack();
+    /// The notes were changed in place: one undo step.
+    void notesChanged(melovio::state::Track& t, std::vector<melovio::state::VocalNoteData> before, const char* what);
+    void hear(const melovio::state::Track& t, melovio::state::VocalNoteData n);
     void renderPianoRollPanel(melovio::state::Track& track, VocalEditorActions& actions);
     void renderBulkLyricModal(melovio::state::Track& track, VocalEditorActions& actions);
     void renderExpressionLanesPanel(melovio::state::Track& track);
@@ -46,9 +50,10 @@ private:
     void noteSettings(melovio::state::Track& t);
     void styleFields(melovio::state::Track& t, std::vector<std::pair<std::string, float>>& fields, const char* id);
     std::vector<std::string> personas(const VocalData& v) const;
-    /// A control for one value of the track: live while it is held, one undo step when it is let go.
-    template <typename T, typename Draw>
-    void knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw);
+    struct Nothing { template <typename T> void operator()(const T&) const {} };
+    /// A control for one value of the track: live while it is held, one undo step when it is let go. `also` takes the value elsewhere.
+    template <typename T, typename Draw, typename Also = Nothing>
+    void knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw, Also&& also = {});
     void slider(melovio::state::Track& t, const char* label, float& value, float lo = 0.0f, float hi = 1.0f, const char* format = "%.2f");
     void check(melovio::state::Track& t, const char* label, bool VocalData::*field);
 
@@ -64,11 +69,14 @@ private:
     melovio::engine::VocalRenderWorker& vocal_worker_;
 
     std::uint64_t active_track_id_ = 0;
-    std::uint64_t selected_note_id_ = 0;
+    NoteHand<melovio::state::VocalNoteData> hand_;
+    LoopStrip loop_;
+    bool fit_ = false;
+    int key_down_ = -1;
 
     enum class Tool { SelectDraw = 0, PitchPencil, PitchEraser };
     Tool tool_ = Tool::SelectDraw;
-    int snap_idx_ = 1; // 0=1/4, 1=1/8, 2=1/16, 3=Off
+    int snap_ = 2;
     int active_expr_channel_ = 0; // index into kExprLaneNames
 
     double pixels_per_sec_ = 180.0;
@@ -88,17 +96,6 @@ private:
     bool bulk_from_selected_ = false;
     bool open_bulk_lyric_modal_ = false;
     std::string bulk_lyric_source_label_;
-
-    // Drag state for notes
-    enum class NoteDrag { None = 0, Move, Resize };
-    NoteDrag note_drag_ = NoteDrag::None;
-    melovio::state::VocalTrackData drag_before_{};
-    std::uint64_t drag_note_id_ = 0;
-    double drag_start_sec_ = 0.0;
-    double drag_orig_note_start_ = 0.0;
-    double drag_orig_note_dur_ = 0.5;
-    int drag_orig_midi_ = 69;
-    float drag_start_mouse_y_ = 0.0f;
 
     // Voicebank EULA modal state
     bool open_eula_modal_ = false;

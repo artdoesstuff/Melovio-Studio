@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 namespace melovio::engine {
@@ -157,8 +158,16 @@ TrackSound makeTrackSound(const melovio::state::MidiTrackData& midi) {
 }
 
 const std::vector<CatalogEntry>& instrumentCatalog() {
-#define MELOVIO_ENTRY(family, name, base) {#family, #name},
-    static const std::vector<CatalogEntry> all = {WAUVIO_CLASS_CATALOG(MELOVIO_ENTRY)};
+#define MELOVIO_ENTRY(family, name, base) {#family, #name, #name, ""},
+    static const std::vector<CatalogEntry> all = [] {
+        std::vector<CatalogEntry> v = {WAUVIO_CLASS_CATALOG(MELOVIO_ENTRY)};
+        std::unordered_map<std::string_view, const char*> tags;
+        for (const auto& t : wauvio::instruments::kInstrumentTags) tags[t.name] = t.tags;
+        for (auto& e : v)
+            if (const auto it = tags.find(e.name); it != tags.end()) e.tags = it->second;
+        for (const auto& e : wauvio::instruments::variant_pack::kPack) v.push_back({e.family, e.id, e.name, e.tags});
+        return v;
+    }();
 #undef MELOVIO_ENTRY
     return all;
 }
@@ -193,7 +202,15 @@ int midiProgramOf(const melovio::state::MidiTrackData& midi) {
     if (midi.source == MidiSource::GeneralMidi) return std::clamp(midi.gm_program, 0, 127);
     if (midi.source == MidiSource::SoundFont) return std::clamp(midi.sf2_program, 0, 127);
     if (midi.source != MidiSource::Named) return 0;
-    const auto inst = wauvio::instruments::create_by_name(midi.instrument_name);
+    auto inst = wauvio::instruments::create_by_name(midi.instrument_name);
+    // A variant has a name of its own, such as "Old Music Box", so the instrument that it is made of says more.
+    if (const auto* e = wauvio::instruments::registry().find_instrument(midi.instrument_name); e && e->base_type == "Winst") {
+        for (const auto& v : wauvio::instruments::variant_pack::kPack) {
+            wauvio::music::winst::WinstPreset preset;
+            if (e->id != v.id || !wauvio::music::winst::parse(v.text, preset)) continue;
+            if (auto made_of = wauvio::instruments::create_by_name(preset.extends_name)) inst = std::move(made_of);
+        }
+    }
     return wauvio::midi::gm_program_for_instrument(inst ? inst->name : midi.instrument_name);
 }
 

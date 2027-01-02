@@ -76,7 +76,11 @@ int main() {
     MELOVIO_CHECK(project.tracks[0].clips.size() == 1u);
 
     // Split at 0.5s
-    undo.pushAndExecute(std::make_unique<state::SplitClipCommand>(project, tr_id, cl_id, 0.5));
+    {
+        state::SongEdit edit(project);
+        MELOVIO_CHECK(state::splitClips(project, {cl_id}, 0.5).size() == 1u);
+        MELOVIO_CHECK(edit.commit(undo, "Split"));
+    }
     MELOVIO_CHECK(project.tracks[0].clips.size() == 2u);
     MELOVIO_CHECK(std::fabs(project.tracks[0].clips[0].duration_sec - 0.5) < 1e-6);
     MELOVIO_CHECK(std::fabs(project.tracks[0].clips[1].source_offset_sec - 0.5) < 1e-6);
@@ -92,10 +96,19 @@ int main() {
 
     // Duplicate & Delete
     const std::uint64_t right_id = project.tracks[0].clips[1].id;
-    undo.pushAndExecute(std::make_unique<state::DuplicateClipCommand>(project, tr_id, right_id));
+    {
+        state::SongEdit edit(project);
+        const auto cargo = state::copyClips(project, {right_id});
+        state::placeClips(project, cargo, state::repeatDistance(project, cargo), 0, true);
+        MELOVIO_CHECK(edit.commit(undo, "Duplicate"));
+    }
     MELOVIO_CHECK(project.tracks[0].clips.size() == 3u);
 
-    undo.pushAndExecute(std::make_unique<state::DeleteClipCommand>(project, tr_id, project.selected_clip_id));
+    {
+        state::SongEdit edit(project);
+        state::cutClips(project, {project.selected_clip_id});
+        MELOVIO_CHECK(edit.commit(undo, "Delete"));
+    }
     MELOVIO_CHECK(project.tracks[0].clips.size() == 2u);
 
     // 4. Test lock-free EngineBridge multi-track playback & snapshot reclamation

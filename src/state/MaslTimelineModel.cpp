@@ -573,7 +573,7 @@ std::vector<MaslKeyframeTrack> parseMaslKeyframeTracks(const std::string& source
             }
             parseStop(arg_s, rp);
 
-            if (ok && stops.size() >= 2u) {
+            if (ok && !stops.empty()) {
                 std::stable_sort(stops.begin(), stops.end(),
                                  [](const auto& a, const auto& b) { return a.time_sec < b.time_sec; });
                 stops[0].ease = "linear";
@@ -595,9 +595,7 @@ std::vector<MaslKeyframeTrack> parseMaslKeyframeTracks(const std::string& source
 }
 
 std::string formatMaslKeyframesCall(std::vector<MaslKeyframeStop> stops) {
-    if (stops.size() < 2u) {
-        stops = {{0.0f, 0.0f, "linear"}, {1.0f, 1.0f, "linear"}};
-    }
+    if (stops.empty()) stops = {{0.0f, 0.0f, "linear"}};
     std::stable_sort(stops.begin(), stops.end(),
                      [](const auto& a, const auto& b) { return a.time_sec < b.time_sec; });
     if (stops.size() > 255u) stops.resize(255u);
@@ -606,7 +604,7 @@ std::string formatMaslKeyframesCall(std::vector<MaslKeyframeStop> stops) {
     std::string out = "keyframes(";
     for (std::size_t i = 0u; i < stops.size(); ++i) {
         if (i > 0u) out += ", ";
-        out += formatMaslNumber(std::max(0.0f, stops[i].time_sec)) + "s: " + formatMaslNumber(stops[i].value);
+        out += formatCompact4(std::max(0.0f, stops[i].time_sec)) + "s: " + formatMaslNumber(stops[i].value);
         if (i > 0u && !stops[i].ease.empty() && stops[i].ease != "linear") {
             out += " ease " + stops[i].ease;
         }
@@ -618,7 +616,7 @@ std::string formatMaslKeyframesCall(std::vector<MaslKeyframeStop> stops) {
 bool patchMaslKeyframeTrack(std::string& source,
                             const MaslKeyframeTrack& track,
                             std::vector<MaslKeyframeStop> new_stops) {
-    if (new_stops.size() < 2u || track.call_start >= track.call_end || track.call_end > source.size()) {
+    if (new_stops.empty() || track.call_start >= track.call_end || track.call_end > source.size()) {
         return false;
     }
     return applyMaslPatches(source, {{track.call_start, track.call_end, formatMaslKeyframesCall(std::move(new_stops))}});

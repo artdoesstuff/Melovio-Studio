@@ -74,7 +74,10 @@ void EngineBridge::syncArrangement(const melovio::state::Project& project) {
     }
     const auto loop_end_samples =
         static_cast<std::uint64_t>(std::max<long long>(1, std::llround(loop_end_sec * sr)));
-    setLoopRange(0u, loop_end_samples);
+    if (project.loop_end_sec > project.loop_start_sec)
+        setLoopRange(static_cast<std::uint64_t>(std::llround(project.loop_start_sec * sr)), static_cast<std::uint64_t>(std::llround(project.loop_end_sec * sr)));
+    else
+        setLoopRange(0u, loop_end_samples);
 
     setMasterGain(project.master_gain);
 

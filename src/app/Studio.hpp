@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace melovio::app {
@@ -73,6 +75,19 @@ struct Studio {
         previewing_ = a->display_name;
         engine.playPreviewAsset(std::move(a));
     }
+    /// Plays a note that is being edited, once `render` has made its sound. While one is being made, only the newest waits.
+    void hear(std::function<std::shared_ptr<melovio::state::AudioAsset>()> render) {
+        if (!hear_notes || engine.telemetry().is_playing.load(std::memory_order_relaxed)) return;
+        if (jobs.busy(kHearing)) { next_note_ = std::move(render); return; }
+        jobs.start(kHearing, [this, render = std::move(render)]() -> Jobs::Then {
+            return [this, a = render()] {
+                if (auto next = std::exchange(next_note_, {})) hear(std::move(next));
+                else listen(a);
+            };
+        }, [](const std::string&) {});      // the track says what is wrong with its sound
+    }
+    bool hear_notes = true;
+
     const std::string& previewing() const noexcept { return previewing_; }
 
     /// Puts audio on the timeline: on `track_id`, else on the selected audio track, else on a new one.
@@ -129,6 +144,8 @@ struct Studio {
     }
 
 private:
+    static constexpr const char* kHearing = "Playing the note";
+    std::function<std::shared_ptr<melovio::state::AudioAsset>()> next_note_;
     std::string message_;
     std::string previewing_;
     bool failed_ = false;

@@ -1,6 +1,7 @@
 // Themes, settings, the command search, undo of scripts, and Discord's Rich Presence. None of it needs a window.
 #include "check.hpp"
 #include "app/DiscordPresence.hpp"
+#include "app/Recovery.hpp"
 #include "app/Settings.hpp"
 #include "state/Fuzzy.hpp"
 #include "state/MaslTimelineModel.hpp"
@@ -339,6 +340,35 @@ static int sourceValues() {
     return 0;
 }
 
+int lostWork() {
+    using melovio::app::Recovery;
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / "melovio_recovery_test";
+    fs::remove_all(folder);
+    {
+        Recovery first(folder), second(folder);
+        CHECK(!first.found() && !second.found() && first.song() != second.song());     // two Studios don't share a folder
+        first.keep({{{"main.masl", "circle()\nrect()", true}, {"a.mssl", "", false}}, std::string("g\0h", 3)});
+        first.keep({{{"main.masl", "circle()\nrect()", true}}, std::string("g\0h", 3)});
+        std::ofstream(first.song()) << "song";
+        second.keep({{{"b.masl", "x", false}}, {}});
+        second.clear();
+    }
+    {
+        Recovery next(folder);
+        CHECK(next.found() && fs::exists(next.song()));
+        const auto w = next.work();
+        CHECK(w.scripts.size() == 1u && w.scripts[0].title == "main.masl" && w.scripts[0].text == "circle()\nrect()" && w.scripts[0].entry);
+        CHECK(w.graph == std::string("g\0h", 3));
+        CHECK(!Recovery(folder).found());       // it is being looked at already
+        next.clear();
+    }
+    CHECK(!Recovery(folder).found());
+    CHECK(Recovery({}).song().empty());
+    fs::remove_all(folder);
+    return 0;
+}
+
 int main() {
     std::error_code ec;
     fs::remove_all(kDir, ec);
@@ -353,6 +383,7 @@ int main() {
     RUN(compilerMessages);
     RUN(sourceValues);
     RUN(discordMessages);
+    RUN(lostWork);
     fs::remove_all(kDir, ec);
     return 0;
 }

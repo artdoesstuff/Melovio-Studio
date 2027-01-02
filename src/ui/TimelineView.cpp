@@ -18,8 +18,10 @@
 
 namespace melovio::ui {
 
+using melovio::state::playsNotes;
+
 namespace {
-constexpr const char* kSnapLabels[5] = {"1/1 (Bar)", "1/4 (Beat)", "1/8", "1/16", "Off"};
+constexpr double kMinZoom = 4.0, kMaxZoom = 2400.0;      // pixels per second
 float headerWidth() { return 264.0f * melovio::app::themeScale(); }
 float rulerHeight() { return 28.0f * melovio::app::themeScale(); }
 
@@ -36,27 +38,8 @@ TimelineView::TimelineView(melovio::app::Studio& studio)
     , engine_(studio.engine)
     , peak_worker_(studio.peaks) {}
 
-double TimelineView::secondsPerBeat(double bpm, int sig_den) const noexcept {
-    const double safe_bpm = std::clamp(bpm, 20.0, 999.0);
-    const int safe_den = (sig_den > 0) ? sig_den : 4;
-    return (60.0 / safe_bpm) * (4.0 / static_cast<double>(safe_den));
-}
-
-double TimelineView::snapTime(double sec, double bpm, int sig_num, int sig_den) const noexcept {
-    if (sec < 0.0) sec = 0.0;
-    if (snap_mode_ == SnapMode::Off) return sec;
-
-    const double beat_sec = secondsPerBeat(bpm, sig_den);
-    double grid_sec = beat_sec;
-    switch (snap_mode_) {
-        case SnapMode::Bar:       grid_sec = beat_sec * std::max(1, sig_num); break;
-        case SnapMode::Quarter:   grid_sec = beat_sec; break;
-        case SnapMode::Eighth:    grid_sec = beat_sec * 0.5; break;
-        case SnapMode::Sixteenth: grid_sec = beat_sec * 0.25; break;
-        case SnapMode::Off:       return sec;
-    }
-    if (grid_sec <= 1e-6) return sec;
-    return std::max(0.0, std::round(sec / grid_sec) * grid_sec);
+Grid TimelineView::grid(int step) const {
+    return Grid(project_.bpm, project_.time_sig_num, project_.time_sig_den, step);
 }
 
 bool TimelineView::importAudioPath(const std::string& path) {
@@ -72,41 +55,144 @@ bool TimelineView::importAudioPath(const std::string& path) {
     return true;
 }
 
-void TimelineView::splitSelectedClipAtPlayhead() {
-    if (project_.selected_clip_id == 0u) return;
-    std::uint64_t track_id = 0u;
-    auto* clip = project_.findClip(project_.selected_clip_id, &track_id);
-    if (!clip) return;
+void TimelineView::splitAtPlayhead() {
+    melovio::state::SongEdit edit(project_);
+    const auto right = melovio::state::splitClips(project_, chosen(), studio_.playheadSec());
+    if (edit.commit(undo_stack_, "Split")) status_msg_ = right.size() == 1u ? "Split the clip" : "Split the clips";
+    else status_msg_ = "Put the playing position inside a selected clip to split it";
+}
 
-    const std::uint32_t sr = engine_.telemetry().sample_rate.load(std::memory_order_relaxed);
-    const double playhead_sec =
-        static_cast<double>(engine_.telemetry().playhead_samples.load(std::memory_order_relaxed)) /
-        static_cast<double>(std::max<std::uint32_t>(1u, sr));
-
-    if (playhead_sec > clip->start_sec + 0.01 &&
-        playhead_sec < clip->start_sec + clip->duration_sec - 0.01) {
-        undo_stack_.pushAndExecute(std::make_unique<melovio::state::SplitClipCommand>(
-            project_, track_id, clip->id, playhead_sec));
-        status_msg_ = "Split clip at playhead";
+void TimelineView::act(Act a) {
+    using namespace melovio::state;
+    const auto ids = chosen();
+    const auto move = [&](double shift, int lanes) {
+        const auto cargo = copyClips(project_, ids);
+        if (cargo.empty() || !canPlace(project_, cargo, lanes)) return;
+        shift = std::max(shift, earliestShift(cargo));
+        if (shift == 0.0 && lanes == 0) return;
+        SongEdit edit(project_);
+        placeClips(project_, cutClips(project_, ids), shift, lanes, false);
+        edit.commit(undo_stack_, "Move Clips");
+    };
+    const auto g = grid(snap_);
+    const double step = g.unit > 0.0 ? g.unit : 0.01;
+    switch (a) {
+        case Act::SelectAll: {
+            std::vector<std::uint64_t> all;
+            for (const auto& t : project_.tracks) for (const auto& c : t.clips) all.push_back(c.id);
+            selectClips(project_, all);
+            break;
+        }
+        case Act::SelectNone: selectClips(project_, {}); break;
+        case Act::Copy:
+        case Act::Cut: {
+            if (ids.empty()) break;
+            SongEdit edit(project_);
+            copied_ = a == Act::Cut ? cutClips(project_, ids) : copyClips(project_, ids);
+            edit.commit(undo_stack_, "Cut Clips");
+            status_msg_ = a == Act::Cut ? "Cut. Ctrl+V puts it at the playing position" : "Copied. Ctrl+V puts it at the playing position";
+            break;
+        }
+        case Act::Paste: paste(studio_.playheadSec()); break;
+        case Act::Duplicate: {
+            const auto cargo = copyClips(project_, ids);
+            if (cargo.empty()) break;
+            SongEdit edit(project_);
+            placeClips(project_, cargo, repeatDistance(project_, cargo), 0, true);
+            edit.commit(undo_stack_, "Duplicate Clips");
+            break;
+        }
+        case Act::Delete: {
+            if (ids.empty()) break;
+            SongEdit edit(project_);
+            cutClips(project_, ids);
+            if (edit.commit(undo_stack_, "Delete Clips")) status_msg_ = ids.size() == 1u ? "Deleted the clip" : "Deleted " + std::to_string(ids.size()) + " clips";
+            break;
+        }
+        case Act::Up: move(0.0, -1); break;
+        case Act::Down: move(0.0, 1); break;
+        case Act::Earlier: move(-step, 0); break;
+        case Act::Later: move(step, 0); break;
+        case Act::OctaveUp:
+        case Act::OctaveDown: break;
     }
 }
 
-void TimelineView::duplicateSelectedClip() {
-    if (project_.selected_clip_id == 0u) return;
-    std::uint64_t track_id = 0u;
-    if (!project_.findClip(project_.selected_clip_id, &track_id)) return;
-    undo_stack_.pushAndExecute(std::make_unique<melovio::state::DuplicateClipCommand>(
-        project_, track_id, project_.selected_clip_id));
-    status_msg_ = "Duplicated clip";
+void TimelineView::paste(double at_sec, std::uint64_t track_id) {
+    using namespace melovio::state;
+    if (copied_.empty()) return;
+    int lanes = 0;
+    if (track_id != 0u && copied_.pieces.size() == 1u)
+        for (std::size_t i = 0u; i < project_.tracks.size(); ++i)
+            if (project_.tracks[i].id == track_id && project_.tracks[i].type == copied_.pieces.front().type) lanes = static_cast<int>(i) - static_cast<int>(copied_.pieces.front().lane);
+    SongEdit edit(project_);
+    const auto ids = placeClips(project_, copied_, grid(snap_).round(at_sec) - copied_.start_sec, lanes, true);
+    if (ids.empty()) status_msg_ = "There is no track of the same kind to paste it on";
+    for (const auto id : ids)
+        if (const auto* c = project_.findClip(id))
+            if (const auto asset = project_.findAsset(c->asset_id)) peak_worker_.requestPeaks(asset);
+    edit.commit(undo_stack_, "Paste Clips");
 }
 
-void TimelineView::deleteSelectedClip() {
-    if (project_.selected_clip_id == 0u) return;
-    std::uint64_t track_id = 0u;
-    if (!project_.findClip(project_.selected_clip_id, &track_id)) return;
-    undo_stack_.pushAndExecute(std::make_unique<melovio::state::DeleteClipCommand>(
-        project_, track_id, project_.selected_clip_id));
-    status_msg_ = "Deleted clip";
+void TimelineView::duplicateTrack(const melovio::state::Track& t) {
+    auto copy = t;
+    copy.id = project_.allocateId();
+    copy.name += " copy";
+    for (auto& c : copy.clips) { c.id = project_.allocateId(); c.selected = false; if (playsNotes(copy)) c.asset_id = 0u; }
+    for (auto& n : copy.midi.notes) n.id = project_.allocateId();
+    for (auto& n : copy.vocal.notes) n.id = project_.allocateId();
+    for (auto& f : copy.fx_chain) f.id = project_.allocateId();
+    copy.midi.rendered_asset_id = copy.vocal.rendered_asset_id = 0u;
+    copy.midi.rendered_version = copy.midi.content_version - (copy.midi.notes.empty() ? 0u : 1u);
+    copy.vocal.rendered_version = copy.vocal.content_version - (copy.vocal.notes.empty() ? 0u : 1u);
+    auto add = std::make_unique<melovio::state::AddTrackCommand>(project_, std::move(copy));
+    add->below(t.id);
+    undo_stack_.pushAndExecute(std::move(add));
+}
+
+void TimelineView::showAll(double width_px) {
+    double end = 0.0;
+    for (const auto& t : project_.tracks) for (const auto& c : t.clips) end = std::max(end, c.start_sec + c.duration_sec);
+    showRange(pixels_per_sec_, scroll_sec_, width_px, 0.0, end > 0.0 ? end : 16.0, kMinZoom, kMaxZoom);
+}
+
+/// What a right-click on a clip or an empty place offers.
+void TimelineView::clipMenu(TimelineActions& actions, double sec) {
+    if (!ImGui::BeginPopup("##ClipMenu")) return;
+    const auto ids = chosen();
+    const auto* t = project_.findTrack(menu_track_id_);
+    const bool notes = t && playsNotes(*t);
+    if (notes && ImGui::MenuItem("Open the notes", "double-click")) {
+        (t->type == melovio::state::TrackType::Midi ? actions.open_midi_track_id : actions.open_vocal_track_id) = t->id;
+    }
+    if (!ids.empty()) {
+        if (!notes && ImGui::MenuItem("Open in the audio editor", "double-click")) actions.open_audio = true;
+        if (ImGui::MenuItem("Split here")) {
+            melovio::state::SongEdit edit(project_);
+            melovio::state::splitClips(project_, ids, grid(snap_).round(sec));
+            edit.commit(undo_stack_, "Split");
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Cut", "Ctrl+X")) act(Act::Cut);
+        if (ImGui::MenuItem("Copy", "Ctrl+C")) act(Act::Copy);
+        if (ImGui::MenuItem("Duplicate", "Ctrl+D")) act(Act::Duplicate);
+    }
+    if (ImGui::MenuItem("Paste here", nullptr, false, !copied_.empty())) paste(sec, menu_track_id_);
+    if (!ids.empty()) {
+        if (ImGui::MenuItem("Delete", "Delete")) act(Act::Delete);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Loop this")) {
+            double a = 1e9, b = 0.0;
+            for (const auto& piece : melovio::state::copyClips(project_, ids).pieces) {
+                const auto& c = piece.content.clips.front();
+                a = std::min(a, c.start_sec);
+                b = std::max(b, c.start_sec + c.duration_sec);
+            }
+            LoopStrip::setLoop(studio_, a, b);
+        }
+    }
+    if (project_.loop_end_sec > project_.loop_start_sec && ImGui::MenuItem("Loop the whole song again")) LoopStrip::setLoop(studio_, 0.0, 0.0);
+    ImGui::EndPopup();
 }
 
 TimelineActions TimelineView::render() {
@@ -118,9 +204,7 @@ TimelineActions TimelineView::render() {
 
     const auto& tel = engine_.telemetry();
     const std::uint32_t sr = std::max<std::uint32_t>(1u, tel.sample_rate.load(std::memory_order_relaxed));
-    const double bpm = tel.bpm.load(std::memory_order_relaxed);
-    const int sig_num = tel.time_sig_num.load(std::memory_order_relaxed);
-    const int sig_den = tel.time_sig_den.load(std::memory_order_relaxed);
+    const Grid snap = grid(snap_);
     const double playhead_sec =
         static_cast<double>(tel.playhead_samples.load(std::memory_order_relaxed)) /
         static_cast<double>(sr);
@@ -150,26 +234,24 @@ TimelineActions TimelineView::render() {
     }
 
     ImGui::SameLine(0.0f, 10.0f);
-    ImGui::SetNextItemWidth(104.0f);
-    int snap_idx = static_cast<int>(snap_mode_);
-    if (ImGui::Combo("Snap", &snap_idx, kSnapLabels, 5)) {
-        snap_mode_ = static_cast<SnapMode>(snap_idx);
-    }
+    snapCombo(snap_);
 
     ImGui::SameLine(0.0f, 10.0f);
-    const bool has_clip = (project_.selected_clip_id != 0u);
-    ImGui::BeginDisabled(!has_clip);
-    if (ImGui::Button("Split")) splitSelectedClipAtPlayhead();
-    hint("Cuts the selected clip at the playing position (S)");
+    ImGui::BeginDisabled(chosen().empty());
+    if (ImGui::Button("Split")) splitAtPlayhead();
+    hint("Cuts the selected clips at the playing position (S)");
     ImGui::SameLine();
-    if (ImGui::Button("Duplicate")) duplicateSelectedClip();
+    if (ImGui::Button("Duplicate")) act(Act::Duplicate);
     hint("Ctrl+D");
     ImGui::SameLine();
-    if (ImGui::Button("Delete")) deleteSelectedClip();
-    hint("Deletes the selected clip (Delete)");
+    if (ImGui::Button("Delete")) act(Act::Delete);
+    hint("Deletes the selected clips (Delete)");
     ImGui::EndDisabled();
 
     ImGui::SameLine(0.0f, 12.0f);
+    const double lanes_w = std::max(120.0, static_cast<double>(ImGui::GetWindowWidth() - headerWidth()) - 40.0);
+    if (zoomButtons(pixels_per_sec_, scroll_sec_, lanes_w, kMinZoom, kMaxZoom)) showAll(lanes_w);
+    ImGui::SameLine();
     ImGui::SetNextItemWidth(72.0f);
     melovio::ui::sliderFloat("##TrackHeight", &track_height_, 52.0f, 140.0f, "%.0f");
     hint("Height of the tracks");
@@ -205,7 +287,10 @@ TimelineActions TimelineView::render() {
         sync_header_scroll_y_ = false;
     }
 
-    std::uint64_t track_to_delete = 0u;
+    std::uint64_t track_to_delete = 0u, track_to_copy = 0u;
+    std::size_t move_from = 0u, move_to = 0u;
+    const float mouse_y = ImGui::GetIO().MousePos.y;
+    const float list_y = ImGui::GetCursorScreenPos().y;
     for (std::size_t ti = 0u; ti < project_.tracks.size(); ++ti) {
         auto& tr = project_.tracks[ti];
         ImGui::PushID(static_cast<int>(tr.id));
@@ -226,6 +311,16 @@ TimelineActions TimelineView::render() {
         if (row_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) project_.selected_track_id = tr.id;
         if (row_hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openTrack();
 
+        // Dragging a row takes the track to another place in the list.
+        if (row_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered()) { row_drag_ = tr.id; row_drag_y_ = mouse_y; }
+        if (row_drag_ == tr.id && std::fabs(mouse_y - row_drag_y_) > 6.0f) {
+            const auto to = static_cast<std::size_t>(std::clamp((mouse_y - list_y) / track_height_, 0.0f, static_cast<float>(project_.tracks.size()) - 1.0f));
+            const float line = list_y + static_cast<float>(to > ti ? to + 1u : to) * track_height_;
+            ImGui::GetForegroundDrawList()->AddLine(ImVec2(ImGui::GetWindowPos().x, line), ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowWidth(), line), skin32(72, 232, 210, 255), 3.0f);
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) { move_from = ti; move_to = to; }
+        }
+
         const ImVec2 row0 = ImGui::GetWindowPos();
         const float row_w = ImGui::GetWindowWidth();
         ImGui::GetWindowDrawList()->AddRectFilled(row0, ImVec2(row0.x + 4.0f, row0.y + ImGui::GetWindowHeight()), toImU32(tr.color, 1.0f), 2.0f);
@@ -238,7 +333,7 @@ TimelineActions TimelineView::render() {
         ImGui::SetCursorPosX(row_w - kind_w - 10.0f);
         ImGui::TextDisabled("%s", kind);
 
-        // Mute, solo and record as squares of one size.
+        // Mute and solo as squares of one size.
         const auto toggle = [&](const char* letter, const char* help, bool& on, ImVec4 tint) {
             if (on) ImGui::PushStyleColor(ImGuiCol_Button, tint);
             const float side = ImGui::GetTextLineHeight() + 3.0f;
@@ -253,7 +348,6 @@ TimelineActions TimelineView::render() {
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
         toggle("M", "Mute", tr.mute, skin4(0.74f, 0.28f, 0.24f, 1.0f));
         toggle("S", "Solo: hear only this and other solo tracks", tr.solo, skin4(0.80f, 0.64f, 0.18f, 1.0f));
-        toggle("R", "Ready to record", tr.record_arm, skin4(0.82f, 0.18f, 0.22f, 1.0f));
         if (!is_audio) {
             if (ImGui::SmallButton("Open")) openTrack();
             hint("Edit the notes. A double-click on the track does the same.");
@@ -281,6 +375,10 @@ TimelineActions TimelineView::render() {
                 ImGui::CloseCurrentPopup();
             }
             ImGui::Separator();
+            if (ImGui::MenuItem("Duplicate the track")) track_to_copy = tr.id;
+            if (ImGui::MenuItem("Move up", nullptr, false, ti > 0u)) { move_from = ti; move_to = ti - 1u; }
+            if (ImGui::MenuItem("Move down", nullptr, false, ti + 1u < project_.tracks.size())) { move_from = ti; move_to = ti + 1u; }
+            ImGui::Separator();
             if (ImGui::MenuItem("Delete the track")) track_to_delete = tr.id;
             ImGui::EndPopup();
         }
@@ -297,6 +395,9 @@ TimelineActions TimelineView::render() {
 
     ImGui::EndChild();
     ImGui::PopStyleVar();
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) row_drag_ = 0u;
+    if (move_from != move_to) undo_stack_.pushAndExecute(std::make_unique<melovio::state::MoveTrackCommand>(project_, move_from, move_to));
+    if (const auto* t = project_.findTrack(track_to_copy)) duplicateTrack(*t);
     if (track_to_delete != 0u) {
         undo_stack_.pushAndExecute(
             std::make_unique<melovio::state::DeleteTrackCommand>(project_, track_to_delete));
@@ -313,7 +414,7 @@ TimelineActions TimelineView::render() {
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const ImVec2 size = ImGui::GetContentRegionAvail();
     ImGui::InvisibleButton("##TimelineInteract", size,
-                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle | ImGuiButtonFlags_MouseButtonRight);
 
     const bool hovered = ImGui::IsItemHovered();
     const ImGuiIO& io = ImGui::GetIO();
@@ -336,7 +437,7 @@ TimelineActions TimelineView::render() {
         }
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MELOVIO_SFX")) {
             actions.dropped_sfx_id = std::string(static_cast<const char*>(payload->Data));
-            actions.dropped_sfx_sec = snapTime(xToSec(mouse.x), bpm, sig_num, sig_den);
+            actions.dropped_sfx_sec = snap.round(xToSec(mouse.x));
             status_msg_ = "Dropped SFX: " + actions.dropped_sfx_id;
         }
         ImGui::EndDragDropTarget();
@@ -360,7 +461,7 @@ TimelineActions TimelineView::render() {
             const double mouse_sec =
                 scroll_sec_ + static_cast<double>(mouse.x - origin.x) / pixels_per_sec_;
             const double factor = (io.MouseWheel > 0.0f) ? 1.18 : (1.0 / 1.18);
-            pixels_per_sec_ = std::clamp(pixels_per_sec_ * factor, 15.0, 2400.0);
+            pixels_per_sec_ = std::clamp(pixels_per_sec_ * factor, kMinZoom, kMaxZoom);
             scroll_sec_ = std::max(0.0, mouse_sec - static_cast<double>(mouse.x - origin.x) / pixels_per_sec_);
         } else if (io.KeyShift) {
             const double pan_delta = (-io.MouseWheel * 65.0) / pixels_per_sec_;
@@ -385,45 +486,32 @@ TimelineActions TimelineView::render() {
     dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), skin32(20, 22, 27, 255));
     dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + rulerHeight()), skin32(28, 31, 39, 255));
 
-    // Beat & Bar Grid Lines
-    const double beat_sec = secondsPerBeat(bpm, sig_den);
+    // Beat & Bar Grid Lines. Far out, only every 2nd, 4th... bar has a line.
     const double visible_end_sec = xToSec(origin.x + size.x);
-    const auto first_beat = static_cast<std::int64_t>(std::floor(scroll_sec_ / beat_sec));
-    const auto last_beat = static_cast<std::int64_t>(std::ceil(visible_end_sec / beat_sec)) + 1;
-
-    for (std::int64_t b = std::max<std::int64_t>(0, first_beat); b <= last_beat; ++b) {
-        const double sec = static_cast<double>(b) * beat_sec;
-        const float x = secToX(sec);
-        const bool is_bar = (b % std::max(1, sig_num) == 0);
+    const double bar_px = snap.beat * snap.beats * pixels_per_sec_;
+    std::int64_t every = bar_px >= 14.0 * snap.beats ? 1 : snap.beats;
+    while (static_cast<double>(every) * snap.beat * pixels_per_sec_ < 26.0 && every >= snap.beats) every *= 2;
+    for (auto b = static_cast<std::int64_t>(scroll_sec_ / snap.beat) / every * every; static_cast<double>(b) * snap.beat <= visible_end_sec; b += every) {
+        const float x = secToX(static_cast<double>(b) * snap.beat);
+        const bool is_bar = (b % snap.beats == 0);
         const ImU32 line_col = is_bar ? skin32(78, 86, 108, 255) : skin32(42, 46, 58, 255);
         dl->AddLine(ImVec2(x, origin.y + (is_bar ? 0.0f : rulerHeight() * 0.5f)),
                     ImVec2(x, origin.y + size.y), line_col, is_bar ? 1.3f : 1.0f);
         if (is_bar) {
             char bar_lbl[32];
-            std::snprintf(bar_lbl, sizeof(bar_lbl), "%lld",
-                          static_cast<long long>(b / std::max(1, sig_num) + 1));
-            dl->AddText(ImVec2(x + 4.0f, origin.y + 6.0f), skin32(205, 214, 232, 255), bar_lbl);
+            std::snprintf(bar_lbl, sizeof(bar_lbl), "%lld", static_cast<long long>(b / snap.beats + 1));
+            dl->AddText(ImVec2(x + 4.0f, origin.y + rulerHeight() - ImGui::GetFontSize() - 2.0f), skin32(205, 214, 232, 255), bar_lbl);
         }
     }
-    // Loop region indicator bar on the top of the ruler when Loop is enabled
-    if (tel.loop_enabled.load(std::memory_order_relaxed)) {
-        const double l0_sec = static_cast<double>(tel.loop_start_samples.load(std::memory_order_relaxed)) / static_cast<double>(sr);
-        const double l1_sec = static_cast<double>(tel.loop_end_samples.load(std::memory_order_relaxed)) / static_cast<double>(sr);
-        const float lx0 = std::max(origin.x, secToX(l0_sec));
-        const float lx1 = std::min(origin.x + size.x, secToX(l1_sec));
-        if (lx1 > lx0) {
-            dl->AddRectFilled(ImVec2(lx0, origin.y), ImVec2(lx1, origin.y + 4.0f), skin32(72, 188, 245, 220));
-            dl->AddRectFilled(ImVec2(lx0, origin.y + 4.0f), ImVec2(lx1, origin.y + rulerHeight()), skin32(72, 188, 245, 28));
-        }
-    }
+    const bool on_loop = loop_.update(studio_, hovered, origin.x, origin.x + size.x, origin.y, rulerHeight(), snap, secToX, xToSec);
     dl->AddLine(ImVec2(origin.x, origin.y + rulerHeight()),
                 ImVec2(origin.x + size.x, origin.y + rulerHeight()), skin32(78, 86, 106, 255), 1.0f);
 
     // Click / Drag Ruler to Scrub Playhead
     const bool in_ruler = hovered && (mouse.y >= origin.y && mouse.y <= origin.y + rulerHeight());
-    if (in_ruler && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+    if (in_ruler && !on_loop && drag_kind_ == DragKind::None && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
                      ImGui::IsMouseDragging(ImGuiMouseButton_Left))) {
-        const double target_sec = snapTime(xToSec(mouse.x), bpm, sig_num, sig_den);
+        const double target_sec = snap.round(xToSec(mouse.x));
         engine_.seekSamples(static_cast<std::uint64_t>(std::llround(target_sec * static_cast<double>(sr))));
     }
 
@@ -433,7 +521,18 @@ TimelineActions TimelineView::render() {
 
     if (std::all_of(project_.tracks.begin(), project_.tracks.end(), [](const auto& t) { return t.clips.empty(); }))
         emptyState(ImVec2(origin.x, origin.y + rulerHeight()), ImVec2(origin.x + size.x, origin.y + size.y), "Nothing here yet",
-                   "Drop audio or MIDI files here, drag a sound from the browser, or double-click a voice or MIDI track to write notes.");
+                   "Drop audio or MIDI files here, drag a sound from the browser, or double-click the lane of a voice or MIDI track to write notes.");
+
+    // Keyboard shortcuts and menus work on what is selected; the lane under the mouse is where things are dropped.
+    const auto laneAt = [&](float y) { return static_cast<int>(std::floor((y - origin.y - rulerHeight() + scroll_y_) / track_height_)); };
+    const auto trackAt = [&](int lane) -> melovio::state::Track* {
+        return lane >= 0 && lane < static_cast<int>(project_.tracks.size()) ? &project_.tracks[static_cast<std::size_t>(lane)] : nullptr;
+    };
+    if (drag_kind_ == DragKind::Move && drag_moved_ && drag_lanes_ != 0)
+        for (const auto& piece : drag_cargo_.pieces) {
+            const float y = origin.y + rulerHeight() + static_cast<float>(static_cast<int>(piece.lane) + drag_lanes_) * track_height_ - scroll_y_;
+            dl->AddRectFilled(ImVec2(origin.x, y), ImVec2(origin.x + size.x, y + track_height_), skin32(72, 188, 245, 30));
+        }
 
     bool clicked_any_clip = false;
     bool hovered_clip_resize = false;
@@ -454,8 +553,9 @@ TimelineActions TimelineView::render() {
         for (auto& clip : tr.clips) {
             const float x0 = secToX(clip.start_sec);
             const float x1 = secToX(clip.start_sec + clip.duration_sec);
-            const float y0 = lane_y0 + 3.0f;
-            const float y1 = lane_y1 - 4.0f;
+            const float carried = drag_kind_ == DragKind::Move && clip.selected ? static_cast<float>(drag_lanes_) * track_height_ : 0.0f;
+            const float y0 = lane_y0 + 3.0f + carried;
+            const float y1 = lane_y1 - 4.0f + carried;
             if (x1 < origin.x || x0 > origin.x + size.x) continue;
 
             const ImVec2 p0(std::max(x0, origin.x), y0);
@@ -536,12 +636,33 @@ TimelineActions TimelineView::render() {
                 ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
                 mouse.x >= x0 && mouse.x <= x1 && mouse.y >= y0 && mouse.y <= y1) {
                 clicked_any_clip = true;
-                project_.selectSingleClip(clip.id);
-                drag_orig_track_id_ = tr.id;
-                drag_cur_track_id_ = tr.id;
+                auto ids = chosen();
+                const auto at = std::find(ids.begin(), ids.end(), clip.id);
+                if (io.KeyCtrl || io.KeyShift) {
+                    if (at != ids.end()) ids.erase(at);
+                    else ids.insert(ids.begin(), clip.id);
+                    melovio::state::selectClips(project_, ids);
+                } else if (at == ids.end()) {
+                    ids = {clip.id};
+                    project_.selectSingleClip(clip.id);
+                }
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    project_.selectSingleClip(clip.id);
+                    if (tr.type == melovio::state::TrackType::VocalSynth) actions.open_vocal_track_id = tr.id;
+                    else if (tr.type == melovio::state::TrackType::Midi) actions.open_midi_track_id = tr.id;
+                    else actions.open_audio = true;
+                    continue;
+                }
+                if (!clip.selected) continue;       // it was taken out of the selection
+                drag_edit_.emplace(project_);
+                drag_cargo_ = melovio::state::copyClips(project_, ids);
                 drag_clip_id_ = clip.id;
                 drag_before_ = clip;
-                drag_start_mouse_x_ = mouse.x;
+                drag_from_ = mouse;
+                drag_from_lane_ = laneAt(mouse.y);
+                drag_shift_ = 0.0;
+                drag_lanes_ = 0;
+                drag_moved_ = false;
 
                 const bool near_fade_in = (std::fabs(mouse.x - fin_x) <= 7.0f && mouse.y <= y0 + 28.0f);
                 const bool near_fade_out = (std::fabs(mouse.x - fout_x) <= 7.0f && mouse.y <= y0 + 28.0f);
@@ -569,90 +690,118 @@ TimelineActions TimelineView::render() {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
-    if (hovered && !in_ruler && !clicked_any_clip && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        project_.clearClipSelection();
-        const double target_sec = snapTime(xToSec(mouse.x), bpm, sig_num, sig_den);
-        engine_.seekSamples(static_cast<std::uint64_t>(std::llround(target_sec * static_cast<double>(sr))));
+    // An empty place: a click goes there, a drag selects what is inside the box, a double-click opens the notes.
+    if (hovered && !in_ruler && !clicked_any_clip && drag_kind_ == DragKind::None && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        const auto* t = trackAt(laneAt(mouse.y));
+        if (t) project_.selected_track_id = t->id;
+        if (t && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            if (t->type == melovio::state::TrackType::VocalSynth) actions.open_vocal_track_id = t->id;
+            else if (t->type == melovio::state::TrackType::Midi) actions.open_midi_track_id = t->id;
+        } else {
+            drag_kind_ = DragKind::Box;
+            drag_from_ = mouse;
+            drag_from_sec_ = xToSec(mouse.x);
+            drag_moved_ = false;
+            box_kept_ = io.KeyCtrl || io.KeyShift ? chosen() : std::vector<std::uint64_t>{};
+            melovio::state::selectClips(project_, box_kept_);
+        }
+    }
+    if (hovered && !in_ruler && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        menu_sec_ = xToSec(mouse.x);
+        const auto* t = trackAt(laneAt(mouse.y));
+        menu_track_id_ = t ? t->id : 0u;
+        const melovio::state::Clip* under = nullptr;
+        if (t) for (const auto& c : t->clips) if (menu_sec_ >= c.start_sec && menu_sec_ <= c.start_sec + c.duration_sec) under = &c;
+        if (!under) project_.clearClipSelection();
+        else if (!under->selected) project_.selectSingleClip(under->id);
+        ImGui::OpenPopup("##ClipMenu");
     }
 
     // Active Drag Update & Undo Commit
-    if (drag_kind_ != DragKind::None) {
+    if (drag_kind_ != DragKind::None && !drag_moved_) drag_moved_ = std::fabs(mouse.x - drag_from_.x) > 3.0f || std::fabs(mouse.y - drag_from_.y) > 6.0f;
+    if (drag_kind_ == DragKind::Box) {
+        if (drag_moved_) {
+            const float ax = secToX(drag_from_sec_);
+            const ImVec2 a(std::min(ax, mouse.x), std::max(origin.y + rulerHeight(), std::min(drag_from_.y, mouse.y))), b(std::max(ax, mouse.x), std::max(drag_from_.y, mouse.y));
+            dl->AddRectFilled(a, b, skin32(72, 188, 245, 36));
+            dl->AddRect(a, b, skin32(72, 188, 245, 220));
+            auto ids = box_kept_;
+            for (int lane = std::max(0, laneAt(a.y)); lane <= laneAt(b.y); ++lane)
+                if (const auto* t = trackAt(lane))
+                    for (const auto& c : t->clips) if (secToX(c.start_sec) < b.x && secToX(c.start_sec + c.duration_sec) > a.x) ids.push_back(c.id);
+            melovio::state::selectClips(project_, ids);
+        }
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            if (!drag_moved_) engine_.seekSamples(static_cast<std::uint64_t>(std::llround(snap.round(drag_from_sec_) * static_cast<double>(sr))));
+            drag_kind_ = DragKind::None;
+        }
+    } else if (drag_kind_ != DragKind::None) {
+        auto* clip = project_.findClip(drag_clip_id_);
+        const double delta_sec = static_cast<double>(mouse.x - drag_from_.x) / pixels_per_sec_;
         if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            if (auto* clip = project_.findClip(drag_clip_id_)) {
-                const double delta_sec =
-                    static_cast<double>(mouse.x - drag_start_mouse_x_) / pixels_per_sec_;
-
-                switch (drag_kind_) {
-                    case DragKind::Move: {
-                        clip->start_sec = snapTime(drag_before_.start_sec + delta_sec, bpm, sig_num, sig_den);
-                        project_.markDirty();
-                        break;
-                    }
-                    case DragKind::TrimLeft: {
-                        const double new_start =
-                            snapTime(drag_before_.start_sec + delta_sec, bpm, sig_num, sig_den);
-                        const double max_start = drag_before_.start_sec + drag_before_.duration_sec - 0.05;
-                        const double clamped_start = std::clamp(new_start, 0.0, max_start);
-                        const double shift = clamped_start - drag_before_.start_sec;
-                        if (drag_before_.source_offset_sec + shift >= 0.0) {
-                            clip->start_sec = clamped_start;
-                            clip->duration_sec = drag_before_.duration_sec - shift;
-                            clip->source_offset_sec = drag_before_.source_offset_sec + shift;
-                            clip->fade_in_sec = std::min(clip->fade_in_sec, clip->duration_sec * 0.5);
-                            project_.markDirty();
+            if (clip && drag_moved_) switch (drag_kind_) {
+                case DragKind::Move: {
+                    // Recordings snap with their start; clips with notes keep their notes on the beat.
+                    const auto* t = project_.findTrack(project_.selected_track_id);
+                    drag_shift_ = std::fabs(mouse.x - drag_from_.x) < 3.0f ? 0.0 : t && playsNotes(*t) ? snap.distance(delta_sec) : snap.round(drag_before_.start_sec + delta_sec) - drag_before_.start_sec;
+                    drag_shift_ = std::max(drag_shift_, melovio::state::earliestShift(drag_cargo_));
+                    const int lanes = laneAt(mouse.y) - drag_from_lane_;
+                    if (melovio::state::canPlace(project_, drag_cargo_, lanes)) drag_lanes_ = lanes;
+                    for (const auto& piece : drag_cargo_.pieces)
+                        if (auto* c = project_.findClip(piece.content.clips.front().id)) {
+                            const auto& was = piece.content.clips.front();
+                            const double front = std::min(0.0, was.start_sec + drag_shift_);    // what would be before the song
+                            c->start_sec = was.start_sec + drag_shift_ - front;
+                            c->source_offset_sec = was.source_offset_sec - front;
+                            c->duration_sec = std::max(0.01, was.duration_sec + front);
                         }
-                        break;
-                    }
-                    case DragKind::TrimRight: {
-                        const double new_end =
-                            snapTime(drag_before_.start_sec + drag_before_.duration_sec + delta_sec,
-                                     bpm, sig_num, sig_den);
-                        double max_dur = 3600.0;
-                        if (auto asset = project_.findAsset(clip->asset_id)) {
-                            max_dur = std::max(0.05, asset->durationSeconds() - clip->source_offset_sec);
-                        }
-                        clip->duration_sec = std::clamp(new_end - clip->start_sec, 0.05, max_dur);
-                        clip->fade_out_sec = std::min(clip->fade_out_sec, clip->duration_sec * 0.5);
-                        project_.markDirty();
-                        break;
-                    }
-                    case DragKind::FadeIn: {
-                        const double new_fin = drag_before_.fade_in_sec + delta_sec;
-                        clip->fade_in_sec = std::clamp(new_fin, 0.0, clip->duration_sec - clip->fade_out_sec);
-                        project_.markDirty();
-                        break;
-                    }
-                    case DragKind::FadeOut: {
-                        const double new_fout = drag_before_.fade_out_sec - delta_sec;
-                        clip->fade_out_sec = std::clamp(new_fout, 0.0, clip->duration_sec - clip->fade_in_sec);
-                        project_.markDirty();
-                        break;
-                    }
-                    case DragKind::None:
-                        break;
+                    break;
                 }
+                case DragKind::TrimLeft: {
+                    const double new_start = snap.round(drag_before_.start_sec + delta_sec);
+                    const double shift = std::clamp(new_start, std::max(0.0, drag_before_.start_sec - drag_before_.source_offset_sec), drag_before_.start_sec + drag_before_.duration_sec - 0.05) - drag_before_.start_sec;
+                    clip->start_sec = drag_before_.start_sec + shift;
+                    clip->duration_sec = drag_before_.duration_sec - shift;
+                    clip->source_offset_sec = drag_before_.source_offset_sec + shift;
+                    clip->fade_in_sec = std::min(drag_before_.fade_in_sec, clip->duration_sec * 0.5);
+                    break;
+                }
+                case DragKind::TrimRight: {
+                    const double new_end = snap.round(drag_before_.start_sec + drag_before_.duration_sec + delta_sec);
+                    double max_dur = 3600.0;
+                    if (auto asset = project_.findAsset(clip->asset_id)) max_dur = std::max(0.05, asset->durationSeconds() - clip->source_offset_sec);
+                    clip->duration_sec = std::clamp(new_end - clip->start_sec, 0.05, max_dur);
+                    clip->fade_out_sec = std::min(drag_before_.fade_out_sec, clip->duration_sec * 0.5);
+                    break;
+                }
+                case DragKind::FadeIn: clip->fade_in_sec = std::clamp(drag_before_.fade_in_sec + delta_sec, 0.0, clip->duration_sec - clip->fade_out_sec); break;
+                case DragKind::FadeOut: clip->fade_out_sec = std::clamp(drag_before_.fade_out_sec - delta_sec, 0.0, clip->duration_sec - clip->fade_in_sec); break;
+                case DragKind::Box:
+                case DragKind::None: break;
             }
+            if (drag_moved_) project_.markDirty();
         } else {
-            if (auto* clip = project_.findClip(drag_clip_id_)) {
-                const melovio::state::Clip after = *clip;
-                const bool changed =
-                    std::fabs(after.start_sec - drag_before_.start_sec) > 1e-6 ||
-                    std::fabs(after.duration_sec - drag_before_.duration_sec) > 1e-6 ||
-                    std::fabs(after.source_offset_sec - drag_before_.source_offset_sec) > 1e-6 ||
-                    std::fabs(after.fade_in_sec - drag_before_.fade_in_sec) > 1e-6 ||
-                    std::fabs(after.fade_out_sec - drag_before_.fade_out_sec) > 1e-6;
-                if (changed) {
-                    const char* lbl = (drag_kind_ == DragKind::Move) ? "Move Clip"
-                                    : (drag_kind_ == DragKind::TrimLeft || drag_kind_ == DragKind::TrimRight)
-                                          ? "Trim Clip"
-                                          : "Adjust Clip Fade";
-                    undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyClipCommand>(
-                        project_, drag_orig_track_id_, drag_cur_track_id_, drag_before_, after, lbl));
+            if (!drag_moved_) {
+                if (!io.KeyCtrl && !io.KeyShift) project_.selectSingleClip(drag_clip_id_);
+            } else if (drag_edit_) {
+                const bool moving = drag_kind_ == DragKind::Move;
+                if (moving) {
+                    std::vector<std::uint64_t> ids;
+                    for (const auto& piece : drag_cargo_.pieces) ids.push_back(piece.content.clips.front().id);
+                    drag_edit_->revert();
+                    if (drag_shift_ != 0.0 || drag_lanes_ != 0) melovio::state::placeClips(project_, melovio::state::cutClips(project_, ids), drag_shift_, drag_lanes_, false);
+                } else {
+                    for (auto& t : project_.tracks) if (playsNotes(t)) melovio::state::tidyNoteClips(t);
                 }
+                drag_edit_->commit(undo_stack_, moving ? "Move Clips" : drag_kind_ == DragKind::TrimLeft || drag_kind_ == DragKind::TrimRight ? "Trim Clip" : "Fade Clip");
             }
+            drag_edit_.reset();
+            drag_cargo_ = {};
+            drag_lanes_ = 0;
             drag_kind_ = DragKind::None;
         }
     }
+    clipMenu(actions, menu_sec_);
 
     // Playhead vertical line
     const float ph_x = secToX(playhead_sec);

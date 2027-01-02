@@ -250,8 +250,9 @@ void MasterViews::renderAnalysis() {
                 hint(("Certainty: " + std::to_string(static_cast<int>(std::lround(r.tempo.confidence * 100.0))) + " %. Half or double of it can be right too.").c_str());
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Use")) {
-                    project_.bpm = std::clamp(std::round(r.tempo.bpm * 10.0) / 10.0, 20.0, 360.0);
-                    project_.markDirty();
+                    melovio::state::SongEdit edit(project_);
+                    melovio::state::setTempo(project_, std::round(r.tempo.bpm * 10.0) / 10.0);
+                    edit.commit(studio_.undo, "Change Tempo");
                 }
                 hint("Sets the tempo of the project.");
             } else ImGui::TextUnformatted("none found");

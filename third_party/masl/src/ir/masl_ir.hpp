@@ -222,6 +222,12 @@ struct ShotSlice {
     uint32_t    post_count;
 };
 
+/// The `rotate:` (in radians) and `scale:` of the call that made a DrawCmd. They are in its xform, too.
+struct CmdPlace {
+    float turn;
+    float size;
+};
+
 struct FramePacket {
     uint32_t          width;
     uint32_t          height;
@@ -274,6 +280,7 @@ struct FramePacket {
     float             audio_beat;
     const uint32_t*   command_lines;
     uint32_t          command_line_count;
+    const CmdPlace*   command_places;   // as many as command_lines
 };
 
 } // namespace masl

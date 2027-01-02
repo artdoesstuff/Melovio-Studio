@@ -32,7 +32,9 @@ constexpr const char* kOrnamentNames[9] = {
 };
 constexpr const char* kVocalFxNames[5] = {"none", "natural", "pop", "intimate", "hall"};
 constexpr const char* kSpeechKinds[5] = {"statement", "question", "flat", "trail", "emphatic"};
-constexpr const char* kSnapNames[4] = {"1/4", "1/8", "1/16", "Off"};
+using Hand = NoteHand<melovio::state::VocalNoteData>;
+constexpr double kMinZoom = 8.0, kMaxZoom = 1600.0;      // pixels per second
+constexpr int kLowest = 36, kHighest = 96;               // what Yune can sing
 constexpr const char* kGenNames[4] = {
     "Yune V1",
     "Yune V2",
@@ -101,21 +103,34 @@ melovio::state::Track* VocalEditorView::resolveActiveVocalTrack() {
     return nullptr;
 }
 
-void VocalEditorView::deleteSelectedNote() {
-    if (selected_note_id_ == 0u) return;
-    auto* tr = resolveActiveVocalTrack();
-    if (!tr) return;
-    auto before = tr->vocal;
-    auto after = tr->vocal;
-    const auto old_n = after.notes.size();
-    after.notes.erase(std::remove_if(after.notes.begin(), after.notes.end(),
-                                     [&](const auto& x) { return x.id == selected_note_id_; }),
-                      after.notes.end());
-    if (after.notes.size() != old_n) {
-        selected_note_id_ = 0u;
-        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-            project_, tr->id, std::move(before), std::move(after), "Delete Vocal Note"));
-    }
+void VocalEditorView::notesChanged(melovio::state::Track& t, std::vector<melovio::state::VocalNoteData> before, const char* what) {
+    auto was = t.vocal;
+    was.notes = std::move(before);
+    undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(project_, t.id, std::move(was), t.vocal, what));
+}
+
+void VocalEditorView::act(Act a) {
+    auto* t = resolveActiveVocalTrack();
+    if (!t) return;
+    auto before = t->vocal.notes;
+    const char* what = hand_.act(a, t->vocal.notes, project_, Grid(project_.bpm, project_.time_sig_num, project_.time_sig_den, snap_), studio_.playheadSec(), kLowest, kHighest);
+    if (!what) return;
+    notesChanged(*t, std::move(before), what);
+    if (a >= Act::Up && a <= Act::OctaveDown)
+        for (const auto& n : t->vocal.notes) if (n.id == hand_.main()) hear(*t, n);
+}
+
+void VocalEditorView::hear(const melovio::state::Track& t, melovio::state::VocalNoteData n) {
+    n.start_sec = 0.0;
+    n.duration_sec = std::clamp(n.duration_sec, 0.2, 0.6);
+    auto vocal = t.vocal;
+    vocal.notes = {std::move(n)};
+    vocal.phrase_pitch_curve.clear();
+    for (auto& lane : vocal.expr_lanes) lane.clear();
+    vocal.retune.enabled = false;
+    studio_.hear([vocal = std::move(vocal), bpm = project_.bpm, sr = static_cast<std::uint32_t>(std::max(8000, studio_.sampleRate()))] {
+        return melovio::engine::VocalRenderWorker::renderTrackSync(0u, vocal, bpm, sr).asset;
+    });
 }
 
 void VocalEditorView::assignExternalVoicebank(const std::string& path) {
@@ -241,9 +256,9 @@ void VocalEditorView::renderBulkLyricModal(melovio::state::Track& track,
             });
 
             std::size_t start_idx = 0u;
-            if (bulk_from_selected_ && selected_note_id_ != 0u) {
+            if (bulk_from_selected_ && hand_.count() != 0u) {
                 for (std::size_t k = 0u; k < order.size(); ++k) {
-                    if (after.notes[order[k]].id == selected_note_id_) {
+                    if (after.notes[order[k]].id == hand_.main()) {
                         start_idx = k;
                         break;
                     }
@@ -281,27 +296,13 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     const auto& tel = engine_.telemetry();
     const std::uint32_t sr = std::max<std::uint32_t>(1u, tel.sample_rate.load(std::memory_order_relaxed));
     const double bpm = std::clamp(tel.bpm.load(std::memory_order_relaxed), 20.0, 999.0);
-    const int sig_num = std::max(1, tel.time_sig_num.load(std::memory_order_relaxed));
-    const int sig_den = std::max(1, tel.time_sig_den.load(std::memory_order_relaxed));
-    const double beat_sec = (60.0 / bpm) * (4.0 / static_cast<double>(sig_den));
+    const Grid grid(project_.bpm, project_.time_sig_num, project_.time_sig_den, snap_);
+    const double beat_sec = grid.beat;
+    const int sig_num = grid.beats;
     const double playhead_sec =
         static_cast<double>(tel.playhead_samples.load(std::memory_order_relaxed)) / static_cast<double>(sr);
 
-    auto gridUnit = [&]() -> double {
-        if (snap_idx_ == 3) return 0.0;
-        const double div = (snap_idx_ == 0) ? 1.0 : (snap_idx_ == 1) ? 0.5 : 0.25;
-        return beat_sec * div;
-    };
-    auto snapFloor = [&](double s) -> double {
-        if (s < 0.0) s = 0.0;
-        const double g = gridUnit();
-        return (g > 1e-6) ? (std::floor(s / g) * g) : s;
-    };
-    auto snapSec = [&](double s) -> double {
-        if (s < 0.0) s = 0.0;
-        const double g = gridUnit();
-        return (g > 1e-6) ? std::max(0.0, std::round(s / g) * g) : s;
-    };
+    hand_.tidy(track.vocal.notes);
 
     // ---- Top Toolbar ----
     if (ImGui::BeginCombo("##VocalTrackSel", track.name.c_str(), ImGuiComboFlags_WidthFitPreview)) {
@@ -321,11 +322,15 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     if (ImGui::RadioButton("Pitch Eraser", tool_ == Tool::PitchEraser)) tool_ = Tool::PitchEraser;
 
     ImGui::SameLine(0.0f, 10.0f);
-    ImGui::SetNextItemWidth(66.0f);
-    ImGui::Combo("Snap", &snap_idx_, kSnapNames, 4);
+    snapCombo(snap_);
+    ImGui::SameLine();
+    if (zoomButtons(pixels_per_sec_, scroll_sec_, std::max(100.0, static_cast<double>(ImGui::GetWindowWidth()) - 90.0), kMinZoom, kMaxZoom)) fit_ = true;
+    flow("Hear notes    ");
+    ImGui::Checkbox("Hear notes", &studio_.hear_notes);
+    hint("Sings a note when you add it, click it or move it up or down");
 
     // Lyrics & MIDI Import Action Group
-    ImGui::SameLine(0.0f, 12.0f);
+    flow("Lyrics...", 12.0f);
     ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.46f, 0.22f, 0.40f, 1.0f));
     if (ImGui::Button("Lyrics...")) {
         open_bulk_lyric_modal_ = true;
@@ -333,13 +338,13 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     ImGui::PopStyleColor();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Assign an entire lyric file (.txt/.lrc) or pasted text across notes as Kana/Mora or Words");
 
-    ImGui::SameLine();
+    flow("Import .mid...");
     if (ImGui::Button("Import .mid...")) {
         actions.request_import_vocal_midi = true;
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Import a Standard MIDI File (.mid) melody directly into this Vocal Synth track");
 
-    ImGui::SameLine();
+    flow("From MIDI");
     if (ImGui::Button("From MIDI")) {
         ImGui::OpenPopup("##CopyFromMidiTrackPopup");
     }
@@ -373,7 +378,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         ImGui::EndPopup();
     }
 
-    ImGui::SameLine();
+    flow("Demo");
     if (ImGui::Button("Demo")) {
         auto before = track.vocal;
         auto after = track.vocal;
@@ -394,7 +399,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             project_, track.id, std::move(before), std::move(after), "Add Vocal Demo Phrase"));
     }
 
-    ImGui::SameLine(0.0f, 10.0f);
+    flow("Re-Synth V3 | 1000 notes", 10.0f);
     const bool busy = vocal_worker_.isTrackRendering(track.id);
     if (busy) {
         ImGui::TextColored(skin4(0.95f, 0.76f, 0.28f, 1.0f), "Synthesizing...");
@@ -412,7 +417,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     // ---- Selected Note Quick Editor Bar ----
     auto findSelNote = [&]() -> melovio::state::VocalNoteData* {
         for (auto& n : track.vocal.notes) {
-            if (n.id == selected_note_id_) return &n;
+            if (n.id == hand_.main()) return &n;
         }
         return nullptr;
     };
@@ -442,8 +447,8 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             sel_note = findSelNote();
         }
         ImGui::SameLine();
-        if (ImGui::SmallButton("Delete Note")) {
-            deleteSelectedNote();
+        if (ImGui::SmallButton("Delete")) {
+            act(Act::Delete);
             sel_note = nullptr;
         }
 
@@ -469,6 +474,19 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     constexpr float kKeyW = 58.0f;
     constexpr float kRulerH = 26.0f;
 
+    // Show all notes: the whole time, and their middle pitch in the middle.
+    const int rows = std::max(1, static_cast<int>((size.y - kRulerH) / row_height_));
+    if (fit_ && size.x > kKeyW) {
+        fit_ = false;
+        double end = 0.0;
+        int lo = 127, hi = 0;
+        for (const auto& n : track.vocal.notes) { end = std::max(end, n.start_sec + n.duration_sec); lo = std::min(lo, n.midi_note); hi = std::max(hi, n.midi_note); }
+        if (hi >= lo) {
+            showRange(pixels_per_sec_, scroll_sec_, static_cast<double>(size.x - kKeyW), 0.0, std::max(end, grid.beat * grid.beats * 2.0), kMinZoom, kMaxZoom);
+            top_midi_ = std::clamp((lo + hi + rows) / 2, std::min(kHighest, kLowest + rows), kHighest);
+        }
+    }
+
     if (tel.is_playing.load(std::memory_order_relaxed) && project_.follow_playhead) {
         const double vis_dur = std::max(0.5, static_cast<double>(size.x - kKeyW) / pixels_per_sec_);
         if (playhead_sec > scroll_sec_ + vis_dur * 0.85 || playhead_sec < scroll_sec_) {
@@ -479,13 +497,14 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     if (hovered && io.MouseWheel != 0.0f) {
         if (io.KeyCtrl) {
             const double f = (io.MouseWheel > 0.0f) ? 1.16 : (1.0 / 1.16);
-            pixels_per_sec_ = std::clamp(pixels_per_sec_ * f, 40.0, 1200.0);
+            const double left = static_cast<double>(mouse.x - origin.x - kKeyW), at = scroll_sec_ + left / pixels_per_sec_;
+            pixels_per_sec_ = std::clamp(pixels_per_sec_ * f, kMinZoom, kMaxZoom);
+            scroll_sec_ = std::max(0.0, at - left / pixels_per_sec_);
         } else if (io.KeyShift) {
             scroll_sec_ = std::max(0.0, scroll_sec_ - static_cast<double>(io.MouseWheel * 50.0) / pixels_per_sec_);
         } else {
             const int step = (io.MouseWheel > 0.0f) ? 2 : -2;
-            top_midi_ = std::clamp(top_midi_ + step, 60, 96);
-            bottom_midi_ = top_midi_ - 36;
+            top_midi_ = std::clamp(top_midi_ + step, std::min(kHighest, kLowest + rows), kHighest);
         }
     }
     if (hovered && io.MouseWheelH != 0.0f) {
@@ -494,6 +513,8 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     if (hovered && ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
         scroll_sec_ = std::max(0.0, scroll_sec_ - static_cast<double>(io.MouseDelta.x) / pixels_per_sec_);
     }
+
+    bottom_midi_ = std::max(0, top_midi_ - rows - 1);
 
     auto secToX = [&](double s) -> float {
         return origin.x + kKeyW + static_cast<float>((s - scroll_sec_) * pixels_per_sec_);
@@ -564,7 +585,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         dl->AddText(ImVec2(origin.x + 8.0f, origin.y + 5.0f), skin32(240, 148, 196, 240), hl.c_str());
     }
 
-    const int subdivs = (snap_idx_ == 2) ? 4 : (snap_idx_ == 1 || snap_idx_ == 3) ? 2 : 1;
+    const int subdivs = grid.parts();
     const float beat_px = static_cast<float>(beat_sec * pixels_per_sec_);
     const float subdiv_px = beat_px / static_cast<float>(subdivs);
 
@@ -599,7 +620,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             for (int s = 1; s < subdivs; ++s) {
                 const float sx = secToX(b_sec + beat_sec * (static_cast<double>(s) / static_cast<double>(subdivs)));
                 if (sx >= origin.x + kKeyW && sx <= origin.x + size.x) {
-                    const bool is_half = (subdivs == 4 && s == 2);
+                    const bool is_half = (s * 2 == subdivs);
                     dl->AddLine(ImVec2(sx, origin.y + kRulerH), ImVec2(sx, origin.y + size.y),
                                 is_half ? skin32(46, 52, 66, 255) : skin32(34, 38, 50, 255), 1.0f);
                 }
@@ -609,10 +630,22 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     dl->AddLine(ImVec2(origin.x, origin.y + kRulerH),
                 ImVec2(origin.x + size.x, origin.y + kRulerH), skin32(84, 92, 114, 255), 1.0f);
 
+    const bool on_loop = loop_.update(studio_, hovered, origin.x + kKeyW, origin.x + size.x, origin.y, kRulerH, grid, secToX, xToSec);
+
+    // The keys at the left sing
+    if (hovered && mouse.x < origin.x + kKeyW && hover_midi >= 0 && ImGui::IsMouseDown(ImGuiMouseButton_Left) && hover_midi != key_down_) {
+        key_down_ = hover_midi;
+        melovio::state::VocalNoteData n;
+        n.midi_note = std::clamp(hover_midi, kLowest, kHighest);
+        n.lyric = "ら";
+        hear(track, n);
+    }
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) key_down_ = -1;
+
     // Ruler scrub
-    if (hovered && mouse.x >= origin.x + kKeyW && mouse.y >= origin.y && mouse.y <= origin.y + kRulerH &&
+    if (hovered && !on_loop && hand_.drag() == Hand::Drag::None && mouse.x >= origin.x + kKeyW && mouse.y >= origin.y && mouse.y <= origin.y + kRulerH &&
         (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseDragging(ImGuiMouseButton_Left))) {
-        const double t = snapSec(xToSec(mouse.x));
+        const double t = grid.round(xToSec(mouse.x));
         engine_.seekSamples(static_cast<std::uint64_t>(std::llround(t * static_cast<double>(sr))));
     }
 
@@ -636,7 +669,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             mouse.x >= x0 && mouse.x <= x1 && mouse.y >= y0 && mouse.y <= y1;
         const bool on_resize_edge = is_mouse_over && (mouse.x >= resize_x0);
 
-        const bool sel = (n.id == selected_note_id_);
+        const bool sel = hand_.has(n.id);
         const ImU32 fill = sel ? skin32(228, 92, 150, 240)
                          : is_mouse_over ? skin32(204, 84, 138, 232)
                                          : skin32(178, 70, 122, 220);
@@ -653,7 +686,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
                     sel ? skin32(255, 244, 250, 255) : skin32(235, 130, 178, 200), 4.0f, 0,
                     sel ? 1.8f : 1.0f);
 
-        const bool show_handle = on_resize_edge || (note_drag_ == NoteDrag::Resize && drag_note_id_ == n.id);
+        const bool show_handle = on_resize_edge || (hand_.drag() == Hand::Drag::Resize && sel);
         if (show_handle) {
             dl->AddRectFilled(ImVec2(std::max(x0, x1 - 4.0f), y0 + 1.0f),
                               ImVec2(x1, y1 - 1.0f), skin32(255, 244, 250, 245), 2.0f);
@@ -667,22 +700,15 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
 
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 hit_note = true;
-                selected_note_id_ = n.id;
+                hand_.only(n.id);
                 std::strncpy(lyric_buf_, n.lyric.c_str(), sizeof(lyric_buf_) - 1u);
                 lyric_buf_[sizeof(lyric_buf_) - 1u] = '\0';
                 lyric_edit_note_id_ = n.id;
                 open_inline_lyric_popup_ = true;
             } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 hit_note = true;
-                selected_note_id_ = n.id;
-                drag_before_ = track.vocal;
-                drag_note_id_ = n.id;
-                drag_start_sec_ = xToSec(mouse.x);
-                drag_orig_note_start_ = n.start_sec;
-                drag_orig_note_dur_ = n.duration_sec;
-                drag_orig_midi_ = n.midi_note;
-                drag_start_mouse_y_ = mouse.y;
-                note_drag_ = on_resize_edge ? NoteDrag::Resize : NoteDrag::Move;
+                if (!hand_.has(n.id)) hear(track, n);
+                hand_.grab(track.vocal.notes, n, on_resize_edge, xToSec(mouse.x), yToMidi(mouse.y), io.KeyCtrl || io.KeyShift);
             } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
                 hit_note = true;
                 note_to_delete = n.id;
@@ -690,21 +716,15 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         }
     }
 
-    if (note_drag_ == NoteDrag::Resize || (note_drag_ == NoteDrag::None && hovered_resize_edge)) {
+    if (hand_.drag() == Hand::Drag::Resize || (hand_.drag() == Hand::Drag::None && hovered_resize_edge)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    } else if (note_drag_ == NoteDrag::Move || (note_drag_ == NoteDrag::None && hovered_note_body)) {
+    } else if (hand_.drag() == Hand::Drag::Move || (hand_.drag() == Hand::Drag::None && hovered_note_body)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
     if (note_to_delete != 0u) {
-        auto before = track.vocal;
-        auto after = track.vocal;
-        after.notes.erase(std::remove_if(after.notes.begin(), after.notes.end(),
-                                         [&](const auto& x) { return x.id == note_to_delete; }),
-                          after.notes.end());
-        if (selected_note_id_ == note_to_delete) selected_note_id_ = 0u;
-        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-            project_, track.id, std::move(before), std::move(after), "Delete Vocal Note"));
+        if (!hand_.has(note_to_delete)) hand_.only(note_to_delete);
+        act(Act::Delete);
     }
 
     // Phrase pitch curve overlay
@@ -725,22 +745,22 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
 
     dl->PopClipRect(); // end grid notes & pitch curve clip rect
 
-    // Click empty area to add a vocal note
-    if (in_grid && tool_ == Tool::SelectDraw && !hit_note &&
-        ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        auto before = track.vocal;
-        auto after = track.vocal;
-        melovio::state::VocalNoteData nn;
-        nn.id = project_.allocateId();
-        nn.start_sec = snapFloor(xToSec(mouse.x));
-        const double g = gridUnit();
-        nn.duration_sec = (g > 0.05) ? g : (beat_sec * 0.5);
-        nn.midi_note = yToMidi(mouse.y);
-        nn.lyric = "ら";
-        selected_note_id_ = nn.id;
-        after.notes.push_back(std::move(nn));
-        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-            project_, track.id, std::move(before), std::move(after), "Draw Vocal Note"));
+    // An empty place: a click adds a note, and with Shift or Ctrl a box selects notes
+    if (in_grid && tool_ == Tool::SelectDraw && !hit_note && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (io.KeyShift || io.KeyCtrl) {
+            hand_.box(xToSec(mouse.x), yToMidi(mouse.y), true);
+        } else {
+            auto before = track.vocal.notes;
+            melovio::state::VocalNoteData nn;
+            nn.id = project_.allocateId();
+            nn.start_sec = grid.floor(xToSec(mouse.x));
+            nn.duration_sec = (grid.unit > 0.05) ? grid.unit : (beat_sec * 0.5);
+            nn.midi_note = std::clamp(yToMidi(mouse.y), kLowest, kHighest);
+            nn.lyric = "ら";
+            hand_.grabNew(std::move(before), nn, xToSec(mouse.x), nn.midi_note);
+            hear(track, nn);
+            track.vocal.notes.push_back(std::move(nn));
+        }
     }
 
     // Pitch Pencil / Eraser interaction
@@ -770,39 +790,14 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     }
     finishDrawing(track, "Draw Pitch");
 
-    // Handle active note drag
-    if (note_drag_ != NoteDrag::None) {
+    // Dragging
+    if (hand_.drag() != Hand::Drag::None) {
         if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            for (auto& n : track.vocal.notes) {
-                if (n.id == drag_note_id_) {
-                    const double dt = xToSec(mouse.x) - drag_start_sec_;
-                    if (note_drag_ == NoteDrag::Move) {
-                        n.start_sec = snapSec(drag_orig_note_start_ + dt);
-                        const int dm = static_cast<int>(std::round((drag_start_mouse_y_ - mouse.y) / row_height_));
-                        n.midi_note = std::clamp(drag_orig_midi_ + dm, 36, 96);
-                    } else {
-                        n.duration_sec = std::max(0.05, snapSec(drag_orig_note_start_ + drag_orig_note_dur_ + dt) - n.start_sec);
-                    }
-                    break;
-                }
-            }
-        } else {
-            bool changed = false;
-            for (const auto& n : track.vocal.notes) {
-                if (n.id == drag_note_id_) {
-                    changed = (std::fabs(n.start_sec - drag_orig_note_start_) > 1e-6) ||
-                              (std::fabs(n.duration_sec - drag_orig_note_dur_) > 1e-6) ||
-                              (n.midi_note != drag_orig_midi_);
-                    break;
-                }
-            }
-            if (changed) {
-                auto after = track.vocal;
-                undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-                    project_, track.id, drag_before_, std::move(after),
-                    (note_drag_ == NoteDrag::Move) ? "Move Vocal Note" : "Resize Vocal Note"));
-            }
-            note_drag_ = NoteDrag::None;
+            if (hand_.follow(track.vocal.notes, xToSec(mouse.x), yToMidi(mouse.y), grid, kLowest, kHighest))
+                for (const auto& n : track.vocal.notes) if (n.id == hand_.grabbed()) hear(track, n);
+            if (hand_.drag() == Hand::Drag::Box) hand_.drawBox(secToX(hand_.boxSec()), mouse.x, midiToY(hand_.boxMidi()) + row_height_ * 0.5f, mouse.y);
+        } else if (const char* what = hand_.letGo(track.vocal.notes)) {
+            notesChanged(track, hand_.before(), what);
         }
     }
 
@@ -833,7 +828,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             auto before = track.vocal;
             auto after = track.vocal;
             for (auto& n : after.notes) {
-                if (n.id == selected_note_id_) n.lyric = lyric_buf_;
+                if (n.id == hand_.main()) n.lyric = lyric_buf_;
             }
             undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
                 project_, track.id, std::move(before), std::move(after), "Edit Lyric"));
@@ -932,13 +927,14 @@ void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
 
 // ---------------------------------------------------------------- The inspector
 
-template <typename T, typename Draw>
-void VocalEditorView::knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw) {
+template <typename T, typename Draw, typename Also>
+void VocalEditorView::knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw, Also&& also) {
     T now = value;
     const bool changed = draw(now);
     if (ImGui::IsItemActivated()) held_ = t.vocal;
     if (changed) {
         value = now;
+        also(now);
         ++t.vocal.content_version;
         project_.markDirty();
     }
@@ -1183,7 +1179,7 @@ void VocalEditorView::styleFields(melovio::state::Track& t, std::vector<std::pai
     const auto edit = [&](const char* what, auto&& change) {
         studio_.editVocal(t, what, [&](VocalData& d) {
             if (!of_note) { change(d.style); return; }
-            for (auto& n : d.notes) if (n.id == selected_note_id_) change(n.style);
+            for (auto& n : d.notes) if (hand_.has(n.id)) change(n.style);
         });
     };
     if (remove >= 0) { edit("Remove Style Setting", [&](auto& f) { f.erase(f.begin() + remove); }); return; }
@@ -1198,7 +1194,7 @@ void VocalEditorView::styleFields(melovio::state::Track& t, std::vector<std::pai
 }
 
 void VocalEditorView::noteSettings(melovio::state::Track& t) {
-    const auto at = std::find_if(t.vocal.notes.begin(), t.vocal.notes.end(), [&](const auto& n) { return n.id == selected_note_id_; });
+    const auto at = std::find_if(t.vocal.notes.begin(), t.vocal.notes.end(), [&](const auto& n) { return n.id == hand_.main(); });
     if (at == t.vocal.notes.end()) {
         ImGui::TextDisabled("Click a note to change how it is sung.");
         return;
@@ -1207,14 +1203,19 @@ void VocalEditorView::noteSettings(melovio::state::Track& t) {
     auto& n = *at;
     const bool v3 = t.vocal.vocal_generation == 3;
     const auto edit = [&](const char* what, auto&& change) {
-        studio_.editVocal(t, what, [&](VocalData& d) { for (auto& x : d.notes) if (x.id == selected_note_id_) change(x); });
+        studio_.editVocal(t, what, [&](VocalData& d) { for (auto& x : d.notes) if (hand_.has(x.id)) change(x); });
     };
-    slider(t, "Velocity", n.velocity, 0.05f, 1.0f);
+    using Note = melovio::state::VocalNoteData;
+    if (hand_.count() > 1u) ImGui::TextDisabled("Changes go to all %zu selected notes.", hand_.count());
+    const auto num = [&](const char* label, float Note::*field, float lo = 0.0f, float hi = 1.0f, const char* format = "%.2f") {
+        knob(t, label, n.*field, [&](float& v) { return melovio::ui::sliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); },
+             [&](float v) { for (auto& x : t.vocal.notes) if (hand_.has(x.id)) x.*field = v; });
+    };
+    num("Velocity", &Note::velocity, 0.05f, 1.0f);
 
     /// For values where less than 0 means "as the voice does".
-    using Note = melovio::state::VocalNoteData;
     const auto orVoice = [&](const char* label, float Note::*field, float usual, float lo, float hi, const char* format) {
-        float& value = n.*field;
+        const float value = n.*field;
         ImGui::PushID(label);
         bool own = value >= 0.0f;
         if (ImGui::Checkbox("##own", &own)) edit(label, [&](Note& x) { x.*field = own ? usual : -1.0f; });
@@ -1222,7 +1223,7 @@ void VocalEditorView::noteSettings(melovio::state::Track& t) {
         ImGui::BeginDisabled(value < 0.0f);
         ImGui::SetNextItemWidth(ImGui::CalcItemWidth() - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
         if (value < 0.0f) { float shown = 0.0f; melovio::ui::sliderFloat(label, &shown, 0.0f, 1.0f, "As the voice does"); }
-        else slider(t, label, value, lo, hi, format);
+        else num(label, field, lo, hi, format);
         ImGui::EndDisabled();
         ImGui::PopID();
     };
@@ -1237,7 +1238,7 @@ void VocalEditorView::noteSettings(melovio::state::Track& t) {
     int ornament = 0;
     for (int i = 1; i < 9; ++i) if (n.ornament == kOrnamentNames[i]) ornament = i;
     if (ImGui::Combo("Ornament", &ornament, kOrnamentNames, 9)) edit("Change Ornament", [&](auto& x) { x.ornament = ornament ? kOrnamentNames[ornament] : ""; });
-    if (ornament) slider(t, "Ornament depth", n.ornament_depth, 0.0f, 2.0f);
+    if (ornament) num("Ornament depth", &Note::ornament_depth, 0.0f, 2.0f);
 
     if (v3) {
         static constexpr std::array<const char*, 7> kPhrasing = {"", "shakuri", "breathy_onset", "glottal_catch", "fall_off", "emotional_peak", "whisper_tail"};
@@ -1245,7 +1246,7 @@ void VocalEditorView::noteSettings(melovio::state::Track& t) {
         int phrasing = 0;
         for (int i = 0; i < 7; ++i) if (n.phrasing_preset == kPhrasing[static_cast<std::size_t>(i)]) phrasing = i;
         if (combo("Phrasing", phrasing, kPhrasingNames)) edit("Change Note Phrasing", [&](auto& x) { x.phrasing_preset = kPhrasing[static_cast<std::size_t>(phrasing)]; });
-        if (phrasing) slider(t, "Phrasing amount", n.phrasing_amount);
+        if (phrasing) num("Phrasing amount", &Note::phrasing_amount);
 
         static constexpr std::array<const char*, 8> kPlayed = {"Sustain", "Legato", "Staccato", "Marcato", "Accent", "Soft", "Hard", "Whisper"};
         static constexpr std::array<int, 8> kPlayedValue = {0, 1, 2, 3, 4, 5, 6, 20};
@@ -1255,7 +1256,7 @@ void VocalEditorView::noteSettings(melovio::state::Track& t) {
 
         std::string persona = n.persona;
         if (searchCombo("Persona", persona, personas(t.vocal), "The track's")) edit("Change Note Persona", [&](auto& x) { x.persona = persona; });
-        if (!persona.empty()) slider(t, "Persona amount", n.persona_amount);
+        if (!persona.empty()) num("Persona amount", &Note::persona_amount);
     }
     if (t.vocal.vocal_generation >= 2) {
         bool speech = n.speech_mode;

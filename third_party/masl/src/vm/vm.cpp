@@ -1,5 +1,6 @@
 #include "vm.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -274,6 +275,80 @@ inline float pack_dash_f32(float dash_len, float gap_len, float dash_offset) noe
     return u32_to_f32_bits(packed);
 }
 
+/// The box of a DrawCmd in its own coordinates: x0, y0, x1, y1.
+inline std::array<float, 4> own_box(const DrawCmd& c) noexcept {
+    const float* g = c.geom;
+    switch (static_cast<PrimType>(c.type)) {
+        case PrimType::Circle: return {g[0] - g[2], g[1] - g[2], g[0] + g[2], g[1] + g[2]};
+        case PrimType::Line:   return {std::min(g[0], g[2]), std::min(g[1], g[3]), std::max(g[0], g[2]), std::max(g[1], g[3])};
+        case PrimType::Path:   return {g[0], g[1], g[2], g[3]};
+        default:               return {g[0], g[1], g[0] + g[2], g[1] + g[3]};
+    }
+}
+
+/// Turns and sizes what one drawing call made, around its middle. `page` is the transform that it was drawn under.
+void place_element(DrawCmd* first, DrawCmd* last, const Mat2D& page, float turn, float size) noexcept {
+    const float* m   = page.m;
+    const float  det = m[0] * m[3] - m[1] * m[2];
+    if (first >= last || std::fabs(det) < 1e-12f) return;
+    Mat2D back{{m[3] / det, -m[1] / det, -m[2] / det, m[0] / det, 0.0f, 0.0f}};
+    back.m[4] = -(back.m[0] * m[4] + back.m[2] * m[5]);
+    back.m[5] = -(back.m[1] * m[4] + back.m[3] * m[5]);
+
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+    for (const DrawCmd* c = first; c != last; ++c) {
+        Mat2D own;
+        std::memcpy(own.m, c->xform, sizeof(own.m));
+        own = Mat2D::mul(back, own);
+        const auto box = own_box(*c);
+        for (int i = 0; i < 4; ++i) {
+            const float x = box[(i & 1) ? 2 : 0], y = box[(i & 2) ? 3 : 1];
+            const float at[2] = {own.m[0] * x + own.m[2] * y + own.m[4], own.m[1] * x + own.m[3] * y + own.m[5]};
+            for (int k = 0; k < 2; ++k) { lo[k] = std::min(lo[k], at[k]); hi[k] = std::max(hi[k], at[k]); }
+        }
+    }
+    const float mx = (lo[0] + hi[0]) * 0.5f, my = (lo[1] + hi[1]) * 0.5f;
+    const float c = std::cos(turn) * size, s = std::sin(turn) * size;
+    const Mat2D around{{c, s, -s, c, mx - c * mx + s * my, my - s * mx - c * my}};
+    const Mat2D whole = Mat2D::mul(Mat2D::mul(page, around), back);
+    for (DrawCmd* d = first; d != last; ++d) {
+        Mat2D own;
+        std::memcpy(own.m, d->xform, sizeof(own.m));
+        own = Mat2D::mul(whole, own);
+        std::memcpy(d->xform, own.m, sizeof(own.m));
+    }
+}
+
+/// Makes what one drawing call made more transparent, with the colors that it keeps in the aux buffer.
+void fade_element(DrawCmd* first, DrawCmd* last, AuxVec4* auxs, uint32_t aux_first, uint32_t aux_last, float opacity) noexcept {
+    const auto fade = [opacity](uint32_t col) noexcept {
+        return (col & 0x00FFFFFFu) | (static_cast<uint32_t>(std::lround(float(col >> 24) * opacity)) << 24);
+    };
+    const auto mine = [&](uint32_t i) noexcept { return i >= aux_first && i < aux_last; };
+    uint32_t shadow_done = 0, grad_done = 0; // the letters of a text share these
+    for (DrawCmd* c = first; c != last; ++c) {
+        const auto type = static_cast<PrimType>(c->type);
+        if (type == PrimType::ShaderRect) continue;
+        c->fill_color   = fade(c->fill_color);
+        c->stroke_color = fade(c->stroke_color);
+        if (const uint32_t sh = c->flags >> 16u; sh > 0u && sh != shadow_done && mine(sh - 1u)) {
+            auxs[sh - 1u].w = u32_to_f32_bits(fade(f32_to_u32_bits(auxs[sh - 1u].w)));
+            shadow_done = sh;
+        }
+        if ((c->flags & PRIM_GRADIENT_MULTI) != 0u) {
+            const uint32_t from = c->asset_id & 0xFFFFu, count = c->asset_id >> 16u;
+            for (uint32_t i = from; i < from + count; ++i) {
+                if (mine(i)) auxs[i].y = u32_to_f32_bits(fade(f32_to_u32_bits(auxs[i].y)));
+            }
+        } else if (type == PrimType::Glyph && (c->flags & PRIM_GRADIENT_V) != 0u && c->asset_id > 0u && c->asset_id != grad_done &&
+                   mine(c->asset_id - 1u)) {
+            auxs[c->asset_id - 1u].w *= opacity;
+            grad_done = c->asset_id;
+        }
+    }
+}
+
+
 struct CallFrame {
     uint32_t return_ip;
     uint32_t local_base;
@@ -364,7 +439,8 @@ bool eval_shot_slice(const CompiledProgram& prog,
                      ShotSlice& out_slice,
                      const std::string*& out_caption,
                      std::string& out_error,
-                     uint32_t* cmd_lines = nullptr) {
+                     uint32_t* cmd_lines = nullptr,
+                     CmdPlace* cmd_places = nullptr) {
     std::memset(&out_slice, 0, sizeof(ShotSlice));
     out_slice.camera.zoom = 1.0f;
     Mat2D id = Mat2D::identity();
@@ -483,6 +559,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
     };
 
     uint32_t cur_source_line = 0;
+    uint32_t elem_cmds = 0, elem_aux = 0; // where the element being drawn starts
     while (ip < code_size) {
         if (--fuel == 0) {
             out_error = "VM instruction budget exceeded (infinite loop guard)";
@@ -2063,6 +2140,19 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::SET_SOURCE_LINE: {
                 cur_source_line = static_cast<uint32_t>(read_u16());
+                elem_cmds = cmd_count;
+                elem_aux  = aux_count;
+                break;
+            }
+
+            case OpCode::PLACE_ELEMENT: {
+                const float opacity = std::clamp(pop(), 0.0f, 1.0f);
+                const float size    = pop();
+                const float turn    = pop() * (PI / 180.0f);
+                const uint32_t end  = std::min(cmd_count, max_cmds);
+                if (turn != 0.0f || size != 1.0f) place_element(cmds + elem_cmds, cmds + end, xform_stack[xsp], turn, size);
+                for (uint32_t k = elem_cmds; cmd_places && k < end; ++k) cmd_places[k] = {turn, size};
+                if (opacity < 1.0f) fade_element(cmds + elem_cmds, cmds + end, auxs, elem_aux, aux_count, opacity);
                 break;
             }
 
@@ -2448,23 +2538,26 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
         MAX_AUX, static_cast<uint32_t>((usable / 16u) / sizeof(AuxVec4)));
     const size_t rem_after_aux = usable - size_t(dyn_max_aux) * sizeof(AuxVec4);
     const uint32_t dyn_max_cmds = std::min<uint32_t>(
-        MAX_CMDS, static_cast<uint32_t>((rem_after_aux * 5u) / (8u * (sizeof(DrawCmd) + sizeof(uint32_t)))));
+        MAX_CMDS, static_cast<uint32_t>((rem_after_aux * 5u) / (8u * (sizeof(DrawCmd) + sizeof(uint32_t) + sizeof(CmdPlace)))));
     const uint32_t dyn_max_segs = std::min<uint32_t>(
         MAX_SEGS, static_cast<uint32_t>((rem_after_aux * 3u) / (8u * sizeof(PathSeg))));
 
     AuxVec4*  auxs      = dyn_max_aux  ? arena.alloc<AuxVec4>(dyn_max_aux) : nullptr;
     DrawCmd*  cmds      = dyn_max_cmds ? arena.alloc<DrawCmd>(dyn_max_cmds) : nullptr;
     uint32_t* cmd_lines = dyn_max_cmds ? arena.alloc<uint32_t>(dyn_max_cmds) : nullptr;
+    CmdPlace* cmd_places = dyn_max_cmds ? arena.alloc<CmdPlace>(dyn_max_cmds) : nullptr;
     PathSeg*  segs      = dyn_max_segs ? arena.alloc<PathSeg>(dyn_max_segs) : nullptr;
 
-    if (!cmds || !cmd_lines || !segs || !auxs) {
+    if (!cmds || !cmd_lines || !cmd_places || !segs || !auxs) {
         out_error = "FrameArena capacity exceeded";
         return false;
     }
     std::memset(cmd_lines, 0, size_t(dyn_max_cmds) * sizeof(uint32_t));
+    std::fill_n(cmd_places, dyn_max_cmds, CmdPlace{0.0f, 1.0f});
 
     out_packet.commands          = cmds;
     out_packet.command_lines     = cmd_lines;
+    out_packet.command_places    = cmd_places;
     out_packet.path_segments     = segs;
     out_packet.aux_vec4          = auxs;
     out_packet.layers            = layers;
@@ -2505,7 +2598,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                          layers, layer_count, MAX_LAYERS,
                          posts, post_count, MAX_POST,
                          out_packet.shots[0], active_cap_str, out_error,
-                         cmd_lines)) {
+                         cmd_lines, cmd_places)) {
         return false;
     }
 
@@ -2531,7 +2624,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
                                  layers, layer_count, MAX_LAYERS,
                                  posts, post_count, MAX_POST,
                                  out_packet.shots[1], cap_b, out_error,
-                                 cmd_lines)) {
+                                 cmd_lines, cmd_places)) {
                 return false;
             }
 

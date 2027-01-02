@@ -398,7 +398,13 @@ NodeGraphActions NodeGraphView::renderCanvas() {
     const ImVec2 csize(std::max(120.0f, avail.x), std::max(120.0f, avail.y));
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     canvas_size_ = csize;
-    if (fit_) { showAll(csize); fit_ = false; }
+    // The screen gets its size over the first frames, and a graph that is shown then would stay small and half outside.
+    if (fit_) {
+        showAll(csize);
+        settled_ = csize.x == fitted_size_.x && csize.y == fitted_size_.y ? settled_ + 1 : 0;
+        fitted_size_ = csize;
+        if (settled_ > 3 || ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::GetIO().MouseWheel != 0.0f) { fit_ = false; settled_ = 0; }
+    }
     const ImVec2 cend(origin.x + csize.x, origin.y + csize.y);
 
     ImGui::InvisibleButton("##NgCanvasArea", csize,

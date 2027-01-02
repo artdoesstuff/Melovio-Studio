@@ -30,7 +30,7 @@ pattern beat {
 
 section verse bars=4 {
     track keys : ElectricPiano gain=0.7 fx=reverb(decay=2,mix=0.25) {
-        Cmaj7/1 | Am7/1 | Fmaj7/1 | G7/1
+        Cmaj7/1 | Am7/1 | Fmaj7/1 | Gdom7/1
     }
     track bass : ElectricBassFinger gain=0.8 {
         C2/2 G2/2 | A1/2 E2/2 | F1/2 C2/2 | G1/2 D2/2

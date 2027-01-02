@@ -8,6 +8,7 @@
 #include "ir/masl_ir.hpp"
 #include "vm/vm.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -28,6 +29,7 @@ struct masl_engine {
     masl::AudioOverride                          audio_override;
     std::string                                  loaded_font_path;
     bool                                         hud_active = false;
+    masl::OpenFiles                              open_files;
     size_t                                       sdf3d_p0_pool_base = SIZE_MAX;
 
     explicit masl_engine(size_t arena_bytes)
@@ -110,6 +112,10 @@ bool masl_compile_with_path(masl_engine_t* engine,
                             const char* file_path) {
     if (!engine || !source) return false;
     engine->last_error.clear();
+    struct Scope {
+        explicit Scope(const masl::OpenFiles& files) { masl::set_open_files(&files); }
+        ~Scope() { masl::set_open_files(nullptr); }
+    } const open_files(engine->open_files);
     if (!masl::compile_masl(std::string_view(source, length),
                             engine->program,
                             engine->last_error,
@@ -182,6 +188,14 @@ uint32_t masl_get_asset_count(const masl_engine_t* engine) {
 uint32_t masl_get_asset_slot(const masl_engine_t* engine, uint32_t index) {
     if (!engine || index >= engine->program.assets.size()) return 0;
     return engine->program.assets[index].slot_id;
+}
+
+bool masl_get_asset_size(const masl_engine_t* engine, uint32_t index, uint32_t* out_width, uint32_t* out_height) {
+    if (!engine || index >= engine->program.assets.size()) return false;
+    const masl::AssetDef& a = engine->program.assets[index];
+    if (out_width) *out_width = a.width;
+    if (out_height) *out_height = a.height;
+    return a.width > 0u && a.height > 0u;
 }
 
 const char* masl_get_asset_path(const masl_engine_t* engine, uint32_t index) {
@@ -644,6 +658,48 @@ bool masl_get_draw_cmd_bounds(const masl_engine_t* engine,
     return true;
 }
 
+void masl_set_open_files(masl_engine_t* engine, const char* const* names, const char* const* sources, uint32_t count) {
+    if (!engine) return;
+    engine->open_files.clear();
+    for (uint32_t i = 0; names && sources && i < count; ++i)
+        if (names[i] && sources[i]) engine->open_files[std::filesystem::path(names[i]).lexically_normal().generic_string()] = sources[i];
+}
+
+bool masl_get_draw_cmd_transform(const masl_engine_t* engine, uint32_t index, float out_xform[6]) {
+    if (!engine || !engine->packet.commands || index >= engine->packet.command_count || !out_xform) return false;
+    for (int i = 0; i < 6; ++i) out_xform[i] = engine->packet.commands[index].xform[i];
+    return true;
+}
+
+bool masl_get_draw_cmd_geometry(const masl_engine_t* engine, uint32_t index, float out_geom[4]) {
+    if (!engine || !engine->packet.commands || index >= engine->packet.command_count || !out_geom) return false;
+    for (int i = 0; i < 4; ++i) out_geom[i] = engine->packet.commands[index].geom[i];
+    return true;
+}
+
+bool masl_get_draw_cmd_page(const masl_engine_t* engine, uint32_t index, float out_xform[6]) {
+    if (!masl_get_draw_cmd_transform(engine, index, out_xform)) return false;
+    const masl::FramePacket& pkt = engine->packet;
+    if (!pkt.command_places || index >= pkt.command_line_count) return true;
+    const masl::CmdPlace at = pkt.command_places[index];
+    if ((at.turn == 0.0f && at.size == 1.0f) || at.size == 0.0f) return true;
+    // The same without the turn and the size. The middle stays where it is.
+    const masl::DrawCmd& c = pkt.commands[index];
+    const auto type = static_cast<masl::PrimType>(c.type);
+    float x = c.geom[0] + c.geom[2] * 0.5f, y = c.geom[1] + c.geom[3] * 0.5f;
+    if (type == masl::PrimType::Circle) { x = c.geom[0]; y = c.geom[1]; }
+    else if (type == masl::PrimType::Line || type == masl::PrimType::Path) { x = (c.geom[0] + c.geom[2]) * 0.5f; y = (c.geom[1] + c.geom[3]) * 0.5f; }
+    const float cs = std::cos(at.turn) / at.size, sn = std::sin(at.turn) / at.size;
+    const float* m = c.xform;
+    out_xform[0] = m[0] * cs - m[2] * sn;
+    out_xform[1] = m[1] * cs - m[3] * sn;
+    out_xform[2] = m[0] * sn + m[2] * cs;
+    out_xform[3] = m[1] * sn + m[3] * cs;
+    out_xform[4] = m[0] * x + m[2] * y + m[4] - out_xform[0] * x - out_xform[2] * y;
+    out_xform[5] = m[1] * x + m[3] * y + m[5] - out_xform[1] * x - out_xform[3] * y;
+    return true;
+}
+
 bool masl_compile_sdf3d_to_glsl(masl_engine_t* engine,
                                 const char* source,
                                 size_t length,
@@ -793,7 +849,16 @@ void masl_set_sdf3d_preview_camera(masl_engine_t* engine,
     }
     pool[base + 7u] = std::clamp(fov_deg, 15.0f, 120.0f);
     pool[base + 8u] = show_grid ? 1.0f : 0.0f;
-    pool[base + 9u] = static_cast<float>(std::clamp(shading_mode, 0, 2));
+    pool[base + 9u] = static_cast<float>(std::clamp(shading_mode, 0, 3));
+}
+
+void masl_set_sdf3d_preview_selection(masl_engine_t* engine, int place, const float rgb[3]) {
+    if (!engine || engine->sdf3d_p0_pool_base == SIZE_MAX) return;
+    const size_t base = engine->sdf3d_p0_pool_base;
+    auto& pool = engine->program.f32_pool;
+    if (base + 15u > pool.size()) return;
+    pool[base + 10u] = static_cast<float>(std::max(place + 1, 0));
+    for (size_t c = 0; rgb && c < 3u; ++c) pool[base + 12u + c] = rgb[c];
 }
 
 void masl_set_sdf3d_preview_size(masl_engine_t* engine, uint32_t width, uint32_t height) {

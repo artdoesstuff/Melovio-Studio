@@ -1,6 +1,7 @@
 #include "app/DiscordPresence.hpp"
 #include "app/Dockspace.hpp"
 #include "app/FileDialogs.hpp"
+#include "app/Recovery.hpp"
 #include "app/Settings.hpp"
 #include "app/Studio.hpp"
 #include "app/Theme.hpp"
@@ -28,6 +29,7 @@
 #include "ui/MidiEditorView.hpp"
 #include "ui/MixerView.hpp"
 #include "ui/ScoreView.hpp"
+#include "ui/DslDocs.hpp"
 #include "ui/ShellWindows.hpp"
 #include "ui/SoundViews.hpp"
 #include "ui/SpectralEditorView.hpp"
@@ -233,7 +235,8 @@ int main(int argc, char* argv[]) {
     auto last_save = std::chrono::steady_clock::now();
     bool running = true;
 
-    const auto unsaved = [&] { return project.revision() != saved_revision || masl_view.hasUnsavedWork(); };
+    melovio::app::Recovery recovery(pref_dir.empty() ? std::filesystem::path{} : pref_dir / "recovery");
+    const auto unsaved = [&] { return project.revision() != saved_revision || masl_view.hasUnsavedWork() || sound_views.hasUnsavedPart(); };
 
     const auto startProject = [&](const std::function<void()>& tracks) {
         engine.stop();
@@ -264,7 +267,7 @@ int main(int argc, char* argv[]) {
         });
     };
 
-    const auto openProject = [&](const std::string& path) {
+    const auto openProject = [&](const std::string& path, bool recovered = false) {
         std::string err;
         bool converted = false;
         if (!melovio::state::loadProjectMvp(project, path, static_cast<std::uint32_t>(studio.sampleRate()), &err, &converted)) {
@@ -278,7 +281,12 @@ int main(int argc, char* argv[]) {
         saved_revision = project.revision();
         last_save = std::chrono::steady_clock::now();
         // A file of Wauvio or of an older Studio is left as it is: saving asks for a name.
-        project_path = converted ? std::string() : path;
+        project_path = converted || recovered ? std::string() : path;
+        if (recovered) {
+            saved_revision = 0u;
+            studio.say("Your song is back. Save it to give it a file.");
+            return;
+        }
         settings.opened(path);
         studio.say("Opened " + fileName(path) + (converted ? ". Saving makes a new file, so the old one stays as it is." : ""));
     };
@@ -312,7 +320,7 @@ int main(int argc, char* argv[]) {
             if (project.revision() != saved_revision) saveProject(false, then);
             else if (then) then();
         };
-        masl_view.saveAllThen(rest);
+        masl_view.saveAllThen([&, rest] { sound_views.savePartThen(rest); });
     };
 
     // Anything that would lose unsaved work asks first.
@@ -381,6 +389,9 @@ int main(int argc, char* argv[]) {
         } else if (ext == ".masl" || ext == ".mssl" || ext == ".msobj" || ext == ".msscene") {
             masl_view.openScriptFromFile(path, ext == ".masl");
             dockspace.go(Tab::Animate);
+        } else if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga") {
+            dockspace.go(Tab::Animate);
+            masl_view.openPicture(path);
         } else if (ext == ".mtheme" || ext == ".mstyle") {
             themes.openFile(std::filesystem::path(std::u8string(path.begin(), path.end())));
         } else if (ext == ".msvsm") {
@@ -398,6 +409,9 @@ int main(int argc, char* argv[]) {
             sound_views.openInstrument(path);
         } else if (ext == ".wsfx") {
             sound_views.openSound(path);
+            dockspace.go(Tab::Sound);
+        } else if (ext == ".wscene") {
+            sound_views.openPart(path);
             dockspace.go(Tab::Sound);
         } else if (tab == Tab::Write) {
             hum_view.openRecording(path);
@@ -461,10 +475,18 @@ int main(int argc, char* argv[]) {
             case Command::Quit: ifSaved([&] { running = false; }); break;
             case Command::Palette: shell.openPalette(); break;
             case Command::Welcome: shell.openWelcome(); break;
+            case Command::Manual: melovio::ui::openManual(); break;
             case Command::Shortcuts: shell.openShortcuts(); break;
             case Command::Preferences: shell.openPreferences(); break;
             case Command::About: about = true; break;
         }
+    };
+
+    using melovio::ui::Act;
+    const auto edit = [&](Act a) {
+        if (dockspace.tab() == Tab::Arrange) timeline_view.act(a);
+        else if (dockspace.tab() == Tab::Notes) midi_view.act(a);
+        else if (dockspace.tab() == Tab::Voice) vocal_view.act(a);
     };
 
     const auto onKey = [&](const SDL_KeyboardEvent& e) {
@@ -481,7 +503,11 @@ int main(int argc, char* argv[]) {
                 case SDLK_E: run(Command::ExportAudio); break;
                 case SDLK_I: run(Command::ImportAudio); break;
                 case SDLK_M: run(Command::ImportMidi); break;
-                case SDLK_D: timeline_view.duplicateSelectedClip(); break;
+                case SDLK_D: edit(Act::Duplicate); break;
+                case SDLK_A: edit(Act::SelectAll); break;
+                case SDLK_C: edit(Act::Copy); break;
+                case SDLK_X: edit(Act::Cut); break;
+                case SDLK_V: edit(Act::Paste); break;
                 case SDLK_K: run(Command::Palette); break;
                 case SDLK_P: if (shift) run(Command::Palette); break;
                 case SDLK_COMMA: run(Command::Preferences); break;
@@ -491,7 +517,7 @@ int main(int argc, char* argv[]) {
             if (engine.telemetry().is_playing.load(std::memory_order_relaxed)) engine.pause();
             else engine.play();
         } else if (e.key == SDLK_F1) {
-            run(Command::Shortcuts);
+            run(shift ? Command::Manual : Command::Shortcuts);
         } else if (e.key == SDLK_HOME) {
             engine.returnToZero();
         } else if (e.key == SDLK_L && dockspace.tab() != Tab::Animate) {
@@ -501,11 +527,19 @@ int main(int argc, char* argv[]) {
         } else if (e.key == SDLK_C && dockspace.tab() != Tab::Animate) {
             transport_bar.toggleMetronome();
         } else if (e.key == SDLK_S && dockspace.tab() == Tab::Arrange) {
-            timeline_view.splitSelectedClipAtPlayhead();
+            timeline_view.splitAtPlayhead();
         } else if (e.key == SDLK_DELETE || e.key == SDLK_BACKSPACE) {
-            if (dockspace.tab() == Tab::Voice) vocal_view.deleteSelectedNote();
-            else if (dockspace.tab() == Tab::Notes) midi_view.deleteSelectedNote();
-            else if (dockspace.tab() == Tab::Arrange) timeline_view.deleteSelectedClip();
+            edit(Act::Delete);
+        } else if (e.key == SDLK_ESCAPE) {
+            edit(Act::SelectNone);
+        } else if (e.key == SDLK_UP) {
+            edit(shift ? Act::OctaveUp : Act::Up);
+        } else if (e.key == SDLK_DOWN) {
+            edit(shift ? Act::OctaveDown : Act::Down);
+        } else if (e.key == SDLK_LEFT) {
+            edit(Act::Earlier);
+        } else if (e.key == SDLK_RIGHT) {
+            edit(Act::Later);
         }
     };
 
@@ -531,23 +565,43 @@ int main(int argc, char* argv[]) {
         command("Find a command", "Ctrl+K", "Edit", Command::Palette);
         command("Preferences", "Ctrl+,", "Edit", Command::Preferences);
         command("Shortcuts", "F1", "Edit", Command::Shortcuts);
+        command("Documentation", "Shift+F1", "Edit", Command::Manual);
         command("Welcome window", "", "Edit", Command::Welcome);
         add("Play or pause", "Space", "Playing", [&] { if (engine.telemetry().is_playing.load(std::memory_order_relaxed)) engine.pause(); else engine.play(); });
         add("Stop", "", "Playing", [&] { engine.stop(); });
         add("Back to the start", "Home", "Playing", [&] { engine.returnToZero(); });
-        add("Loop the song", "L", "Playing", [&] { engine.setLoopEnabled(!engine.telemetry().loop_enabled.load(std::memory_order_relaxed)); });
+        add("Loop the song or the chosen part", "L", "Playing", [&] { engine.setLoopEnabled(!engine.telemetry().loop_enabled.load(std::memory_order_relaxed)); });
         add("Keep the playing position in view", "F", "Playing", [&] { project.follow_playhead = !project.follow_playhead; });
         add("Metronome", "C", "Playing", [&] { transport_bar.toggleMetronome(); });
         command("Audio devices...", "", "Playing", Command::AudioSettings);
         for (int i = 0; i < melovio::app::kTabs; ++i)
             shell.actions.push_back({std::string("Go to ") + melovio::app::kTabNames[i], "Ctrl+" + std::to_string(i + 1), "Tabs", [&, i] { dockspace.go(static_cast<Tab>(i)); }});
-        add("Split the clip at the playing position", "S", "Arrange", [&] { timeline_view.splitSelectedClipAtPlayhead(); });
-        add("Duplicate the clip", "Ctrl+D", "Arrange", [&] { timeline_view.duplicateSelectedClip(); });
-        add("Delete the clip, note or keyframe", "Delete", "Arrange", {});
+        add("Make a part for sound scenes (.wscene)", "", "Sound", [&] { sound_views.showPartMaker(); dockspace.go(Tab::Sound); });
+        const auto editing = [&](const char* name, const char* keys, Act a) { add(name, keys, "Clips and notes", [&edit, a] { edit(a); }); };
+        add("Split the clips at the playing position", "S", "Clips and notes", [&] { timeline_view.splitAtPlayhead(); });
+        editing("Select everything", "Ctrl+A", Act::SelectAll);
+        editing("Select nothing", "Escape", Act::SelectNone);
+        editing("Cut", "Ctrl+X", Act::Cut);
+        editing("Copy", "Ctrl+C", Act::Copy);
+        editing("Paste at the playing position", "Ctrl+V", Act::Paste);
+        editing("Duplicate", "Ctrl+D", Act::Duplicate);
+        editing("Delete", "Delete", Act::Delete);
+        editing("Move up a semitone or a track", "Up", Act::Up);
+        editing("Move down a semitone or a track", "Down", Act::Down);
+        editing("Move up an octave", "Shift+Up", Act::OctaveUp);
+        editing("Move down an octave", "Shift+Down", Act::OctaveDown);
+        editing("Move earlier", "Left", Act::Earlier);
+        editing("Move later", "Right", Act::Later);
         for (const auto& [name, layout] : {std::pair{"Animate layout: stage", melovio::app::AnimateLayout::Stage}, std::pair{"Animate layout: code", melovio::app::AnimateLayout::Code},
                                            std::pair{"Animate layout: nodes", melovio::app::AnimateLayout::Nodes}, std::pair{"Animate layout: 3D", melovio::app::AnimateLayout::Scene3D}})
             add(name, "", "Animate", [&, layout] { dockspace.setAnimateLayout(layout); dockspace.go(Tab::Animate); });
         add("Undo in the script", "Ctrl+Z", "Animate", {});
+        add("Select several elements", "Shift+click or drag", "Animate", {});
+        add("Select everything on the stage", "Ctrl+A", "Animate", {});
+        add("Group, or take a group apart", "Ctrl+G, Ctrl+Shift+G", "Animate", {});
+        add("Change one element of a group", "Double-click", "Animate", {});
+        add("Duplicate elements or 3D objects", "Ctrl+D", "Animate", {});
+        add("3D view: move, turn, size, look at", "G, R, S, F", "Animate", {});
         add("Zoom the timeline", "Ctrl+wheel", "Animate", {});
         add("Select several keyframes", "Shift+click", "Animate", {});
         add("Theme editor", "", "Look", [&] { themes.openEditor(); });
@@ -620,12 +674,13 @@ int main(int argc, char* argv[]) {
         bool opened = false;
         for (int i = 1; i < argc; ++i)
             if (argv[i] && std::filesystem::exists(argv[i], ec)) { openAny(argv[i]); opened = true; }
-        if (!opened && settings.flag("welcome", true)) shell.openWelcome();
+        if (!opened && !recovery.found() && settings.flag("welcome", true)) shell.openWelcome();
     }
 
     std::uint64_t synced_revision = ~std::uint64_t{0};
     auto last_sync = std::chrono::steady_clock::now();
     auto settings_saved = last_sync;
+    std::uint64_t kept_revision = 0u;
     double sent_bpm = 0.0;
     int sent_num = 0, sent_den = 0;
     std::string window_title;
@@ -659,8 +714,16 @@ int main(int argc, char* argv[]) {
         if (settings.flag("autosave", true) && unsaved() && !holding && now - last_save >= std::chrono::seconds(30)) {
             if (masl_view.hasUnsavedWork()) masl_view.saveAllScripts();
             if (!project_path.empty() && project.revision() != saved_revision) writeProject(project_path, true);
+            // What has no file yet is kept aside, in case Studio doesn't come to an orderly end.
+            if (!recovery.found() && !recovery.song().empty()) {
+                if (project_path.empty() && project.revision() != saved_revision) {
+                    if (project.revision() != kept_revision && melovio::state::saveProjectMvp(project, recovery.song())) kept_revision = project.revision();
+                }
+                recovery.keep(masl_view.unsavedWithoutFile());
+            }
             last_save = now;
         }
+        if (!recovery.found() && !unsaved()) recovery.clear();
         if (now - settings_saved >= std::chrono::seconds(5)) { settings.save(); settings_saved = now; }
 
         const std::string shown_name = project_path.empty() ? "Untitled" : fileName(project_path);
@@ -710,6 +773,7 @@ int main(int argc, char* argv[]) {
                 if (a.request_import_audio) run(Command::ImportAudio);
                 if (a.request_import_midi) run(Command::ImportMidi);
                 if (!a.dropped_sfx_id.empty()) sound_views.placeSound(a.dropped_sfx_id, a.dropped_sfx_sec);
+                if (a.open_audio) dockspace.go(Tab::Master);
                 if (a.open_vocal_track_id != 0u) {
                     vocal_view.setActiveTrack(a.open_vocal_track_id);
                     dockspace.go(Tab::Voice);
@@ -784,15 +848,35 @@ int main(int argc, char* argv[]) {
 
         themes.render();
         shell.render();
+        melovio::ui::renderManualWindow();
 
         const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
         if (about) { ImGui::OpenPopup("About Melovio Studio"); about = false; }
         ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
         if (ImGui::BeginPopupModal("About Melovio Studio", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::TextUnformatted("Melovio Studio " MELOVIO_STUDIO_VERSION);
-            ImGui::TextDisabled("With Wauvio 2.23.0 and MASL 1.0");
+            ImGui::TextDisabled("With Wauvio 2.24.0 and MASL 1.0");
             ImGui::Spacing();
             if (ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        if (recovery.found() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) ImGui::OpenPopup("Bring back your work?");
+        ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("Bring back your work?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Studio stopped before this work was saved. It was kept for you.");
+            ImGui::Spacing();
+            const bool back = melovio::ui::primaryButton("Bring it back");
+            ImGui::SameLine();
+            const bool away = ImGui::Button("Delete it");
+            if (back) {
+                const auto work = recovery.work();
+                std::error_code ec;
+                if (const std::string song = recovery.song(); std::filesystem::exists(std::filesystem::path(std::u8string(song.begin(), song.end())), ec)) openProject(song, true);
+                masl_view.restore(work);
+                recovery.release();
+            }
+            if (away) recovery.clear();
+            if (back || away) ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
         }
         if (after_question && !ImGui::IsPopupOpen("Unsaved changes")) ImGui::OpenPopup("Unsaved changes");
@@ -848,6 +932,7 @@ int main(int argc, char* argv[]) {
     }
 
     discord.stop();
+    if (!recovery.found()) recovery.clear();
     {
         int w = 0, h = 0;
         const bool maximized = (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0u;

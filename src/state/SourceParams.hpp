@@ -53,4 +53,13 @@ inline void patchSource(std::string& text, std::size_t begin, std::size_t end, c
     if (begin <= end && end <= text.size()) text.replace(begin, end - begin, value);
 }
 
+/// The pieces that readers of these files share.
+namespace source_detail {
+bool inWord(char c);
+std::string onlyCode(std::string_view text);                                    ///< comments and strings as blanks, everything else in its place
+std::size_t valueEnd(const std::string& code, std::size_t begin);
+SourceField readField(std::string_view text, const std::string& code, std::string name, std::size_t begin, std::size_t end);
+void readRange(std::string_view text, SourceField& f);
+} // namespace source_detail
+
 } // namespace melovio::state

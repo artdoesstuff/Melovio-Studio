@@ -835,7 +835,46 @@ shot "ext" (1.0s) {
         assert(pkt->commands[1].geom[3] == 999.0f);  // a string array holds no times
     }
 
+    // Test 43: rotate, scale and opacity of a drawing call, around its own middle; a single keyframe holds
+    {
+        const char* src = R"(
+            canvas 1920x1080 @ 60fps
+            shot "s" (3.0s) {
+                rect(100, 200, 80, 40, fill: #FFFFFF, rotate: 90, shadow: (0, 4, 8, #000000), opacity: 0.5)
+                group { translate(50, 0) scale(2, 1)
+                    circle(10, 20, 5, scale: keyframes(1s: 3), fill: #FF000080) }
+                text("Hi there", 400, 300, size: 50, color: #FFFFFF, align: center, opacity: time, rotate: 180)
+                mist(0, 0, 10, 10, scale: 48, opacity: 0, color: #FFFFFF)
+                rect(0, 0, 9, 9, fill: #FFFFFF)
+            }
+        )";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.25f));
+        assert(pkt && pkt->command_count > 5);
+        float box[4];
+        const auto near = [&](float a, float b) { return std::fabs(a - b) < 0.01f; };
+        assert(masl_get_draw_cmd_bounds(eng, 0, box, nullptr, nullptr));
+        assert(near(box[0], 120) && near(box[1], 180) && near(box[2], 160) && near(box[3], 260));
+        assert((pkt->commands[0].fill_color >> 24) == 128u);
+        uint32_t shadow;
+        std::memcpy(&shadow, &pkt->aux_vec4[(pkt->commands[0].flags >> 16) - 1].w, 4);
+        assert((shadow >> 24) == 128u);
+        assert(masl_get_draw_cmd_bounds(eng, 1, box, nullptr, nullptr));
+        assert(near(box[0], 40) && near(box[2], 100) && near(box[1], 5) && near(box[3], 35));
+        assert((pkt->commands[1].fill_color >> 24) == 0x80u);
+        float page[6];
+        assert(masl_get_draw_cmd_page(eng, 1, page) && near(page[0], 2) && near(page[1], 0) && near(page[3], 1) && near(page[4], 50) && near(page[5], 0));
+        assert(masl_get_draw_cmd_page(eng, 0, page) && near(page[0], 1) && near(page[2], 0) && near(page[4], 0) && near(page[5], 0));
+        assert((pkt->commands[2].fill_color >> 24) == 64u && pkt->commands[2].xform[0] < -0.99f);
+        const auto& last = pkt->commands[pkt->command_count - 1];
+        assert((last.fill_color >> 24) == 255u && last.xform[0] == 1.0f);
+        assert((pkt->commands[pkt->command_count - 2].fill_color >> 24) == 0u);
+        const char* twice = R"(canvas 100x100 @ 60fps
+            shot "s" (1s) { rect(0, 0, 9, 9, fill: #FFFFFF, opacity: 1, opacity: 0) })";
+        assert(!masl_compile(eng, twice, std::strlen(twice)) && std::strstr(masl_get_error(eng), "twice"));
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 42 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 43 VM/compiler regression tests passed.\n");
     return 0;
 }

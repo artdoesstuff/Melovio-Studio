@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../app/Studio.hpp"
+#include "RollTools.hpp"
 #include "../engine/InstrumentFactory.hpp"
 #include "../engine/MidiRenderWorker.hpp"
 
@@ -24,19 +24,24 @@ public:
 
     MidiEditorActions render();
     void renderInspector();
-    void deleteSelectedNote();
-    void setActiveTrack(std::uint64_t track_id) noexcept { active_track_id_ = track_id; }
+    void act(Act a);
+    /// Shows this track, with its notes in view.
+    void setActiveTrack(std::uint64_t track_id) noexcept { active_track_id_ = track_id; fit_ = true; }
 
 private:
     using MidiData = melovio::state::MidiTrackData;
     melovio::state::Track* resolveActiveMidiTrack();
+    /// The notes were changed in place: one undo step.
+    void notesChanged(melovio::state::Track& t, std::vector<melovio::state::MidiNoteData> before, const char* what);
+    void hear(const melovio::state::Track& t, melovio::state::MidiNoteData n);
     void soundSettings(melovio::state::Track& t);
     void samplerSettings(melovio::state::Track& t);
     void genreSettings(melovio::state::Track& t);
     void noteSettings(melovio::state::Track& t);
-    /// A control for one value of the track: live while it is held, one undo step when it is let go.
-    template <typename T, typename Draw>
-    void knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw);
+    struct Nothing { template <typename T> void operator()(const T&) const {} };
+    /// A control for one value of the track: live while it is held, one undo step when it is let go. `also` takes the value elsewhere.
+    template <typename T, typename Draw, typename Also = Nothing>
+    void knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw, Also&& also = {});
 
     melovio::app::Studio& studio_;
     melovio::state::Project& project_;
@@ -49,23 +54,16 @@ private:
     std::vector<melovio::engine::SoundFontPreset> sf2_presets_;
 
     std::uint64_t active_track_id_ = 0;
-    std::uint64_t selected_note_id_ = 0;
-    int snap_idx_ = 1; // 0=1/4, 1=1/8, 2=1/16, 3=Off
+    NoteHand<melovio::state::MidiNoteData> hand_;
+    LoopStrip loop_;
+    bool fit_ = false;
+    int key_down_ = -1;
+    int snap_ = 2;
     double pixels_per_sec_ = 180.0;
     double scroll_sec_ = 0.0;
     float row_height_ = 18.0f;
     int top_midi_ = 84;
     int bottom_midi_ = 36;
-
-    enum class Drag { None = 0, Move, Resize };
-    Drag drag_ = Drag::None;
-    melovio::state::MidiTrackData drag_before_{};
-    std::uint64_t drag_note_id_ = 0;
-    double drag_start_sec_ = 0.0;
-    double drag_orig_start_ = 0.0;
-    double drag_orig_dur_ = 0.5;
-    int drag_orig_midi_ = 60;
-    float drag_start_y_ = 0.0f;
 };
 
 } // namespace melovio::ui

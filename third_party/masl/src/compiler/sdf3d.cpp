@@ -213,6 +213,13 @@ struct SdfNode {
 };
 
 struct ObjectDef {
+    // Without these, MSVC's std::vector tries to copy the nodes when it grows: its unordered_map may throw on a move.
+    ObjectDef() = default;
+    ObjectDef(ObjectDef&&) = default;
+    ObjectDef& operator=(ObjectDef&&) = default;
+    ObjectDef(const ObjectDef&) = delete;
+    ObjectDef& operator=(const ObjectDef&) = delete;
+
     std::string name;
     int         default_mat = 0;
     std::unordered_map<std::string, int> local_mats;
@@ -696,7 +703,7 @@ private:
                     match(Tok::Comma); match(Tok::Semicolon);
                 }
                 expect(Tok::RBrace, "Expected '}'");
-                if (data_.lights.size() < 4u) data_.lights.push_back(l);
+                if (data_.lights.size() < 8u) data_.lights.push_back(l);
             } else if (kw == "material") {
                 parse_material(&inline_owner);
             } else if (kw == "place") {
@@ -1172,9 +1179,10 @@ vec2 opSmoothInt(vec2 a, vec2 b, float k) {
         os << "    return res;\n}\n";
     }
 
-    // Emit map_scene(vec3 p)
+    // Emit map_scene(vec3 p). It also notes which place is nearest (from 1), and how far the chosen one is.
+    os << "float gWho = 0.0;\nfloat gChosen = 1e5;\n";
     os << "vec2 map_scene(vec3 p) {\n";
-    os << "    vec2 res = vec2(1e5, 0.0);\n";
+    os << "    vec2 res = vec2(1e5, 0.0);\n    gWho = 0.0;\n";
     for (size_t pi = 0; pi < data.places.size(); ++pi) {
         const auto& pl = data.places[pi];
         const size_t oi = data.obj_index.at(pl.object_name);
@@ -1203,11 +1211,14 @@ vec2 opSmoothInt(vec2 a, vec2 b, float k) {
         if (pl.mat_override >= 0) {
             os << "    " << dv << ".y = " << fmt_f(double(pl.mat_override)) << ";\n";
         }
+        os << "    if (" << dv << ".x <= res.x) gWho = " << fmt_f(double(pi + 1)) << ";\n";
+        os << "    if (uParams[2].z == " << fmt_f(double(pi + 1)) << ") gChosen = " << dv << ".x;\n";
         os << "    res = opU(res, " << dv << ");\n";
     }
     for (size_t ii = 0; ii < data.inline_nodes.size(); ++ii) {
         const std::string iv = "inl" + std::to_string(ii);
         emit_node_glsl(os, *data.inline_nodes[ii], "p", iv, id_gen);
+        os << "    if (" << iv << ".x < res.x) gWho = 0.0;\n";
         os << "    res = opU(res, " << iv << ");\n";
     }
     os << "    return res;\n}\n";
@@ -1299,16 +1310,24 @@ void main() {
 
     float t = 0.0;
     float hitMat = 0.0;
+    float hitWho = 0.0;
+    float beside = 1e5;     // how closely the ray passes the chosen object
     bool hit = false;
     for (int i = 0; i < 96; ++i) {
         vec2 h = map_scene(ro + rd * t);
+        beside = min(beside, gChosen / max(t, 0.01));
         if (h.x < 0.0015) {
             hit = true;
             hitMat = h.y;
+            hitWho = gWho;
             break;
         }
         t += h.x;
         if (t > 60.0) break;
+    }
+    if (shadingMode == 3) {     // not for looking at: the number of the place, in steps that survive rounding
+        oColor = vec4((vec3(floor(hitWho / 256.0), floor(mod(hitWho / 16.0, 16.0)), mod(hitWho, 16.0)) * 16.0 + 8.0) / 255.0, 1.0);
+        return;
     }
 
     vec3 col = skyCol;
@@ -1390,6 +1409,10 @@ void main() {
     }
 
     col = pow(clamp(col, 0.0, 1.0), vec3(0.454545));
+    if (uParams[2].z > 0.5 && hitWho != uParams[2].z) {
+        float pixel = 2.0 / (focal * max(uResolution.y, 1.0));
+        col = mix(col, uParams[3].xyz, 1.0 - smoothstep(1.6 * pixel, 2.8 * pixel, beside));
+    }
     oColor = vec4(col, 1.0);
 }
 )GLSL";

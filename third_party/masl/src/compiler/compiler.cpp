@@ -20,6 +20,28 @@ namespace fs = std::filesystem;
 
 namespace masl {
 
+static thread_local const OpenFiles* t_open_files = nullptr;
+void set_open_files(const OpenFiles* files) noexcept { t_open_files = files; }
+
+static bool read_asset_source(const std::filesystem::path& path, std::string& out) {
+    const auto open = [&](const std::filesystem::path& name) {
+        if (!t_open_files) return false;
+        const auto it = t_open_files->find(name.lexically_normal().generic_string());
+        if (it == t_open_files->end()) return false;
+        out = it->second;
+        return true;
+    };
+    if (open(path)) return true;
+    if (std::ifstream f(path); f) {
+        std::stringstream all;
+        all << f.rdbuf();
+        out = all.str();
+        return true;
+    }
+    return open(path.filename());
+}
+
+
 namespace {
 
 std::atomic<uint64_t> g_compile_seq{1};
@@ -1427,7 +1449,12 @@ private:
         else if (match(TokKind::KwClip))    parse_clip();
         else if (match(TokKind::KwPost))    parse_post();
         else if (match(TokKind::KwCaption)) parse_caption();
-        else if (match(TokKind::KwPath))    parse_path_block();
+        else if (check(TokKind::KwPath)) {
+            const int line = advance().line;
+            emit_op(OpCode::SET_SOURCE_LINE);       // as for the other shapes, so that it can be found on the stage
+            emit_u16(static_cast<uint16_t>(std::clamp(line, 0, 65535)));
+            parse_path_block();
+        }
         else if (match(TokKind::KwLet)) {
             const Token& var = expect(TokKind::Ident, "Expected variable name");
             if (is_builtin_var(var.text)) {
@@ -1923,13 +1950,11 @@ private:
         const std::string key = (is_draw ? "draw:" : "post:") + full_p.lexically_normal().string();
         auto it = shader_ids_.find(key);
         if (it != shader_ids_.end()) return it->second;
-        std::ifstream sf(full_p);
-        if (!sf) error("Cannot open custom shader file: " + full_p.string());
+        std::string raw_src;
+        if (!read_asset_source(full_p, raw_src)) error("Cannot open custom shader file: " + full_p.string());
         track_external_file(full_p);
-        std::stringstream sss; sss << sf.rdbuf();
         if (prog_.custom_shaders.size() >= 65535u) error("Custom shader pool overflow (max 65535)");
         const auto sidx = static_cast<uint16_t>(prog_.custom_shaders.size());
-        std::string raw_src = sss.str();
         if (is_mssl_path(spath)) {
             MsslCompileResult mr = compile_mssl(raw_src, is_draw, false);
             if (!mr.ok) {
@@ -2105,13 +2130,16 @@ void main() {
         if (auto it = shader_ids_.find(key); it != shader_ids_.end()) {
             sidx = it->second;
         } else {
-            std::ifstream sf(full_p);
-            if (!sf) error("Cannot open 3D SDF file: " + full_p.string());
+            std::string raw;
+            if (!read_asset_source(full_p, raw)) error("Cannot open 3D SDF file: " + full_p.string());
             track_external_file(full_p);
-            std::stringstream sss; sss << sf.rdbuf();
-            const std::string raw = sss.str();
             const bool is_scene = is_msscene_path(spath);
-            const Sdf3DCompileResult sr = compile_sdf3d(raw, is_scene, full_p.parent_path().string());
+            const Sdf3DCompileResult sr = compile_sdf3d(raw, is_scene, full_p.parent_path().string(),
+                [dir = full_p.parent_path()](const std::string& rel, std::string& text, std::string& resolved) {
+                    const fs::path p = dir / rel;
+                    resolved = p.lexically_normal().string();
+                    return read_asset_source(p, text);
+                });
             if (!sr.ok) {
                 error("3D SDF error in " + spath + ": " + sr.error);
             }
@@ -2383,6 +2411,43 @@ void main() {
         for (size_t pos : ctx.break_jumps) patch_jump(pos);
     }
 
+    struct Placement {
+        bool any = false;
+        int  rotate = -1, scale = -1, opacity = -1; // local slots
+    };
+
+    /// Every drawing call knows `rotate:`, `scale:` and `opacity:`. They are read before the call itself and taken out of
+    /// it, so that no shape has to know them. A shader names its own settings, so its calls are left alone.
+    Placement take_placement(const std::string& call) {
+        Placement out;
+        if (call == "shader_rect" || call == "scene3d") return out;
+        const size_t start = idx_;
+        int depth = 0;
+        for (size_t i = idx_; i + 2 < toks_.size(); ++i) {
+            const TokKind k = toks_[i].kind;
+            if (k == TokKind::LParen || k == TokKind::LBracket) ++depth;
+            else if (k == TokKind::RBracket) --depth;
+            else if (k == TokKind::RParen) { if (depth-- == 0) break; }
+            else if (k == TokKind::LBrace || k == TokKind::RBrace) break;
+            if (depth != 0 || k != TokKind::Comma || toks_[i + 1].kind != TokKind::Ident || toks_[i + 2].kind != TokKind::Colon) continue;
+            const std::string& key = toks_[i + 1].text;
+            int* slot = key == "rotate" ? &out.rotate : key == "opacity" ? &out.opacity
+                      : key == "scale" && call != "mist" ? &out.scale : nullptr;
+            if (!slot) continue;
+            idx_ = i + 1;
+            if (*slot >= 0) error("'" + key + "' is given twice");
+            idx_ = i + 3;
+            parse_expr();
+            *slot = alloc_temp_local();
+            emit_op(OpCode::STORE_LOCAL); emit_u8(static_cast<uint8_t>(*slot));
+            toks_.erase(toks_.begin() + static_cast<std::ptrdiff_t>(i), toks_.begin() + static_cast<std::ptrdiff_t>(idx_));
+            out.any = true;
+            --i;
+        }
+        idx_ = start;
+        return out;
+    }
+
     void parse_ident_statement() {
         const Token& id = advance();
         if (match(TokKind::Eq)) {
@@ -2451,6 +2516,8 @@ void main() {
                    id.text == "star" || id.text == "poly" || id.text == "arc" || id.text == "particles") {
             emit_op(OpCode::SET_SOURCE_LINE);
             emit_u16(static_cast<uint16_t>(std::clamp(id.line, 0, 65535)));
+            TempScope place_tmp(*this);
+            const Placement place = take_placement(id.text);
             if (id.text == "rect")                 parse_rect_like(false);
             else if (id.text == "gradient_rect")   parse_gradient_rect();
             else if (id.text == "radial_gradient") parse_radial_gradient();
@@ -2474,6 +2541,16 @@ void main() {
             else if (id.text == "poly")            parse_poly();
             else if (id.text == "arc")             parse_arc();
             else if (id.text == "particles")       parse_particles();
+            if (place.any) {
+                const auto load = [&](int slot, float otherwise) {
+                    if (slot < 0) { emit_f32(otherwise); return; }
+                    emit_op(OpCode::LOAD_LOCAL); emit_u8(static_cast<uint8_t>(slot));
+                };
+                load(place.rotate, 0.0f);
+                load(place.scale, 1.0f);
+                load(place.opacity, 1.0f);
+                emit_op(OpCode::PLACE_ELEMENT);
+            }
         } else if (in_path_ && id.text == "move_to") {
             parse_expr(); expect(TokKind::Comma, "Expected ','"); parse_expr();
             expect(TokKind::RParen, "Expected ')'");
@@ -4185,7 +4262,7 @@ void main() {
                 ++count;
                 if (!match(TokKind::Comma)) break;
             }
-            if (count < 2) error("keyframes() requires at least 2 time:value stops");
+            if (count < 1) error("keyframes() requires at least 1 time:value stop");
             expect(TokKind::RParen, "Expected ')' closing keyframes()");
 
             emit_op(OpCode::KEYFRAME_EVAL);

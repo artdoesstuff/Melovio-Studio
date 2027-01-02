@@ -86,6 +86,17 @@ inline bool containsNoCase(const std::string& text, const std::string& part) {
     return std::search(text.begin(), text.end(), part.begin(), part.end(), same) != text.end();
 }
 
+/// Whether each word of `words` is somewhere in the text: "warm piano" finds "Piano ... soft, warm".
+inline bool containsWords(const std::string& text, const std::string& words) {
+    if (containsNoCase(text, words)) return true;
+    for (std::size_t at = 0u; at < words.size();) {
+        const std::size_t end = std::min(words.find_first_of(" ,", at), words.size());
+        if (end > at && !containsNoCase(text, words.substr(at, end - at))) return false;
+        at = end + 1u;
+    }
+    return true;
+}
+
 /// A menu with a search field. `names` may be long. `none` is an entry of its own for the empty name.
 inline bool searchCombo(const char* label, std::string& value, const std::vector<std::string>& names, const char* none = nullptr) {
     bool changed = false;
@@ -102,7 +113,7 @@ inline bool searchCombo(const char* label, std::string& value, const std::vector
     int id = 0;
     for (const auto& n : names) {
         ImGui::PushID(id++);
-        if (search.empty() || containsNoCase(n, search)) {
+        if (search.empty() || containsWords(n, search)) {
             if (ImGui::Selectable(n.c_str(), n == value)) { value = n; changed = true; }
             if (n == value && ImGui::IsWindowAppearing()) ImGui::SetScrollHereY();
         }

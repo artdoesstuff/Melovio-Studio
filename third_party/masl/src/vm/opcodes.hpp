@@ -111,6 +111,7 @@ enum class OpCode : uint8_t {
     // MASL 1.0 extensions
     CUBIC_BEZIER,    // [] -> pops (t, x1, y1, x2, y2), pushes eased float
     SET_SOURCE_LINE, // [u16 line] -> sets active 1-based source line for emitted DrawCmds
+    PLACE_ELEMENT,   // [] -> pops (rotate_deg, scale, opacity), applied to the DrawCmds since SET_SOURCE_LINE, around their middle
 
     HALT
 };

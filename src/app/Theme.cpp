@@ -24,6 +24,7 @@ using melovio::theme::Theme;
 using melovio::theme::Token;
 
 std::shared_ptr<const Theme> g_theme;
+std::shared_ptr<const Theme> g_fonts_of;        // ImGui makes letters when they are first shown, from the font files in here
 ImFont* g_code_font = nullptr;
 float g_display = 1.0f;
 float g_user = 1.0f;
@@ -304,9 +305,7 @@ void useTheme(std::shared_ptr<const Theme> theme) {
                       old.code_font.asset == theme->code_font.asset && old.code_font.size == theme->code_font.size &&
                       old.fallback_font.asset == theme->fallback_font.asset && old.background.asset == theme->background.asset &&
                       old.logo.asset == theme->logo.asset && old.shader == theme->shader;
-    static std::shared_ptr<const Theme> in_use;      // its fonts are read until others are loaded
-    if (!same) { in_use = g_theme; g_reload = true; }
-    else if (!in_use) in_use = g_theme;
+    if (!same) g_reload = true;
     g_theme = std::move(theme);
     applyStyle();
 }
@@ -322,6 +321,7 @@ void beginThemeFrame() {
     g_reload = false;
     const Theme& t = currentTheme();
     loadFonts(t);
+    g_fonts_of = g_theme;
     loadTexture(g_background, t, t.background.asset);
     loadTexture(g_logo, t, t.logo.asset);
     loadShader(t);

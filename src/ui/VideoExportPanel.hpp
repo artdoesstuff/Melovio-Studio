@@ -8,6 +8,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace melovio::ui {
@@ -26,6 +27,7 @@ public:
         std::string path;
         float length = 0.0f;
         std::vector<Shot> shots;
+        std::vector<std::pair<std::string, std::string>> files;     ///< open shaders and 3D files: names and texts
         std::string shot_now;       ///< chosen in the list at first
     };
 

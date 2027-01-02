@@ -1,11 +1,15 @@
 #pragma once
 
+#include "../app/Recovery.hpp"
 #include "../app/Studio.hpp"
 #include "CodeEditor.hpp"
 #include "DslDocs.hpp"
 #include "EditHistory.hpp"
 #include "NodeGraphView.hpp"
 #include "VideoExportPanel.hpp"
+#include "../state/MaslArrange.hpp"
+#include "../state/MaslMotion.hpp"
+#include "../state/SceneEdit.hpp"
 
 #include <masl.h>
 
@@ -56,6 +60,9 @@ public:
     /// When `set_as_entry` is true, also links it as Project::masl.script_path and compiles it.
     bool openScriptFromFile(const std::string& path, bool set_as_entry = true);
 
+    /// A picture on the stage, named in the script's assets { }.
+    void openPicture(const std::string& path) { addPicture(path); }
+
     /// Opens a new empty module tab in the editor.
     void newModuleTab();
 
@@ -90,6 +97,9 @@ public:
 
     /// Scripts and the node graph.
     bool hasUnsavedWork() const noexcept;
+    /// Scripts and the graph that have no file yet, and putting them back after a crash.
+    melovio::app::Recovery::Work unsavedWithoutFile() const;
+    void restore(const melovio::app::Recovery::Work& work);
     /// Saves everything, asking for names one after the other. `then` runs only once all is saved.
     void saveAllThen(std::function<void()> then);
     /// The endings that fit the tab in front.
@@ -102,6 +112,15 @@ public:
     const std::string& statusMessage() const noexcept { return status_msg_; }
 
 private:
+    struct ViewportPickItem {
+        int source_line = 0;
+        std::uint32_t prim_type = 0u;
+        float bbox[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        float page[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};     ///< xform without the rotation and scale of the element itself
+        std::string label;
+    };
+
     void ensureEngineReady();
     void loadStarterTemplate();
     void syncProjectPaths();
@@ -119,8 +138,59 @@ private:
     void rebuildFramePickItems();
     std::string activeShotNameAt(float eval_t) const;
     void insertPresetIntoEntry(const std::string& statement);
+
+    // Several elements at once, groups and the order of drawing (MaslStagePanel.cpp). A unit is the line of an element or group.
+    MaslScriptTab& entryTab();
+    void followPicked();                                            ///< keeps the selection on its lines when the text changes
+    void pickUnits(std::vector<int> units);
+    bool isPicked(int unit) const;
+    int unitUnderMouse(int line, bool inside) const;                ///< the group that the element of a line belongs to, or the line
+    bool unitBounds(int unit, float out[4]) const;
+    /// Changes the script. If it doesn't work any more then, everything stays as it was and the reason is shown.
+    bool editEntry(const char* what, const std::function<bool(std::string&)>& change);
+    bool shiftPicked(const std::string& from, float dx, float dy, bool snap);
+    void groupPicked();
+    void ungroupPicked();
+    void duplicatePicked();
+    void deletePicked();
+    void alignPicked(int how);                                      ///< 0..5: left, center, right, top, middle, bottom; 6, 7: spread out
+    void renderPickedInspector(float canvas_w, float canvas_h);     ///< for a group or several elements
+    void renderElementList();
+    void stageKeys();
+
+    // Animating without writing code (MaslMotionPanel.cpp).
+    /// Seconds since the shot that is seen began. While the mouse is held it stays, so that a drag makes one keyframe.
+    float shotTime() const;
+    struct ValueRange {
+        float side = 1.0f;              ///< of the canvas, for `width * 0.5`
+        float speed = 1.0f, low = 0.0f, high = 0.0f;
+        float now = 0.0f;               ///< what a formula gives at this moment
+        float shown = 1.0f;             ///< 100 for a share that is shown in percent
+        const char* format = "%.2f";
+    };
+    /// One number with its keyframe button. True once the script was changed: what was read from it is out of date then.
+    bool valueField(const melovio::state::ParsedMaslCall& call, const melovio::state::MotionValue& value, const ValueRange& range);
+    bool putValue(const melovio::state::ParsedMaslCall& call, const melovio::state::MotionValue& value, float v, bool as_key);
+    bool renderElementValues(const melovio::state::ParsedMaslCall& call, const ViewportPickItem* item, float canvas_w, float canvas_h);
+    void renderEffects();
+    void renderEffectMenu();
+    void renderStageAddMenu(float canvas_w, float canvas_h);
+    void renderKeyframeMenu();
+    void addPicture(const std::string& path);
+    void addLyrics(const melovio::state::Track& track);
+    void fitToSong();
+    void scriptChanged();
+    /// What a formula in a call gives at this moment.
+    float formulaNow(const melovio::state::ParsedMaslCall& call, const melovio::state::MaslParsedArg& arg, float otherwise);
+    void seekStage(float time_sec);
+
     void applyGizmoDrag(ImVec2 cur_canvas, float canvas_w, float canvas_h, bool snap);
-    void nudgeSelectedElement(float dx, float dy, float canvas_w, float canvas_h);
+    /// Everything that the mouse and the keys do on the stage. `scale`: pixels of the screen for one of the canvas.
+    void renderStageHandles(ImVec2 image_min, ImVec2 scale, float canvas_w, float canvas_h, bool hovered, bool clicked);
+    /// The code of a preset, with the shader or 3D scene that it needs.
+    std::string presetCode(std::size_t preset, float x, float y, float canvas_w, float canvas_h);
+    /// The open shaders and 3D files, and a text that changes when one that the script uses does.
+    std::string stageFiles(std::vector<std::pair<std::string, std::string>>* out) const;
     void renderSelectedElementInspector(float canvas_w, float canvas_h);
     void renderMaslTimeline(float eval_t, float max_dur, std::uint32_t sr, MaslStudioActions& actions);
     void compileSdf3DPreview();
@@ -130,6 +200,27 @@ private:
         std::array<float, 3> pos, forward, right, up;
         float fov = 50.0f;
     };
+    // Building 3D scenes (MaslScenePanel.cpp). An item is an index into readScene() of the tab.
+    melovio::state::SceneClock sceneClock() const;
+    MaslScriptTab* shownScene();                        ///< the .msscene in the 3D view
+    MaslScriptTab& sceneToBuildIn();                    ///< the same, or another open one, or a new one
+    void newSceneTab();
+    void selectSceneItem(const MaslScriptTab& tab, int item);
+    int selectedSceneItem(const MaslScriptTab& tab, std::size_t count) const;
+    void addToScene(const std::function<int(std::string&, const melovio::state::Vec3&)>& add, const melovio::state::Vec3* at);
+    void addSceneShape(std::size_t shape, const melovio::state::Vec3* at);
+    void renderSceneAddMenu();
+    void duplicateSelectedSceneItem(MaslScriptTab& tab);
+    void removeSelectedSceneItem(MaslScriptTab& tab);
+    void putSceneOnStage();
+    void lookThroughSceneCamera(const MaslScriptTab& tab);
+    bool renderSceneControls(MaslScriptTab& tab);
+    /// The `place` at a point of the 3D view, counted from 0, or -1.
+    int pickScenePlace(float u, float v, float eval_t);
+    /// How a script at `from` names a file.
+    std::string scriptReference(const std::string& file, const std::string& from) const;
+
+    bool renderSourceFields(MaslScriptTab& tab, const melovio::state::SourceBlock& block);
     /// Controls for what is written in an .mssl, .msobj or .msscene file. True if something was changed.
     bool renderSourceControls(MaslScriptTab& tab);
     void sourceChanged(MaslScriptTab& tab);
@@ -137,17 +228,10 @@ private:
     void goToDefinition(const std::string& what);
     /// The values of the shader that a line of the script uses.
     void renderLinkedShader(const std::string& line);
-    /// Marks what the scene places, with handles for the chosen one. True while the mouse is theirs.
-    bool renderSceneHandles(const SceneCamera& cam, ImVec2 image_min, ImVec2 image_max);
+    /// Clicking and dragging in the 3D view, and the handles of what is chosen. True while the mouse is theirs.
+    bool renderSceneHandles(const SceneCamera& cam, ImVec2 image_min, ImVec2 image_max, float eval_t);
     CodeLanguage tabLanguage(const MaslScriptTab& tab) const;
     std::vector<std::string> collectOtherTabSymbols(int exclude_tab) const;
-
-    struct ViewportPickItem {
-        int source_line = 0;
-        std::uint32_t prim_type = 0u;
-        float bbox[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        std::string label;
-    };
 
     enum class GizmoHandle {
         None,
@@ -158,7 +242,10 @@ private:
         ResizeSE,
         CircleRadius,
         LineP0,
-        LineP1
+        LineP1,
+        GroupSize,
+        GroupTurn,
+        Marquee
     };
 
     melovio::app::Studio& studio_;
@@ -201,12 +288,28 @@ private:
     int cam3d_scale_ = 2;                ///< which of the sizes that the 3D view is drawn in
     std::uint64_t selected_block_uid_ = 0u;
     int selected_block_ = -1;
-    int handle_axis_ = -1;
+    struct SceneDrag {
+        enum What { None, Plane, Axis, Turn, Size } what = None;
+        int axis = 0;                           ///< -1: all three
+        int item = -1;
+        std::uint64_t uid = 0u;
+        ImVec2 mouse{}, along{}, center{};
+        float reach = 1.0f, sign = 1.0f;
+        melovio::state::Vec3 from{}, hit{}, normal{};
+        std::string text;                       ///< the scene before it
+        bool moved = false;
+    } scene_drag_;
+    int scene_tool_ = 0;                        ///< 0 move, 1 turn, 2 size
+    bool scene_snap_ = false;
+    bool scene_pressed_empty_ = false;
+    int scene_floor_ = -1;                      ///< a floor that the mouse went down on
+    bool scene_shown_ = false;                  ///< the 3D view is open, so its scene is in the Inspector
     std::string wanted_definition_;
     std::array<float, 3> curve_range_{0.0f, 1.0f, 1.0f};     ///< lowest and highest value, and length, of the curve that is shown
     bool nodes_shown_ = false;           ///< the node graph is open, so its node is in the Inspector
 
     NodeGraphView node_graph_;
+    std::string known_graph_path_;     ///< What the project was told last
     bool graph_preview_dirty_ = true;
     bool graph_mssl_ok_ = false;
     std::string graph_mssl_error_;
@@ -215,12 +318,26 @@ private:
     bool snap_to_grid_ = false;
     int selected_source_line_ = 0;
     float last_eval_t_ = 0.0f;
+    float shot_time_ = 0.0f;
+    float gizmo_page_[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     std::vector<ViewportPickItem> frame_pick_items_;
     GizmoHandle active_gizmo_ = GizmoHandle::None;
     ImVec2 gizmo_drag_start_canvas_{0.0f, 0.0f};
     float gizmo_start_bbox_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float gizmo_xform_[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     std::string gizmo_start_source_;
     bool gizmo_drag_moved_ = false;
+    bool stage_shown_ = false;
+    std::uint64_t picked_uid_ = 0u;             ///< the tab that the next ones are in
+    std::vector<int> picked_;                   ///< units; with one element, selected_source_line_ is the same
+    std::string picked_text_;                   ///< the script that these lines belong to
+    std::vector<melovio::state::MaslGroup> groups_;     ///< of that script
+    int inside_group_ = 0;                      ///< a group that was double-clicked: its elements are picked one by one
+    int pick_on_release_ = 0;                   ///< one of several was clicked: it stays alone unless they are dragged
+    melovio::state::MaslGroup drag_group_;      ///< how the group was when its handle was taken
+    std::string stage_files_;                   ///< what the open shaders and 3D files were when the stage was compiled
+    std::string group_name_;
+    int group_name_of_ = 0;
 
     // Phase 4: Timeline, Dope Sheet, Curve Editor & pipelined MP4 export
     int timeline_mode_ = 0; // 0 = Dope Sheet, 1 = Curves

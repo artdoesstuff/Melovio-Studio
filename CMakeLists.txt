@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MelovioStudio VERSION 1.4.0 LANGUAGES C CXX)
+project(MelovioStudio VERSION 1.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -49,7 +49,18 @@ target_compile_definitions(cask_cask INTERFACE
 )
 
 # 3. Core Engine Library (Headless, RT-safe audio core + importers + DSP + workers + Cask serializer)
+file(GLOB MELOVIO_MANUAL CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/docs/manual/*.md")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/manual_data.cpp"
+    COMMAND "${CMAKE_COMMAND}" "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/manual_data.cpp" "-DDIR=${CMAKE_CURRENT_SOURCE_DIR}/docs/manual"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_manual.cmake"
+    DEPENDS ${MELOVIO_MANUAL} cmake/embed_manual.cmake
+    COMMENT "Building the documentation in"
+    VERBATIM
+)
 add_library(melovio_engine STATIC
+    "${CMAKE_CURRENT_BINARY_DIR}/manual_data.cpp"
+    src/state/Manual.cpp
     src/engine/EngineBridge.cpp
     src/engine/MixGraph.cpp
     src/engine/AudioImporter.cpp
@@ -63,14 +74,20 @@ add_library(melovio_engine STATIC
     src/dsp/StftWorker.cpp
     src/dsp/LiveAnalyzers.cpp
     src/state/ProjectSerializer.cpp
+    src/state/SongEdit.cpp
     src/state/VisualGraph.cpp
     src/state/MaslSourcePatcher.cpp
     src/state/MaslTimelineModel.cpp
+    src/state/MaslMotion.cpp
     src/engine/MaslVideoExporter.cpp
     src/platform/ChildProcess.cpp
     src/state/ThemeSpec.cpp
     src/state/SourceParams.cpp
+    src/state/SceneEdit.cpp
+    src/state/MaslArrange.cpp
+    src/state/ScenePart.cpp
     src/app/Settings.cpp
+    src/app/Recovery.cpp
     src/app/DiscordPresence.cpp
 )
 target_include_directories(melovio_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -152,6 +169,9 @@ if(MELOVIO_BUILD_APP)
         src/ui/MaslStudioView.cpp
         src/ui/MaslTimelinePanel.cpp
         src/ui/MaslScenePanel.cpp
+        src/ui/MaslStagePanel.cpp
+        src/ui/MaslMotionPanel.cpp
+        src/ui/ScenePartView.cpp
         src/ui/VideoExportPanel.cpp
         src/ui/NodeGraphView.cpp
         src/ui/ExportModal.cpp
@@ -180,7 +200,11 @@ endif()
 # 5. Headless Unit Tests
 if(MELOVIO_BUILD_TESTS)
     enable_testing()
-    foreach(t phase1_engine_test phase2_timeline_test full_suite_test project_format_test mixing_test writing_test features_test shell_test)
+    set(melovio_tests phase1_engine_test phase2_timeline_test full_suite_test project_format_test mixing_test writing_test features_test shell_test editing_test arrange_test motion_test manual_test)
+    if(MELOVIO_BUILD_APP)
+        list(APPEND melovio_tests interface_test)
+    endif()
+    foreach(t ${melovio_tests})
         add_executable(melovio_${t} tests/${t}.cpp)
         target_link_libraries(melovio_${t} PRIVATE melovio_engine)
         if(MSVC)
@@ -194,9 +218,31 @@ if(MELOVIO_BUILD_TESTS)
         endif()
         add_test(NAME ${t} COMMAND melovio_${t} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
+    target_compile_definitions(melovio_manual_test PRIVATE MELOVIO_MANUAL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/manual")
     target_compile_definitions(melovio_writing_test PRIVATE MELOVIO_WAUVIO_DIR="${WAUVIO_INCLUDE_DIR}")
     if(TARGET melovio)
         target_link_libraries(melovio_features_test PRIVATE melovio)
         target_compile_definitions(melovio_features_test PRIVATE MELOVIO_HAS_MASL=1)
+        target_link_libraries(melovio_manual_test PRIVATE melovio)
+        target_compile_definitions(melovio_manual_test PRIVATE MELOVIO_HAS_MASL=1)
+        target_link_libraries(melovio_editing_test PRIVATE melovio)
+        target_link_libraries(melovio_motion_test PRIVATE melovio)
+        target_compile_definitions(melovio_motion_test PRIVATE MELOVIO_HAS_MASL=1)
+        target_compile_definitions(melovio_editing_test PRIVATE MELOVIO_HAS_MASL=1)
+    endif()
+    if(MELOVIO_BUILD_APP)
+        target_sources(melovio_interface_test PRIVATE src/app/Theme.cpp src/app/GlTexture2D.cpp src/ui/CodeEditor.cpp)
+        target_include_directories(melovio_interface_test SYSTEM PRIVATE "${melovio_stb_dir}")
+        target_compile_definitions(melovio_interface_test PRIVATE MELOVIO_TEST_FONTS="${imgui_SOURCE_DIR}/misc/fonts")
+        target_link_libraries(melovio_interface_test PRIVATE melovio imgui_docking SDL3::SDL3 OpenGL::GL)
+    endif()
+endif()
+
+if(MELOVIO_BUILD_TESTS)
+    set_tests_properties(${melovio_tests} PROPERTIES TIMEOUT 600)
+    if(WIN32 AND TARGET melovio_interface_test AND TARGET SDL3-shared)
+        # Windows looks for it beside the program, and without it shows a message that stops a build server for good.
+        add_custom_command(TARGET melovio_interface_test POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL3-shared> $<TARGET_FILE_DIR:melovio_interface_test>)
     endif()
 endif()

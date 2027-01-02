@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ProjectState.hpp"
+#include "SongEdit.hpp"
 #include "UndoStack.hpp"
 
 #include <algorithm>
@@ -31,9 +32,12 @@ public:
     }
 
     std::uint64_t createdTrackId() const noexcept { return track_.id; }
+    /// Puts it right below another track instead of at the end.
+    void below(std::uint64_t track_id) noexcept { below_ = track_id; }
 
     bool execute() override {
-        proj_.tracks.push_back(track_);
+        auto at = std::find_if(proj_.tracks.begin(), proj_.tracks.end(), [&](const Track& t) { return t.id == below_; });
+        proj_.tracks.insert(at == proj_.tracks.end() ? at : at + 1, track_);
         proj_.selected_track_id = track_.id;
         proj_.markDirty();
         return true;
@@ -62,6 +66,29 @@ public:
 private:
     Project& proj_;
     Track track_;
+    std::uint64_t below_ = 0u;
+};
+
+/// Another place in the list of tracks.
+class MoveTrackCommand final : public ICommand {
+public:
+    MoveTrackCommand(Project& proj, std::size_t from, std::size_t to) : proj_(proj), from_(from), to_(to) {}
+    bool execute() override { return move(from_, to_); }
+    void undo() override { (void)move(to_, from_); }
+    std::string label() const override { return "Move Track"; }
+
+private:
+    bool move(std::size_t from, std::size_t to) {
+        auto& t = proj_.tracks;
+        if (from == to || from >= t.size() || to >= t.size()) return false;
+        const auto at = [&](std::size_t i) { return t.begin() + static_cast<std::ptrdiff_t>(i); };
+        if (from < to) std::rotate(at(from), at(from + 1u), at(to + 1u));
+        else std::rotate(at(to), at(from), at(from + 1u));
+        proj_.markDirty();
+        return true;
+    }
+    Project& proj_;
+    std::size_t from_, to_;
 };
 
 class DeleteTrackCommand final : public ICommand {
@@ -251,171 +278,6 @@ private:
     std::string desc_;
 };
 
-class SplitClipCommand final : public ICommand {
-public:
-    SplitClipCommand(Project& proj, std::uint64_t track_id, std::uint64_t clip_id, double split_sec)
-        : proj_(proj), track_id_(track_id), clip_id_(clip_id), split_sec_(split_sec) {
-        right_id_ = proj_.allocateId();
-    }
-
-    bool execute() override {
-        auto* t = proj_.findTrack(track_id_);
-        if (!t) return false;
-        for (auto& c : t->clips) {
-            if (c.id == clip_id_) {
-                if (split_sec_ <= c.start_sec + 0.01 ||
-                    split_sec_ >= c.start_sec + c.duration_sec - 0.01) {
-                    return false;
-                }
-                original_ = c;
-                did_split_ = true;
-
-                const double left_dur = split_sec_ - c.start_sec;
-                const double right_dur = c.duration_sec - left_dur;
-
-                Clip right = c;
-                right.id = right_id_;
-                right.start_sec = split_sec_;
-                right.duration_sec = right_dur;
-                right.source_offset_sec = c.source_offset_sec + left_dur;
-                right.fade_in_sec = 0.0;
-                right.fade_out_sec = std::min(c.fade_out_sec, right_dur * 0.5);
-
-                c.duration_sec = left_dur;
-                c.fade_in_sec = std::min(c.fade_in_sec, left_dur * 0.5);
-                c.fade_out_sec = 0.0;
-
-                t->clips.push_back(std::move(right));
-                proj_.selectSingleClip(right_id_);
-                proj_.markDirty();
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void undo() override {
-        if (!did_split_) return;
-        auto* t = proj_.findTrack(track_id_);
-        if (!t) return;
-        auto it = std::remove_if(t->clips.begin(), t->clips.end(),
-                                 [&](const Clip& c) { return c.id == right_id_; });
-        t->clips.erase(it, t->clips.end());
-        for (auto& c : t->clips) {
-            if (c.id == clip_id_) {
-                c = original_;
-                break;
-            }
-        }
-        proj_.selectSingleClip(clip_id_);
-        proj_.markDirty();
-    }
-
-    std::string label() const override { return "Split Clip"; }
-
-private:
-    Project& proj_;
-    std::uint64_t track_id_ = 0;
-    std::uint64_t clip_id_ = 0;
-    std::uint64_t right_id_ = 0;
-    double split_sec_ = 0.0;
-    Clip original_{};
-    bool did_split_ = false;
-};
-
-class DuplicateClipCommand final : public ICommand {
-public:
-    DuplicateClipCommand(Project& proj, std::uint64_t track_id, std::uint64_t clip_id)
-        : proj_(proj), track_id_(track_id), src_clip_id_(clip_id) {
-        dup_id_ = proj_.allocateId();
-    }
-
-    std::uint64_t duplicatedClipId() const noexcept { return dup_id_; }
-
-    bool execute() override {
-        auto* t = proj_.findTrack(track_id_);
-        if (!t) return false;
-        for (const auto& c : t->clips) {
-            if (c.id == src_clip_id_) {
-                Clip copy = c;
-                copy.id = dup_id_;
-                copy.start_sec = c.start_sec + c.duration_sec;
-                t->clips.push_back(std::move(copy));
-                did_dup_ = true;
-                proj_.selectSingleClip(dup_id_);
-                proj_.markDirty();
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void undo() override {
-        if (!did_dup_) return;
-        auto* t = proj_.findTrack(track_id_);
-        if (!t) return;
-        auto it = std::remove_if(t->clips.begin(), t->clips.end(),
-                                 [&](const Clip& c) { return c.id == dup_id_; });
-        t->clips.erase(it, t->clips.end());
-        proj_.selectSingleClip(src_clip_id_);
-        proj_.markDirty();
-    }
-
-    std::string label() const override { return "Duplicate Clip"; }
-
-private:
-    Project& proj_;
-    std::uint64_t track_id_ = 0;
-    std::uint64_t src_clip_id_ = 0;
-    std::uint64_t dup_id_ = 0;
-    bool did_dup_ = false;
-};
-
-class DeleteClipCommand final : public ICommand {
-public:
-    DeleteClipCommand(Project& proj, std::uint64_t track_id, std::uint64_t clip_id)
-        : proj_(proj), track_id_(track_id), clip_id_(clip_id) {}
-
-    bool execute() override {
-        auto* t = proj_.findTrack(track_id_);
-        if (!t) return false;
-        for (std::size_t i = 0u; i < t->clips.size(); ++i) {
-            if (t->clips[i].id == clip_id_) {
-                saved_ = t->clips[i];
-                saved_idx_ = i;
-                has_saved_ = true;
-                t->clips.erase(t->clips.begin() + static_cast<std::ptrdiff_t>(i));
-                if (proj_.selected_clip_id == clip_id_) proj_.selected_clip_id = 0u;
-                proj_.markDirty();
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void undo() override {
-        if (!has_saved_) return;
-        auto* t = proj_.findTrack(track_id_);
-        if (!t) return;
-        const std::size_t pos = std::min(saved_idx_, t->clips.size());
-        t->clips.insert(t->clips.begin() + static_cast<std::ptrdiff_t>(pos), saved_);
-        proj_.selectSingleClip(saved_.id);
-        proj_.markDirty();
-    }
-
-    std::string label() const override {
-        return has_saved_ ? ("Delete " + saved_.name) : "Delete Clip";
-    }
-
-private:
-    Project& proj_;
-    std::uint64_t track_id_ = 0;
-    std::uint64_t clip_id_ = 0;
-    std::size_t saved_idx_ = 0;
-    Clip saved_{};
-    bool has_saved_ = false;
-};
-
 class ModifyVocalTrackCommand final : public ICommand {
 public:
     ModifyVocalTrackCommand(Project& proj,
@@ -434,6 +296,8 @@ public:
             const std::uint64_t live_ver = t->vocal.content_version;
             const std::uint64_t live_ren = t->vocal.rendered_version;
             const std::uint64_t live_asset = t->vocal.rendered_asset_id;
+            clips_ = t->clips;
+            coverNewNotes(*t, before_.notes, after_.notes);
             t->vocal = after_;
             t->vocal.content_version = live_ver + 1u;
             t->vocal.rendered_version = live_ren;
@@ -453,6 +317,9 @@ public:
             t->vocal.content_version = live_ver + 1u;
             t->vocal.rendered_version = live_ren;
             t->vocal.rendered_asset_id = live_asset;
+            // The clips that made room for the notes go back too; their audio is the latest one.
+            for (auto& c : clips_) c.asset_id = live_asset;
+            t->clips = clips_;
             proj_.markDirty();
         }
     }
@@ -464,6 +331,7 @@ private:
     std::uint64_t track_id_ = 0;
     VocalTrackData before_;
     VocalTrackData after_;
+    std::vector<Clip> clips_;
     std::string desc_;
 };
 
@@ -485,6 +353,8 @@ public:
             const std::uint64_t live_ver = t->midi.content_version;
             const std::uint64_t live_ren = t->midi.rendered_version;
             const std::uint64_t live_asset = t->midi.rendered_asset_id;
+            clips_ = t->clips;
+            coverNewNotes(*t, before_.notes, after_.notes);
             t->midi = after_;
             t->midi.content_version = live_ver + 1u;
             t->midi.rendered_version = live_ren;
@@ -504,6 +374,9 @@ public:
             t->midi.content_version = live_ver + 1u;
             t->midi.rendered_version = live_ren;
             t->midi.rendered_asset_id = live_asset;
+            // The clips that made room for the notes go back too; their audio is the latest one.
+            for (auto& c : clips_) c.asset_id = live_asset;
+            t->clips = clips_;
             proj_.markDirty();
         }
     }
@@ -515,6 +388,7 @@ private:
     std::uint64_t track_id_ = 0;
     MidiTrackData before_;
     MidiTrackData after_;
+    std::vector<Clip> clips_;
     std::string desc_;
 };
 

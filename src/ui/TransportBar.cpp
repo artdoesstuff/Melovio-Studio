@@ -151,7 +151,8 @@ bool TransportBar::render() {
 
     ImGui::SameLine(0.0f, 12.0f);
     const auto lend_pos = melovio::engine::Transport::computePosition(loop_end, sr, cur_bpm, sig_num, sig_den);
-    const std::string loop_help = "Play the whole song again and again, " + std::to_string(std::max(1, lend_pos.bar - 1)) + " bars (L)";
+    const std::string loop_help = project_.loop_end_sec > project_.loop_start_sec ? "Play the chosen part again and again (L)\nDouble-click the top of the ruler to loop the whole song"
+        : "Play the whole song again and again, " + std::to_string(std::max(1, lend_pos.bar - 1)) + " bars (L)\nDrag along the top of the ruler to choose a part";
     if (iconButton("##loop", Icon::Loop, loop_help.c_str(), loop_enabled_, melovio::app::palette::kAccentBlue)) engine_.setLoopEnabled(loop_enabled_ = !loop_enabled_);
     ImGui::SameLine(0.0f, 4.0f);
     if (iconButton("##follow", Icon::Follow, "Keep the playing position in view (F)", project_.follow_playhead)) project_.follow_playhead = !project_.follow_playhead;
@@ -189,15 +190,30 @@ bool TransportBar::render() {
     // ---- BPM & Time Signature ----
     ImGui::SameLine(0.0f, 14.0f);
     ImGui::SetNextItemWidth(74.0f);
-    float shown_bpm = static_cast<float>(project_.bpm);
-    if (ImGui::DragFloat("BPM", &shown_bpm, 0.25f, 20.0f, 360.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-        project_.bpm = static_cast<double>(shown_bpm);
-        project_.markDirty();
+    // The song follows once the new tempo is chosen, in one step to undo.
+    if (!bpm_held_) bpm_ = static_cast<float>(project_.bpm);
+    ImGui::DragFloat("BPM", &bpm_, 0.25f, 20.0f, 360.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    bpm_held_ = ImGui::IsItemActive();
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        melovio::state::SongEdit edit(project_);
+        melovio::state::setTempo(project_, static_cast<double>(bpm_));
+        edit.commit(studio_.undo, "Change Tempo");
     }
+    hint("Tempo. Notes and clips stay at their bar and beat; recordings keep their speed.");
 
+    const auto signature = [&](int num, int den) {
+        melovio::state::SongEdit edit(project_);
+        project_.time_sig_num = num;
+        project_.time_sig_den = den;
+        edit.commit(studio_.undo, "Change Time Signature");
+    };
     ImGui::SameLine(0.0f, 10.0f);
     ImGui::SetNextItemWidth(40.0f);
-    if (ImGui::DragInt("##SigNum", &project_.time_sig_num, 0.1f, 1, 16, "%d", ImGuiSliderFlags_AlwaysClamp)) project_.markDirty();
+    if (!beats_held_) beats_ = project_.time_sig_num;
+    ImGui::DragInt("##SigNum", &beats_, 0.1f, 1, 16, "%d", ImGuiSliderFlags_AlwaysClamp);
+    beats_held_ = ImGui::IsItemActive();
+    if (ImGui::IsItemDeactivatedAfterEdit()) signature(beats_, project_.time_sig_den);
+    hint("Time signature");
     ImGui::SameLine(0.0f, 2.0f);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("/");
@@ -205,10 +221,7 @@ bool TransportBar::render() {
     ImGui::SetNextItemWidth(48.0f);
     int den = 1;
     for (int i = 0; i < 4; ++i) if (kDenValues[i] == project_.time_sig_den) den = i;
-    if (ImGui::Combo("##SigDen", &den, kDenLabels, 4)) {
-        project_.time_sig_den = kDenValues[den];
-        project_.markDirty();
-    }
+    if (ImGui::Combo("##SigDen", &den, kDenLabels, 4)) signature(project_.time_sig_num, kDenValues[den]);
 
     // ---- At the right edge: the device and the loudness ----
     const float pk_l = linearToMeterNorm(tel.master_peak_l.load(std::memory_order_relaxed));

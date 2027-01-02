@@ -88,7 +88,7 @@ bool duplicateMaslShot(std::string& source, std::size_t shot_index);
 /// Deletes a shot block (refuses when only 1 shot remains).
 bool deleteMaslShot(std::string& source, std::size_t shot_index);
 
-/// Parses all `keyframes(...)` calls with >= 2 literal stops.
+/// Parses all `keyframes(...)` calls whose times and values are all numbers.
 std::vector<MaslKeyframeTrack> parseMaslKeyframeTracks(const std::string& source);
 
 /// Formats a `keyframes(...)` call sorted by time (clamped to 255 stops, no ease on stop 0).

@@ -49,9 +49,10 @@ private:
 
 /// The file kinds of Studio.
 namespace files {
-inline const FileFilters anything{{"Everything Studio opens", "mvp;mid;midi;wav;mp3;flac;ogg;m4a;aiff;opus;wscore;wcp;txt;lrc;wvb;mvc;wvc;sf2;winst;wsfx;masl;mssl;msobj;msscene;msvsm;mtheme;mstyle"},
+inline const FileFilters anything{{"Everything Studio opens", "mvp;mid;midi;wav;mp3;flac;ogg;m4a;aiff;opus;wscore;wcp;txt;lrc;wvb;mvc;wvc;sf2;winst;wsfx;wscene;masl;mssl;msobj;msscene;msvsm;mtheme;mstyle"},
                                   {"Melovio Project", "mvp"}};
 inline const FileFilters audio{{"Audio", "wav;mp3;flac;ogg;m4a;aiff;opus"}};
+inline const FileFilters pictures{{"Pictures", "png;jpg;jpeg;bmp;tga"}};
 inline const FileFilters wav{{"WAV Audio", "wav"}};
 inline const FileFilters mixdown{{"WAV Audio", "wav"}, {"FLAC Audio", "flac"}, {"MP3 Audio", "mp3"}, {"OGG Vorbis", "ogg"}};
 inline const FileFilters midi{{"MIDI File", "mid;midi"}};

@@ -15,7 +15,7 @@ namespace melovio::app {
 enum class Command {
     None, New, Open, Save, SaveAs, ImportAudio, ImportMidi, OpenScore, SongToScore,
     ExportAudio, ExportMidi, ExportScore, ExportWauvio, AudioSettings, Undo, Redo, Quit,
-    Palette, Welcome, Shortcuts, Preferences, About
+    Palette, Welcome, Manual, Shortcuts, Preferences, About
 };
 
 /// Presets for the 4-zone Animate studio layout.

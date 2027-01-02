@@ -1,5 +1,7 @@
 #include "ProjectSerializer.hpp"
 
+#include "SongEdit.hpp"
+
 #include "../engine/AudioImporter.hpp"
 
 #include <wauvio/fx.hpp>
@@ -58,6 +60,9 @@ Clip clipFromFile(const format::MvpClip& m, std::uint64_t id) {
     c.gain = finite(m.gain, 0.0f, 4.0f, 1.0f);
     return c;
 }
+
+/// `Extra::track` of what belongs to no track.
+constexpr std::int32_t kWholeProject = -1;
 
 /// True when a clip's audio is not (or no longer) what its file on disk holds.
 bool needsEmbedding(const AudioAsset& a) {
@@ -179,7 +184,7 @@ doc_ns::Document documentFromFile(const Doc& in) {
 
 doc_ns::Document fromStudioV3(const doc_ns::studio_v3::Document& in) {
     doc_ns::Document d = documentFromFile(in);
-    d.masl = {in.masl.script_path, in.masl.enabled, in.masl.time_offset_sec, in.masl.preview_width, in.masl.preview_height, {}};
+    d.masl = {in.masl.script_path, in.masl.enabled, in.masl.time_offset_sec, in.masl.preview_width, in.masl.preview_height, {}, {}};
     for (const auto& a : in.embedded_assets) {
         doc_ns::Asset o;
         o.display_name = a.display_name;
@@ -209,7 +214,7 @@ doc_ns::Document fromStudioV6(const doc_ns::studio_v6::Document& in) {
     d.mastering = in.mastering;
     d.score_text = in.score_text;
     d.score_dir = in.score_dir;
-    d.masl = {in.masl.script_path, in.masl.enabled, in.masl.time_offset_sec, in.masl.preview_width, in.masl.preview_height, {}};
+    d.masl = {in.masl.script_path, in.masl.enabled, in.masl.time_offset_sec, in.masl.preview_width, in.masl.preview_height, {}, {}};
     return d;
 }
 
@@ -342,6 +347,7 @@ doc_ns::Document projectToDocument(const Project& project) {
         for (const auto& c : t.clips) {
             auto mc = clipToFile(c);
             // Vocal and MIDI tracks only keep where their clips are: the audio is rendered again after loading.
+            if (playsNotes(t)) mc.source_offset_sec = c.start_sec;
             const auto a = (t.type == TrackType::Audio) ? project.findAsset(c.asset_id) : nullptr;
             if (a) {
                 mc.audio_path = a->source_path;
@@ -369,6 +375,11 @@ doc_ns::Document projectToDocument(const Project& project) {
         if (RetuneData r = t.vocal.retune; r != RetuneData{})
             eachRetuneSetting(r, [&](const char* name, double& x) { d.extras.push_back({static_cast<std::int32_t>(d.tracks.size()), name, x, {}}); });
         d.tracks.push_back(std::move(o));
+    }
+    if (!project.masl.node_graph_path.empty()) d.extras.push_back({kWholeProject, "node_graph", 0.0, project.masl.node_graph_path});
+    if (project.loop_end_sec > project.loop_start_sec) {
+        d.extras.push_back({kWholeProject, "loop_start", project.loop_start_sec, {}});
+        d.extras.push_back({kWholeProject, "loop_end", project.loop_end_sec, {}});
     }
     return d;
 }
@@ -511,6 +522,14 @@ bool loadProjectMvp(Project& project, const std::string& path, std::uint32_t sam
         loaded.tracks[i].sidechain.key_track = trackId(d.tracks[i].sidechain_key);
     }
 
+    for (const auto& e : d.extras) {
+        if (e.track != kWholeProject) continue;
+        if (e.name == "node_graph") loaded.masl.node_graph_path = e.text;
+        else if (e.name == "loop_start") loaded.loop_start_sec = finite(e.number, 0.0, 1e6, 0.0);
+        else if (e.name == "loop_end") loaded.loop_end_sec = finite(e.number, 0.0, 1e6, 0.0);
+    }
+    for (auto& t : loaded.tracks) alignNotesWithClips(loaded, t);
+
     if (!loaded.tracks.empty()) loaded.selected_track_id = loaded.tracks.front().id;
     loaded.markEngineDirty();
     project = std::move(loaded);
@@ -578,6 +597,7 @@ format::MvpDocument projectToWauvio(const Project& project, std::vector<std::str
 
         for (const auto& c : t.clips) {
             auto mc = clipToFile(c);
+            if (playsNotes(t)) mc.source_offset_sec = c.start_sec;
             const auto a = plays_itself ? nullptr : project.findAsset(c.asset_id);
             if (a) {
                 mc.audio_path = a->source_path;

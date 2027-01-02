@@ -34,7 +34,7 @@ const std::vector<std::string>& soundNames(bool kits) {
         std::array<std::vector<std::string>, 2> names;
         for (const auto& e : melovio::engine::instrumentCatalog()) {
             const bool kit = std::string(e.family) == "percussion" && wauvio::instruments::create_kit_by_name(e.name) != nullptr;
-            names[kit ? 1u : 0u].push_back(e.name);
+            names[kit ? 1u : 0u].push_back(e.title);
         }
         return names;
     }();

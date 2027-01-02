@@ -72,6 +72,8 @@ struct Clip {
     double fade_out_sec = 0.0;
     float gain = 1.0f;
     bool selected = false;
+
+    bool operator==(const Clip&) const = default;
 };
 
 /// Single vocal note on a Yune Vocal Synth track.
@@ -105,6 +107,8 @@ struct VocalNoteData {
     std::string persona;                ///< Another persona for this note alone; "" = the track's
     float persona_amount = 1.0f;
     std::vector<std::pair<std::string, float>> style;   ///< Fields of the voice's Style, by name, for this note alone
+
+    bool operator==(const VocalNoteData&) const = default;
 };
 
 /// Another harmony voice next to the first one.
@@ -254,6 +258,8 @@ struct MidiNoteData {
     float bend = 0.0f;                  ///< Semitones, for the whole note
     std::vector<std::pair<double, double>> bend_curve;    ///< Seconds from the start -> semitones
     std::vector<std::pair<double, double>> level_curve;   ///< Seconds from the start -> factor on the level
+
+    bool operator==(const MidiNoteData&) const = default;
 };
 
 /// Where a MIDI track's sound comes from. Stored by number: only append.
@@ -400,6 +406,7 @@ struct MaslAnimationState {
     int preview_width = 1280;
     int preview_height = 720;
     std::vector<std::string> open_scripts; ///< Additional/all open .masl script paths for cross-script editing
+    std::string node_graph_path;           ///< The .msvsm graph that is open
 };
 
 inline std::array<float, 4> defaultColorForTrackType(TrackType t, std::size_t index) noexcept {
@@ -428,6 +435,7 @@ public:
     std::int32_t time_sig_num = 4;
     std::int32_t time_sig_den = 4;
     std::uint32_t sample_rate = 48000;
+    double loop_start_sec = 0.0, loop_end_sec = 0.0;   ///< The part that loops; an end at the start = the whole song
     std::vector<Track> tracks;
     std::unordered_map<std::uint64_t, std::shared_ptr<AudioAsset>> assets;
     float master_gain = 0.85f;

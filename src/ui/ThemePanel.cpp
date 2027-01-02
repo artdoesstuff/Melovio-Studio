@@ -81,7 +81,7 @@ void ThemePanel::choose(const Choice& c) {
             file_.clear();
             editable_ = false;
             text_ = t.source;
-            editor_.reload();
+            editor_.resetViewState();
             use(std::make_shared<Theme>(t), c.key);
         }
         return;
@@ -104,7 +104,8 @@ void ThemePanel::choose(const Choice& c) {
         text_.assign(std::istreambuf_iterator<char>(in), {});
         if (text_.size() > kMostText) text_.clear();
     }
-    editor_.reload();
+    if (c.key == key_) editor_.reload();
+    else editor_.resetViewState();
     if (r.ok) use(std::make_shared<Theme>(std::move(r.theme)), c.key);
     else {
         key_ = c.key;
@@ -364,7 +365,10 @@ void ThemePanel::render() {
             for (std::size_t i = 0u; i < melovio::theme::kTokens; ++i) out.emplace_back(melovio::theme::tokenName(static_cast<Token>(i)));
             return out;
         }();
+        // Each theme has a text field of its own, so that undoing in one never brings back the text of another.
+        ImGui::PushID(key_.c_str());
         if (editor_.render("##ThemeText", text_, ImGui::GetContentRegionAvail(), CodeLanguage::Theme, error_line_, !editable_, names)) write_at_ = ImGui::GetTime() + 0.35;
+        ImGui::PopID();
         ImGui::TableNextColumn();
         ImGui::BeginDisabled(!editable_);
         renderColors();

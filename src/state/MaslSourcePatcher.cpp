@@ -29,8 +29,10 @@ bool isHorizSpace(char c) noexcept {
 }
 
 bool isRecognizedDrawFn(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 8> kDrawFns = {
-        "rect", "rounded_rect", "circle", "line", "text", "gradient_rect", "shader_rect", "scene3d"
+    static constexpr std::array<std::string_view, 23> kDrawFns = {
+        "rect", "rounded_rect", "circle", "line", "text", "gradient_rect", "shader_rect", "scene3d",
+        "star", "poly", "arc", "radial_gradient", "blit", "mist", "sunburst", "stripes", "halftone", "grid_pattern", "scanlines",
+        "rings_pattern", "polygon", "bezier", "particles"
     };
     for (std::string_view fn : kDrawFns) {
         if (name == fn) return true;
@@ -307,6 +309,19 @@ std::string formatFloatFixedTrim(float v, int decimals) {
 
 } // namespace
 
+int ParsedMaslCall::positionIndex() const {
+    if (fn_name == "text" || fn_name == "blit") return 1;
+    if (fn_name == "polygon" || fn_name == "bezier" || fn_name == "particles") return -1;
+    return 0;
+}
+
+bool ParsedMaslCall::hasSize() const {
+    const int at = positionIndex();
+    if (at < 0 || fn_name == "circle" || fn_name == "line" || fn_name == "text" || fn_name == "star" || fn_name == "poly" || fn_name == "arc" ||
+        fn_name == "radial_gradient") return false;
+    return positional(static_cast<std::size_t>(at) + 3u) != nullptr;
+}
+
 const MaslParsedArg* ParsedMaslCall::positional(std::size_t pos_idx) const {
     std::size_t cur = 0u;
     for (const auto& a : args) {
@@ -336,8 +351,15 @@ const std::vector<MaslPreset>& maslPresetCatalog() {
         {"accent_card",       "Accent Card",            "Shapes",     "Rounded dark slate card with soft violet border", false},
         {"solid_rect",        "Solid Rect",             "Shapes",     "Solid mint-cyan rectangle", false},
         {"accent_line",       "Accent Line",            "Shapes",     "Horizontal amber-gold rule", false},
+        {"star",              "Star",                   "Shapes",     "Yellow star", false},
+        {"beat_ring",         "Ring on the Beat",       "Shapes",     "A ring that jumps with every beat of the song", false},
+        {"level_bars",        "Bars of the Song",       "Shapes",     "Three bars for the low, middle and high sounds", false},
         {"title_block",       "Title Block",            "Typography", "Centered display heading text", false},
         {"backdrop_gradient", "Backdrop Gradient",      "Background", "Full-canvas diagonal studio gradient", true},
+        {"sunburst",          "Sunburst",               "Background", "Rays that turn slowly", true},
+        {"grid",              "Grid",                   "Background", "Fine lines over the whole picture", true},
+        {"sparks",            "Floating Lights",        "Background", "Small lights that rise", true},
+        {"confetti",          "Confetti",               "Background", "Paper that falls and turns", true},
         {"shader_layer",      "Shader Layer (.mssl)",   "Shaders",    "Embedded MSSL custom shader panel", false},
         {"scene3d_layer",     "3D Scene (.msscene)",    "3D",         "Full-canvas procedural SDF 3D scene", true},
     };
@@ -391,6 +413,21 @@ std::string formatMaslPreset(std::size_t preset_index,
     if (id == "backdrop_gradient") {
         return "gradient_rect(0, 0, width, height, stops: (#0B0C0F @ 0.0, #1A1C22 @ 1.0), angle: 135)";
     }
+    const std::string at = formatMaslNumber(cx) + ", " + formatMaslNumber(cy);
+    if (id == "star") return "star(" + at + ", 90, 40, points: 5, fill: #FFD93D)";
+    if (id == "beat_ring") return "circle(" + at + ", 120 + 40 * beat, stroke: #38D9C8, stroke_width: 6)";
+    if (id == "level_bars") {
+        float x = 0.0f, y = 0.0f;
+        boxTopLeft(260.0f, 240.0f, x, y);
+        const std::string bottom = formatMaslNumber(y + 240.0f);
+        return "for i in 0..3 { let level = i == 0 ? bass : i == 1 ? audio_mid : audio_high  rounded_rect(" + formatMaslNumber(x) +
+               " + i * 90, " + bottom + " - 20 - 220 * level, 80, 20 + 220 * level, r: 10, fill: #38D9C8) }";
+    }
+    if (id == "sunburst") return "sunburst(0, 0, width, height, cx: " + formatMaslNumber(cw * 0.5f) + ", cy: " + formatMaslNumber(ch * 0.5f) +
+                                 ", rays: 16, rot: time * 10, color_a: #2A3350, color_b: #1B2138)";
+    if (id == "grid") return "grid_pattern(0, 0, width, height, cell: 80, color: #FFFFFF18, major_color: #FFFFFF30)";
+    if (id == "sparks") return "particles(90, seed: 4, x: 0, y: 0, w: width, h: height, vx: 0, vy: -60, size: 5, t: time, color: #FFD9A0, shape: circle)";
+    if (id == "confetti") return "particles(120, seed: 7, x: 0, y: 0, w: width, h: height, vx: 20, vy: 140, size: 9, t: time, color: #FF6B6B, color_b: #4D96FF, shape: confetti)";
     if (id == "shader_layer") {
         float x = 0.0f, y = 0.0f;
         boxTopLeft(400.0f, 260.0f, x, y);
@@ -572,50 +609,9 @@ MaslInsertResult insertMaslStatementInShot(std::string& source,
     return res;
 }
 
-ParsedMaslCall parseMaslCallAtLine(const std::string& source, int line_1based) {
-    ParsedMaslCall out{};
-    if (line_1based <= 0 || source.empty()) return out;
-
-    const std::size_t ls = findLineOffset(source, line_1based);
-    if (ls >= source.size()) return out;
-    std::size_t le = source.find('\n', ls);
-    if (le == std::string::npos) le = source.size();
-
-    // Locate recognized draw call on this line
-    std::size_t i = ls;
-    bool found = false;
-    while (i < le) {
-        if (skipComment(source, i)) continue;
-        if (source[i] == '"') {
-            i = skipString(source, i);
-            continue;
-        }
-        if (isIdentStart(source[i])) {
-            const std::size_t id_s = i;
-            while (i < le && isIdentChar(source[i])) ++i;
-            const std::string_view word(source.data() + id_s, i - id_s);
-            if (isRecognizedDrawFn(word)) {
-                std::size_t p = i;
-                while (p < le && isHorizSpace(source[p])) ++p;
-                if (p < le && source[p] == '(') {
-                    const std::size_t rp = findMatchingDelim(source, p, '(', ')');
-                    if (rp != std::string::npos) {
-                        out.fn_name = std::string(word);
-                        out.start_line = line_1based;
-                        out.call_start = id_s;
-                        out.lparen_pos = p;
-                        out.rparen_pos = rp;
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        ++i;
-    }
-    if (!found) return out;
-
+namespace {
+/// Reads what stands between the brackets of a call.
+void splitArgs(const std::string& source, ParsedMaslCall& out) {
     // Split top-level comma-separated arguments inside (...)
     std::size_t arg_start = out.lparen_pos + 1u;
     int depth_paren = 0;
@@ -668,6 +664,71 @@ ParsedMaslCall parseMaslCallAtLine(const std::string& source, int line_1based) {
     }
     pushArg(arg_start, out.rparen_pos);
     out.valid = true;
+}
+} // namespace
+
+ParsedMaslCall parseMaslCallAtLine(const std::string& source, int line_1based) {
+    ParsedMaslCall out{};
+    if (line_1based <= 0 || source.empty()) return out;
+
+    const std::size_t ls = findLineOffset(source, line_1based);
+    if (ls >= source.size()) return out;
+    std::size_t le = source.find('\n', ls);
+    if (le == std::string::npos) le = source.size();
+
+    // Locate recognized draw call on this line
+    std::size_t i = ls;
+    bool found = false;
+    while (i < le) {
+        if (skipComment(source, i)) continue;
+        if (source[i] == '"') {
+            i = skipString(source, i);
+            continue;
+        }
+        if (isIdentStart(source[i])) {
+            const std::size_t id_s = i;
+            while (i < le && isIdentChar(source[i])) ++i;
+            const std::string_view word(source.data() + id_s, i - id_s);
+            if (isRecognizedDrawFn(word)) {
+                std::size_t p = i;
+                while (p < le && isHorizSpace(source[p])) ++p;
+                if (p < le && source[p] == '(') {
+                    const std::size_t rp = findMatchingDelim(source, p, '(', ')');
+                    if (rp != std::string::npos) {
+                        out.fn_name = std::string(word);
+                        out.start_line = line_1based;
+                        out.call_start = id_s;
+                        out.lparen_pos = p;
+                        out.rparen_pos = rp;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        ++i;
+    }
+    if (!found) return out;
+
+    splitArgs(source, out);
+    return out;
+}
+
+ParsedMaslCall parseMaslCallAt(const std::string& source, std::size_t name_start) {
+    ParsedMaslCall out{};
+    std::size_t p = name_start;
+    while (p < source.size() && isIdentChar(source[p])) ++p;
+    out.fn_name = source.substr(name_start, p - name_start);
+    while (p < source.size() && isHorizSpace(source[p])) ++p;
+    if (out.fn_name.empty() || p >= source.size() || source[p] != '(') return out;
+    const std::size_t rp = findMatchingDelim(source, p, '(', ')');
+    if (rp == std::string::npos) return out;
+    out.start_line = countLinesUpTo(source, name_start);
+    out.call_start = name_start;
+    out.lparen_pos = p;
+    out.rparen_pos = rp;
+    splitArgs(source, out);
     return out;
 }
 
@@ -737,6 +798,40 @@ std::string formatMaslCoordForArg(const MaslParsedArg& arg,
         return std::string(axis_name) + " * " + formatFloatFixedTrim(ratio, 4);
     }
     return formatMaslNumber(new_px);
+}
+
+bool maslColorOf(const std::string& source, const MaslParsedArg& arg, float rgba[4]) {
+    if (arg.is_color) { std::copy(arg.rgba, arg.rgba + 4, rgba); return true; }
+    std::string name = arg.raw_value;
+    float alpha = 1.0f;
+    if (name.rfind("with_alpha(", 0) == 0 && name.back() == ')') {
+        const auto comma = name.find(',');
+        if (comma == std::string::npos) return false;
+        std::string a = name.substr(comma + 1u, name.size() - comma - 2u);
+        a.erase(0, std::min(a.find_first_not_of(" \t"), a.size()));
+        if (!parseFloatExact(a, alpha)) return false;
+        name = name.substr(11u, comma - 11u);
+    }
+    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    name.erase(0, std::min(name.find_first_not_of(" \t"), name.size()));
+    while (!name.empty() && !word(name.back())) name.pop_back();
+    if (name.empty() || !std::all_of(name.begin(), name.end(), word)) return false;
+    const auto palette = source.find("palette");
+    const auto end = palette == std::string::npos ? palette : source.find('}', palette);
+    if (end == std::string::npos) return false;
+    for (auto at = source.find(name, palette); at < end; at = source.find(name, at + 1u)) {
+        if (word(source[at - 1u])) continue;
+        auto k = source.find_first_not_of(" \t", at + name.size());
+        if (k >= end || source[k] != ':') continue;
+        k = source.find_first_not_of(" \t", k + 1u);
+        if (k >= end || source[k] != '#') return false;
+        auto stop = k + 1u;
+        while (stop < end && std::isxdigit(static_cast<unsigned char>(source[stop]))) ++stop;
+        if (!parseHexColor(std::string_view(source).substr(k, stop - k), rgba)) return false;
+        rgba[3] *= alpha;
+        return true;
+    }
+    return false;
 }
 
 std::string formatMaslColor(const float rgba[4], bool prefer_with_alpha) {

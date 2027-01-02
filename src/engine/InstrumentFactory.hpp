@@ -26,9 +26,11 @@ std::shared_ptr<wauvio::music::SamplerInstrument> makeSampler(const melovio::sta
 
 struct CatalogEntry {
     const char* family;
-    const char* name;
+    const char* name;           ///< one word, as scores write it: "TenorSaxophone", "smoky_tenor_sax"
+    const char* title;          ///< as the screens show it and projects keep it. Wauvio finds both
+    const char* tags;           ///< words to find it by: "wind, warm, jazz"
 };
-/// Every instrument and drum kit of Wauvio, with its family.
+/// Every instrument and drum kit of Wauvio, and the variants of them that it makes from .winst texts.
 const std::vector<CatalogEntry>& instrumentCatalog();
 
 /// Wauvio's instruments for the 128 General MIDI programs.

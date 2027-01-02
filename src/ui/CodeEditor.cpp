@@ -257,7 +257,10 @@ bool CodeEditor::render(const char* id,
     pending_step_over_ = false;
 
     if (reload_) {
-        if (ImGuiInputTextState* state = ImGui::GetInputTextState(input_id)) state->ReloadUserBufAndKeepSelection();
+        // ImGui has no copy of a text that can't be changed: it reads the text itself at every frame. Asked to reload one,
+        // it would compare the new text with a copy that isn't there, and crash.
+        if (ImGuiInputTextState* state = ImGui::GetInputTextState(input_id); state && !read_only && !(state->Flags & ImGuiInputTextFlags_ReadOnly))
+            state->ReloadUserBufAndKeepSelection();
         reload_ = false;
     }
     if (is_active && !read_only) {

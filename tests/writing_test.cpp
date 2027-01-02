@@ -174,6 +174,42 @@ static int humBecomesASong() {
     return 0;
 }
 
+/// Every name that Studio shows or writes into a score is the instrument it says.
+static int everyInstrumentIsFoundByItsNames() {
+    const auto& reg = wauvio::instruments::ensure_builtin_instruments_registered();
+    std::set<std::string> ids;
+    std::size_t variants = 0u;
+    for (const auto& e : melovio::engine::instrumentCatalog()) {
+        CHECK(ids.insert(e.name).second);
+        if (wauvio::instruments::create_kit_by_name(e.name)) continue;
+        const auto* a = reg.find_instrument(e.name);
+        const auto* b = reg.find_instrument(e.title);
+        CHECK(a && a == b);
+        if (a->base_type != "Winst") continue;
+        ++variants;
+        CHECK(e.tags[0] && a->display_name == e.title);
+        const auto inst = wauvio::instruments::create_by_name(e.title);
+        CHECK(inst && inst->name == e.title);
+    }
+    CHECK(variants == 500u);
+
+    // One of them plays in a project and leaves it as its nearest General MIDI sound.
+    melovio::state::MidiTrackData midi;
+    midi.instrument_name = "Romantic Solo Violin";
+    midi.notes = {{}};
+    midi.notes[0].midi_note = 69;
+    midi.notes[0].duration_sec = 0.5;
+    const auto r = melovio::engine::MidiRenderWorker::renderTrackSync(0u, midi, 48000u);
+    CHECK(r.asset && r.warning.empty());
+    float peak = 0.0f;
+    for (const float x : r.asset->left) peak = std::max(peak, std::fabs(x));
+    CHECK(peak > 0.01f);
+    CHECK(melovio::engine::midiProgramOf(midi) == 40);
+    midi.instrument_name = "Old Music Box";
+    CHECK(melovio::engine::midiProgramOf(midi) == 10);
+    return 0;
+}
+
 static int everySoundSourcePlays() {
     MidiTrackData m;
     const auto note = [](double start, int pitch) {
@@ -270,6 +306,7 @@ int main() {
     RUN(addsAndTakesAwaySongs);
     RUN(composerBecomesTracks);
     if (voices) RUN(humBecomesASong);
+    RUN(everyInstrumentIsFoundByItsNames);
     RUN(everySoundSourcePlays);
     RUN(masteredExportsAreLoudAndMarked);
     return 0;

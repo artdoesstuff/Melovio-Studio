@@ -16,7 +16,9 @@
 namespace melovio::ui {
 
 namespace {
-constexpr const char* kSnapNames[4] = {"1/4", "1/8", "1/16", "Off"};
+using Hand = NoteHand<melovio::state::MidiNoteData>;
+
+constexpr double kMinZoom = 8.0, kMaxZoom = 1600.0;      // pixels per second
 
 bool isBlackKey(int midi) noexcept {
     const int n = midi % 12;
@@ -31,7 +33,7 @@ std::string midiNoteName(int midi) {
 const std::vector<std::string>& allInstrumentNames() {
     static const std::vector<std::string> names = [] {
         std::vector<std::string> v;
-        for (const auto& e : melovio::engine::instrumentCatalog()) v.emplace_back(e.name);
+        for (const auto& e : melovio::engine::instrumentCatalog()) v.emplace_back(e.title);
         return v;
     }();
     return names;
@@ -64,21 +66,31 @@ melovio::state::Track* MidiEditorView::resolveActiveMidiTrack() {
     return nullptr;
 }
 
-void MidiEditorView::deleteSelectedNote() {
-    if (selected_note_id_ == 0u) return;
-    auto* tr = resolveActiveMidiTrack();
-    if (!tr) return;
-    auto before = tr->midi;
-    auto after = tr->midi;
-    const auto old_sz = after.notes.size();
-    after.notes.erase(std::remove_if(after.notes.begin(), after.notes.end(),
-                                     [&](const auto& n) { return n.id == selected_note_id_; }),
-                      after.notes.end());
-    if (after.notes.size() != old_sz) {
-        selected_note_id_ = 0u;
-        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyMidiTrackCommand>(
-            project_, tr->id, std::move(before), std::move(after), "Delete MIDI Note"));
-    }
+void MidiEditorView::notesChanged(melovio::state::Track& t, std::vector<melovio::state::MidiNoteData> before, const char* what) {
+    auto was = t.midi;
+    was.notes = std::move(before);
+    undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyMidiTrackCommand>(project_, t.id, std::move(was), t.midi, what));
+}
+
+void MidiEditorView::act(Act a) {
+    auto* t = resolveActiveMidiTrack();
+    if (!t) return;
+    auto before = t->midi.notes;
+    const char* what = hand_.act(a, t->midi.notes, project_, Grid(project_.bpm, project_.time_sig_num, project_.time_sig_den, snap_), studio_.playheadSec(), 0, 127);
+    if (!what) return;
+    notesChanged(*t, std::move(before), what);
+    if (a >= Act::Up && a <= Act::OctaveDown)
+        for (const auto& n : t->midi.notes) if (n.id == hand_.main()) hear(*t, n);
+}
+
+void MidiEditorView::hear(const melovio::state::Track& t, melovio::state::MidiNoteData n) {
+    n.start_sec = 0.0;
+    n.duration_sec = std::clamp(n.duration_sec, 0.15, 0.6);
+    auto midi = t.midi;
+    midi.notes = {std::move(n)};
+    studio_.hear([midi = std::move(midi), sr = static_cast<std::uint32_t>(std::max(8000, studio_.sampleRate()))] {
+        return melovio::engine::MidiRenderWorker::renderTrackSync(0u, midi, sr).asset;
+    });
 }
 
 MidiEditorActions MidiEditorView::render() {
@@ -105,29 +117,14 @@ MidiEditorActions MidiEditorView::render() {
 
     const auto& tel = engine_.telemetry();
     const std::uint32_t sr = std::max<std::uint32_t>(1u, tel.sample_rate.load(std::memory_order_relaxed));
-    const double bpm = std::clamp(tel.bpm.load(std::memory_order_relaxed), 20.0, 999.0);
-    const int sig_num = std::max(1, tel.time_sig_num.load(std::memory_order_relaxed));
-    const int sig_den = std::max(1, tel.time_sig_den.load(std::memory_order_relaxed));
+    const Grid grid(project_.bpm, project_.time_sig_num, project_.time_sig_den, snap_);
+    const double beat_sec = grid.beat;
+    const int sig_num = grid.beats;
     const bool playing = tel.is_playing.load(std::memory_order_relaxed);
-    const double beat_sec = (60.0 / bpm) * (4.0 / static_cast<double>(sig_den));
     const double playhead_sec =
         static_cast<double>(tel.playhead_samples.load(std::memory_order_relaxed)) / static_cast<double>(sr);
 
-    auto gridUnit = [&]() -> double {
-        if (snap_idx_ == 3) return 0.0;
-        const double div = (snap_idx_ == 0) ? 1.0 : (snap_idx_ == 1) ? 0.5 : 0.25;
-        return beat_sec * div;
-    };
-    auto snapFloor = [&](double s) -> double {
-        if (s < 0.0) s = 0.0;
-        const double g = gridUnit();
-        return (g > 1e-6) ? (std::floor(s / g) * g) : s;
-    };
-    auto snapRound = [&](double s) -> double {
-        if (s < 0.0) s = 0.0;
-        const double g = gridUnit();
-        return (g > 1e-6) ? std::max(0.0, std::round(s / g) * g) : s;
-    };
+    hand_.tidy(tr->midi.notes);
 
     // ---- Top Toolbar ----
     ImGui::SetNextItemWidth(124.0f);
@@ -140,11 +137,16 @@ MidiEditorActions MidiEditorView::render() {
     }
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(64.0f);
-    ImGui::Combo("Snap", &snap_idx_, kSnapNames, 4);
+    snapCombo(snap_);
+    ImGui::SameLine();
+    const double grid_w = std::max(100.0, static_cast<double>(ImGui::GetWindowWidth()) - 90.0);
+    if (zoomButtons(pixels_per_sec_, scroll_sec_, grid_w, kMinZoom, kMaxZoom)) fit_ = true;
+    ImGui::SameLine();
+    ImGui::Checkbox("Hear notes", &studio_.hear_notes);
+    hint("Plays a note when you add it, click it or move it up or down");
 
     ImGui::SameLine();
-    if (ImGui::Button("Add Demo Chords")) {
+    if (ImGui::Button("Demo")) {
         auto before = tr->midi;
         auto after = tr->midi;
         static constexpr int kChords[4][3] = {{60,64,67}, {65,69,72}, {67,71,74}, {60,64,67}};
@@ -164,8 +166,9 @@ MidiEditorActions MidiEditorView::render() {
     }
 
     ImGui::SameLine();
-    ImGui::BeginDisabled(selected_note_id_ == 0u);
-    if (ImGui::Button("Delete Note")) deleteSelectedNote();
+    ImGui::BeginDisabled(hand_.count() == 0u);
+    if (ImGui::Button("Delete")) act(Act::Delete);
+    hint("Deletes the selected notes (Delete)");
     ImGui::EndDisabled();
 
     ImGui::SameLine();
@@ -173,11 +176,11 @@ MidiEditorActions MidiEditorView::render() {
     ImGui::SameLine();
     if (ImGui::Button("Export .mid")) actions.request_export_midi = true;
 
-    ImGui::SameLine();
+    flow("1000 notes, 1000 selected");
     if (midi_worker_.isTrackRendering(tr->id)) {
         ImGui::TextColored(skin4(0.95f, 0.78f, 0.28f, 1.0f), "Rendering...");
     } else {
-        ImGui::TextColored(skin4(0.36f, 0.86f, 0.65f, 1.0f), "%zu notes", tr->midi.notes.size());
+        ImGui::TextColored(skin4(0.36f, 0.86f, 0.65f, 1.0f), hand_.count() > 1u ? "%zu notes, %zu selected" : "%zu notes", tr->midi.notes.size(), hand_.count());
     }
 
     ImGui::Separator();
@@ -214,10 +217,24 @@ MidiEditorActions MidiEditorView::render() {
                           bottom_midi_, top_midi_);
     };
 
+    // Show all notes: the whole time, and their middle pitch in the middle.
+    if (fit_ && size.x > kKeyW) {
+        fit_ = false;
+        double end = 0.0;
+        int lo = 127, hi = 0;
+        for (const auto& n : tr->midi.notes) { end = std::max(end, n.start_sec + n.duration_sec); lo = std::min(lo, n.midi_note); hi = std::max(hi, n.midi_note); }
+        if (hi >= lo) {
+            showRange(pixels_per_sec_, scroll_sec_, static_cast<double>(size.x - kKeyW), 0.0, std::max(end, grid.beat * grid.beats * 2.0), kMinZoom, kMaxZoom);
+            const int rows = std::max(1, static_cast<int>((size.y - kRulerH) / row_height_));
+            top_midi_ = std::clamp((lo + hi + rows) / 2, std::min(127, rows), 127);
+        }
+    }
+    bottom_midi_ = std::max(0, top_midi_ - static_cast<int>((size.y - kRulerH) / row_height_) - 1);
+
     if (ImGui::BeginDragDropTarget()) {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MELOVIO_SFX")) {
             actions.dropped_sfx_id = std::string(static_cast<const char*>(payload->Data));
-            actions.dropped_sfx_sec = snapFloor(xToSec(mouse.x));
+            actions.dropped_sfx_sec = grid.floor(xToSec(mouse.x));
         }
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MELOVIO_INST")) {
             const std::string inst_name(static_cast<const char*>(payload->Data));
@@ -239,12 +256,13 @@ MidiEditorActions MidiEditorView::render() {
     if (hovered && io.MouseWheel != 0.0f) {
         if (io.KeyCtrl) {
             const double f = (io.MouseWheel > 0.0f) ? 1.16 : (1.0 / 1.16);
-            pixels_per_sec_ = std::clamp(pixels_per_sec_ * f, 40.0, 1200.0);
+            const double at = xToSec(mouse.x);
+            pixels_per_sec_ = std::clamp(pixels_per_sec_ * f, kMinZoom, kMaxZoom);
+            scroll_sec_ = std::max(0.0, at - static_cast<double>(mouse.x - origin.x - kKeyW) / pixels_per_sec_);
         } else if (io.KeyShift) {
             scroll_sec_ = std::max(0.0, scroll_sec_ - static_cast<double>(io.MouseWheel * 55.0) / pixels_per_sec_);
         } else {
-            top_midi_ = std::clamp(top_midi_ + (io.MouseWheel > 0.0f ? 2 : -2), 56, 108);
-            bottom_midi_ = top_midi_ - 40;
+            top_midi_ = std::clamp(top_midi_ + (io.MouseWheel > 0.0f ? 2 : -2), std::min(127, static_cast<int>((size.y - kRulerH) / row_height_)), 127);
         }
     }
     if (hovered && io.MouseWheelH != 0.0f) {
@@ -309,7 +327,7 @@ MidiEditorActions MidiEditorView::render() {
         dl->AddText(ImVec2(origin.x + 8.0f, origin.y + 5.0f), skin32(118, 224, 214, 240), hl.c_str());
     }
 
-    const int subdivs = (snap_idx_ == 2) ? 4 : (snap_idx_ == 1 || snap_idx_ == 3) ? 2 : 1;
+    const int subdivs = grid.parts();
     const float beat_px = static_cast<float>(beat_sec * pixels_per_sec_);
     const float subdiv_px = beat_px / static_cast<float>(subdivs);
 
@@ -344,7 +362,7 @@ MidiEditorActions MidiEditorView::render() {
             for (int s = 1; s < subdivs; ++s) {
                 const float sx = secToX(b_sec + beat_sec * (static_cast<double>(s) / static_cast<double>(subdivs)));
                 if (sx >= origin.x + kKeyW && sx <= origin.x + size.x) {
-                    const bool is_half = (subdivs == 4 && s == 2);
+                    const bool is_half = (s * 2 == subdivs);
                     dl->AddLine(ImVec2(sx, origin.y + kRulerH), ImVec2(sx, origin.y + size.y),
                                 is_half ? skin32(46, 52, 66, 255) : skin32(34, 38, 50, 255), 1.0f);
                 }
@@ -354,10 +372,21 @@ MidiEditorActions MidiEditorView::render() {
     dl->AddLine(ImVec2(origin.x, origin.y + kRulerH),
                 ImVec2(origin.x + size.x, origin.y + kRulerH), skin32(84, 92, 114, 255), 1.0f);
 
+    const bool on_loop = loop_.update(studio_, hovered, origin.x + kKeyW, origin.x + size.x, origin.y, kRulerH, grid, secToX, xToSec);
+
+    // The keys at the left play
+    if (hovered && mouse.x < origin.x + kKeyW && hover_midi >= 0 && ImGui::IsMouseDown(ImGuiMouseButton_Left) && hover_midi != key_down_) {
+        key_down_ = hover_midi;
+        melovio::state::MidiNoteData n;
+        n.midi_note = hover_midi;
+        hear(*tr, n);
+    }
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) key_down_ = -1;
+
     // Ruler scrub
-    if (hovered && mouse.x >= origin.x + kKeyW && mouse.y >= origin.y && mouse.y <= origin.y + kRulerH &&
+    if (hovered && !on_loop && hand_.drag() == Hand::Drag::None && mouse.x >= origin.x + kKeyW && mouse.y >= origin.y && mouse.y <= origin.y + kRulerH &&
         (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseDragging(ImGuiMouseButton_Left))) {
-        const double t = snapRound(xToSec(mouse.x));
+        const double t = grid.round(xToSec(mouse.x));
         engine_.seekSamples(static_cast<std::uint64_t>(std::llround(t * static_cast<double>(sr))));
     }
 
@@ -380,7 +409,7 @@ MidiEditorActions MidiEditorView::render() {
         const bool is_mouse_over = in_grid && mouse.x >= x0 && mouse.x <= x1 && mouse.y >= y0 && mouse.y <= y1;
         const bool on_resize_edge = is_mouse_over && (mouse.x >= resize_x0);
 
-        const bool sel = (n.id == selected_note_id_);
+        const bool sel = hand_.has(n.id);
         const ImU32 fill = sel ? skin32(246, 166, 56, 240)
                          : is_mouse_over ? skin32(226, 152, 54, 230)
                                          : skin32(204, 134, 44, 215);
@@ -395,7 +424,7 @@ MidiEditorActions MidiEditorView::render() {
                     sel ? 1.8f : 1.0f);
 
         // Highlight right-edge extend handle when hovered or actively resizing this note
-        const bool show_handle = on_resize_edge || (drag_ == Drag::Resize && drag_note_id_ == n.id);
+        const bool show_handle = on_resize_edge || (hand_.drag() == Hand::Drag::Resize && sel);
         if (show_handle) {
             dl->AddRectFilled(ImVec2(std::max(x0, x1 - 4.0f), y0 + 1.0f),
                               ImVec2(x1, y1 - 1.0f), skin32(255, 252, 235, 245), 2.0f);
@@ -412,15 +441,8 @@ MidiEditorActions MidiEditorView::render() {
 
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 hit_note = true;
-                selected_note_id_ = n.id;
-                drag_before_ = tr->midi;
-                drag_note_id_ = n.id;
-                drag_start_sec_ = xToSec(mouse.x);
-                drag_orig_start_ = n.start_sec;
-                drag_orig_dur_ = n.duration_sec;
-                drag_orig_midi_ = n.midi_note;
-                drag_start_y_ = mouse.y;
-                drag_ = on_resize_edge ? Drag::Resize : Drag::Move;
+                if (!hand_.has(n.id)) hear(*tr, n);
+                hand_.grab(tr->midi.notes, n, on_resize_edge, xToSec(mouse.x), yToMidi(mouse.y), io.KeyCtrl || io.KeyShift);
             } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
                 hit_note = true;
                 to_delete = n.id;
@@ -430,72 +452,47 @@ MidiEditorActions MidiEditorView::render() {
 
     if (tr->midi.notes.empty())
         emptyState(ImVec2(origin.x + kKeyW, origin.y + kRulerH), ImVec2(origin.x + size.x, origin.y + size.y), "No notes yet",
-                   "Click to add a note and drag its right edge to make it longer. Or drop a MIDI file here.");
+                   "Click to add a note, and keep the button down to make it longer. Or drop a MIDI file here.");
 
     dl->PopClipRect(); // end grid notes clip rect
 
     // Apply unmistakable mouse cursor for extend vs move
-    if (drag_ == Drag::Resize || (drag_ == Drag::None && hovered_resize_edge)) {
+    if (hand_.drag() == Hand::Drag::Resize || (hand_.drag() == Hand::Drag::None && hovered_resize_edge)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    } else if (drag_ == Drag::Move || (drag_ == Drag::None && hovered_note_body)) {
+    } else if (hand_.drag() == Hand::Drag::Move || (hand_.drag() == Hand::Drag::None && hovered_note_body)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
     if (to_delete != 0u) {
-        selected_note_id_ = to_delete;
-        deleteSelectedNote();
+        if (!hand_.has(to_delete)) hand_.only(to_delete);
+        act(Act::Delete);
     }
 
-    // Draw new MIDI note on empty grid cell
+    // An empty place: a click adds a note, and with Shift or Ctrl a box selects notes
     if (in_grid && !hit_note && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        auto before = tr->midi;
-        auto after = tr->midi;
-        melovio::state::MidiNoteData nn;
-        nn.id = project_.allocateId();
-        nn.start_sec = snapFloor(xToSec(mouse.x));
-        const double g = gridUnit();
-        nn.duration_sec = (g > 0.05) ? g : (beat_sec * 0.5);
-        nn.midi_note = yToMidi(mouse.y);
-        nn.velocity = 0.8f;
-        selected_note_id_ = nn.id;
-        after.notes.push_back(nn);
-        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyMidiTrackCommand>(
-            project_, tr->id, std::move(before), std::move(after), "Draw MIDI Note"));
+        if (io.KeyShift || io.KeyCtrl) {
+            hand_.box(xToSec(mouse.x), yToMidi(mouse.y), true);
+        } else {
+            auto before = tr->midi.notes;
+            melovio::state::MidiNoteData nn;
+            nn.id = project_.allocateId();
+            nn.start_sec = grid.floor(xToSec(mouse.x));
+            nn.duration_sec = (grid.unit > 0.05) ? grid.unit : (beat_sec * 0.5);
+            nn.midi_note = yToMidi(mouse.y);
+            hand_.grabNew(std::move(before), nn, xToSec(mouse.x), nn.midi_note);
+            hear(*tr, nn);
+            tr->midi.notes.push_back(std::move(nn));
+        }
     }
 
-    // Drag move/resize
-    if (drag_ != Drag::None) {
+    // Dragging
+    if (hand_.drag() != Hand::Drag::None) {
         if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            for (auto& n : tr->midi.notes) {
-                if (n.id == drag_note_id_) {
-                    const double dt = xToSec(mouse.x) - drag_start_sec_;
-                    if (drag_ == Drag::Move) {
-                        n.start_sec = snapRound(drag_orig_start_ + dt);
-                        const int dm = static_cast<int>(std::round((drag_start_y_ - mouse.y) / row_height_));
-                        n.midi_note = std::clamp(drag_orig_midi_ + dm, 21, 108);
-                    } else {
-                        n.duration_sec = std::max(0.05, snapRound(drag_orig_start_ + drag_orig_dur_ + dt) - n.start_sec);
-                    }
-                    break;
-                }
-            }
-        } else {
-            bool changed = false;
-            for (const auto& n : tr->midi.notes) {
-                if (n.id == drag_note_id_) {
-                    changed = (std::fabs(n.start_sec - drag_orig_start_) > 1e-6) ||
-                              (std::fabs(n.duration_sec - drag_orig_dur_) > 1e-6) ||
-                              (n.midi_note != drag_orig_midi_);
-                    break;
-                }
-            }
-            if (changed) {
-                auto after = tr->midi;
-                undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyMidiTrackCommand>(
-                    project_, tr->id, drag_before_, std::move(after),
-                    (drag_ == Drag::Move) ? "Move MIDI Note" : "Resize MIDI Note"));
-            }
-            drag_ = Drag::None;
+            if (hand_.follow(tr->midi.notes, xToSec(mouse.x), yToMidi(mouse.y), grid, 0, 127))
+                for (const auto& n : tr->midi.notes) if (n.id == hand_.grabbed()) hear(*tr, n);
+            if (hand_.drag() == Hand::Drag::Box) hand_.drawBox(secToX(hand_.boxSec()), mouse.x, midiToY(hand_.boxMidi()) + row_height_ * 0.5f, mouse.y);
+        } else if (const char* what = hand_.letGo(tr->midi.notes)) {
+            notesChanged(*tr, hand_.before(), what);
         }
     }
 
@@ -518,13 +515,14 @@ MidiEditorActions MidiEditorView::render() {
 
 // ---------------------------------------------------------------- The inspector
 
-template <typename T, typename Draw>
-void MidiEditorView::knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw) {
+template <typename T, typename Draw, typename Also>
+void MidiEditorView::knob(melovio::state::Track& t, const char* what, T& value, Draw&& draw, Also&& also) {
     T now = value;
     const bool changed = draw(now);
     if (ImGui::IsItemActivated()) held_ = t.midi;
     if (changed) {
         value = now;
+        also(now);
         ++t.midi.content_version;
         project_.markDirty();
     }
@@ -681,7 +679,7 @@ void MidiEditorView::genreSettings(melovio::state::Track& t) {
 void MidiEditorView::noteSettings(melovio::state::Track& t) {
     ImGui::Spacing();
     ImGui::SeparatorText("Note");
-    const auto at = std::find_if(t.midi.notes.begin(), t.midi.notes.end(), [&](const auto& n) { return n.id == selected_note_id_; });
+    const auto at = std::find_if(t.midi.notes.begin(), t.midi.notes.end(), [&](const auto& n) { return n.id == hand_.main(); });
     if (at == t.midi.notes.end()) {
         ImGui::TextDisabled("Click a note to change how it is played.");
         return;
@@ -690,11 +688,14 @@ void MidiEditorView::noteSettings(melovio::state::Track& t) {
     ImGui::TextColored(kGood, "%s", midiNoteName(n.midi_note).c_str());
     ImGui::SameLine();
     ImGui::TextDisabled("%.2f s, %.2f s long", n.start_sec, n.duration_sec);
-    const auto num = [&](const char* label, float& value, float lo, float hi, const char* format) {
-        knob(t, label, value, [&](float& v) { return melovio::ui::sliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); });
+    if (hand_.count() > 1u) ImGui::TextDisabled("Changes go to all %zu selected notes.", hand_.count());
+    using Note = melovio::state::MidiNoteData;
+    const auto num = [&](const char* label, float Note::*field, float lo, float hi, const char* format) {
+        knob(t, label, n.*field, [&](float& v) { return melovio::ui::sliderFloat(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp); },
+             [&](float v) { for (auto& x : t.midi.notes) if (hand_.has(x.id)) x.*field = v; });
     };
     const auto edit = [&](const char* what, auto&& change) {
-        studio_.editMidi(t, what, [&, id = n.id](MidiData& d) { for (auto& x : d.notes) if (x.id == id) change(x); });
+        studio_.editMidi(t, what, [&](MidiData& d) { for (auto& x : d.notes) if (hand_.has(x.id)) change(x); });
     };
     static const std::vector<std::string> kArticulations = [] {
         std::vector<std::string> v;
@@ -707,13 +708,13 @@ void MidiEditorView::noteSettings(melovio::state::Track& t) {
         edit("Change Articulation", [&](auto& x) { x.articulation = a; });
         return;   // the notes are new ones now
     }
-    num("Velocity", n.velocity, 0.01f, 1.0f, "%.2f");
-    num("Expression", n.expression, 0.0f, 1.5f, "%.2f");
+    num("Velocity", &Note::velocity, 0.01f, 1.0f, "%.2f");
+    num("Expression", &Note::expression, 0.0f, 1.5f, "%.2f");
     hint("How hard the note is played, on top of its velocity");
-    num("Volume", n.volume, 0.0f, 2.0f, "%.2f");
+    num("Volume", &Note::volume, 0.0f, 2.0f, "%.2f");
     hint("Turns the finished note up or down without changing how it is played");
-    num("Pan", n.pan, -1.0f, 1.0f, "%.2f");
-    num("Bend", n.bend, -12.0f, 12.0f, "%.2f semitones");
+    num("Pan", &Note::pan, -1.0f, 1.0f, "%.2f");
+    num("Bend", &Note::bend, -12.0f, 12.0f, "%.2f semitones");
     bool glide = n.glide_from >= 0;
     if (ImGui::Checkbox("Slide in from", &glide)) {
         edit("Slide", [&](auto& x) { x.glide_from = glide ? std::max(0, x.midi_note - 2) : -1; });

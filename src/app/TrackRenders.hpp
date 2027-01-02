@@ -82,37 +82,14 @@ private:
         studio_.project.markEngineDirty();
     }
 
-    /// Clips keep their place and their cuts.
+    /// Clips keep their place and their cuts, and show the part of the audio that belongs there.
     void attach(melovio::state::Track& t, std::uint64_t& rendered_id, const Asset& asset) {
         if (!asset || asset->numFrames() <= 1u) return;
-        const std::uint64_t old_id = rendered_id;
-        release(old_id);
+        release(rendered_id);
         studio_.project.registerAsset(asset);
         studio_.peaks.requestPeaks(asset);
         rendered_id = asset->id;
-
-        const double length = asset->durationSeconds();
-        bool found = false;
-        for (auto& c : t.clips) {
-            if (c.asset_id != old_id && c.asset_id != 0u) continue;
-            found = true;
-            c.asset_id = asset->id;
-            if (c.name.empty() || t.clips.size() == 1u) c.name = asset->display_name;
-            if (t.clips.size() == 1u && c.source_offset_sec <= 1e-6) {
-                c.duration_sec = length;
-            } else {
-                c.source_offset_sec = std::clamp(c.source_offset_sec, 0.0, std::max(0.0, length - 0.01));
-                c.duration_sec = std::clamp(c.duration_sec, 0.01, std::max(0.01, length - c.source_offset_sec));
-            }
-        }
-        if (!found) {
-            melovio::state::Clip c;
-            c.id = studio_.project.allocateId();
-            c.name = asset->display_name;
-            c.asset_id = asset->id;
-            c.duration_sec = length;
-            t.clips.push_back(std::move(c));
-        }
+        melovio::state::fitClipsToAudio(studio_.project, t, *asset);
         studio_.project.markEngineDirty();
     }
 

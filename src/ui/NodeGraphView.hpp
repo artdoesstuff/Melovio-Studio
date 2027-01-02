@@ -85,6 +85,8 @@ private:
     bool wire_waiting_ = false;             ///< the node that is chosen from the list is to be connected
     ImVec2 canvas_size_{640.0f, 400.0f};
     bool fit_ = true;                       ///< show the whole graph once it is drawn
+    int settled_ = 0;                       ///< frames in which the canvas kept its size
+    ImVec2 fitted_size_{};
 
     // Pin wiring drag state
     bool dragging_pin_ = false;

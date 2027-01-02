@@ -50,6 +50,10 @@ struct ParsedMaslCall {
     std::size_t rparen_pos = 0u;
     std::vector<MaslParsedArg> args;
 
+    /// Which argument x is, with y behind it. -1 for shapes that are drawn from a list of points.
+    int positionIndex() const;
+    /// Whether a width and a height follow the position.
+    bool hasSize() const;
     const MaslParsedArg* positional(std::size_t pos_idx) const;
     const MaslParsedArg* named(std::string_view key) const;
     const MaslParsedArg* namedOrPositional(std::string_view key, std::size_t pos_idx) const;
@@ -86,6 +90,9 @@ MaslInsertResult insertMaslStatementInShot(std::string& source,
 /// Parses a recognized draw call starting on 1-based `line_1based`.
 ParsedMaslCall parseMaslCallAtLine(const std::string& source, int line_1based);
 
+/// The same for any call, by where its name begins: `bloom(...)`.
+ParsedMaslCall parseMaslCallAt(const std::string& source, std::size_t name_start);
+
 /// Applies non-overlapping byte-span patches sorted descending by start offset.
 bool applyMaslPatches(std::string& source, std::vector<MaslArgPatch> patches);
 
@@ -108,6 +115,9 @@ std::string formatMaslCoordForArg(const MaslParsedArg& arg,
                                   float canvas_h);
 
 /// Formats an RGBA color as `#RRGGBB` or `with_alpha(#RRGGBB, a)`.
+/// The color of an argument, also when it is a name from the palette { }. False if it is computed.
+bool maslColorOf(const std::string& source, const MaslParsedArg& arg, float rgba[4]);
+
 std::string formatMaslColor(const float rgba[4], bool prefer_with_alpha = false);
 
 /// Escapes `\` and `"` inside a double-quoted MASL string literal.

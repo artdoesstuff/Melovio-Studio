@@ -117,8 +117,18 @@ object "crystal_totem" {
 }
 )MSOBJ";
 
-constexpr const char* kStarterMsSceneTemplate = R"MSSCENE(// Procedural 3D SDF Scene (.msscene) — MASL-style syntax
-import "crystal_totem.msobj"
+constexpr const char* kStarterMsSceneTemplate = R"MSSCENE(// Procedural 3D SDF Scene (.msscene), MASL-style syntax
+// Objects can also be in files of their own: import "totem.msobj"
+object "crystal_totem" {
+  material accent { color: #9678FF, style: toon, glow: 0.45 }
+
+  smooth_union(k: 0.18) {
+    box(size: (0.8, 1.2, 0.8), round: 0.12)
+    translate(0.0, 0.85, 0.0) {
+      sphere(r: 0.45)
+    }
+  }
+}
 
 scene "stage_01" {
   sky { top: #0B0C0F, bottom: #1A1C22 }
@@ -227,6 +237,29 @@ bool MaslStudioView::hasUnsavedWork() const noexcept {
         if (t.dirty) return true;
     }
     return false;
+}
+
+melovio::app::Recovery::Work MaslStudioView::unsavedWithoutFile() const {
+    melovio::app::Recovery::Work w;
+    for (std::size_t i = 0u; i < tabs_.size(); ++i)
+        if (const auto& t = tabs_[i]; t.dirty && t.path.empty()) w.scripts.push_back({t.title, t.text, static_cast<int>(i) == entry_tab_});
+    if (node_graph_.isDirty() && node_graph_.filePath().empty()) w.graph = node_graph_.snapshot();
+    return w;
+}
+
+void MaslStudioView::restore(const melovio::app::Recovery::Work& w) {
+    for (const auto& s : w.scripts) {
+        MaslScriptTab t;
+        t.uid = next_tab_uid_++;
+        t.title = s.title;
+        t.text = s.text;
+        t.dirty = true;
+        if (s.entry && tabs_.size() == 1u && tabs_[0].path.empty() && !tabs_[0].dirty) { tabs_[0] = std::move(t); entry_tab_ = 0; }
+        else { tabs_.push_back(std::move(t)); if (s.entry) entry_tab_ = static_cast<int>(tabs_.size()) - 1; }
+    }
+    if (!w.graph.empty()) { node_graph_.restore(w.graph); graph_preview_dirty_ = true; }
+    compile_error_.clear();
+    if (masl_engine_ && !tabs_.empty()) compileCurrentScript();
 }
 
 void MaslStudioView::updateTabTitle(MaslScriptTab& tab, int index) {
@@ -489,7 +522,10 @@ void MaslStudioView::stageError(const char* title, const std::string& error, con
 }
 
 void MaslStudioView::goToError() {
-    if (!error_file_.empty()) {
+    const auto sameName = [this](const MaslScriptTab& t) { return std::filesystem::path(t.path.empty() ? t.title : t.path).filename() == std::filesystem::path(error_file_).filename(); };
+    if (const auto open = std::find_if(tabs_.begin(), tabs_.end(), sameName); !error_file_.empty() && open != tabs_.end()) {
+        active_tab_ = pending_select_tab_ = static_cast<int>(open - tabs_.begin());
+    } else if (!error_file_.empty()) {
         std::string path = error_file_;
         for (const auto& p : imported_paths_)
             if (std::filesystem::path(p).filename() == std::filesystem::path(path).filename()) path = p;
@@ -557,8 +593,10 @@ void MaslStudioView::rebuildFramePickItems() {
         item.bbox[1] = bbox[1];
         item.bbox[2] = bbox[2];
         item.bbox[3] = bbox[3];
+        (void)masl_get_draw_cmd_transform(masl_engine_, i, item.xform);
+        (void)masl_get_draw_cmd_page(masl_engine_, i, item.page);
         const auto parsed = melovio::state::parseMaslCallAtLine(entry_src, line);
-        item.label = parsed.valid ? parsed.fn_name : primLabel(ptype);
+        item.label = parsed.valid ? melovio::state::elementName(parsed.fn_name) : primLabel(ptype);
         frame_pick_items_.push_back(std::move(item));
     }
 }
@@ -581,16 +619,51 @@ void MaslStudioView::insertPresetIntoEntry(const std::string& statement) {
     if (tabs_.empty() || statement.empty()) return;
     entry_tab_ = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
     auto& entry = tabs_[static_cast<std::size_t>(entry_tab_)];
+    if (tabLanguage(entry) != CodeLanguage::Masl) { studio_.complain("Open a .masl script first. Things on the stage are written there."); return; }
     const auto res = melovio::state::insertMaslStatementInShot(
         entry.text, statement, activeShotNameAt(last_eval_t_));
-    if (!res.inserted) return;
+    if (!res.inserted) { studio_.complain("There is no shot { } in " + entry.title + " to put it in."); return; }
     entry.dirty = true;
-    selected_source_line_ = res.inserted_line;
+    entry.editor.reload();
+    inside_group_ = 0;
+    pickUnits({res.inserted_line});
     node_graph_.setPreviewEnabled(false);
     active_tab_ = entry_tab_;
     pending_select_tab_ = entry_tab_;
     compileCurrentScript();
     status_msg_ = "Inserted preset on line " + std::to_string(res.inserted_line);
+}
+
+std::string MaslStudioView::presetCode(std::size_t preset, float x, float y, float cw, float ch) {
+    std::string code = melovio::state::formatMaslPreset(preset, x, y, cw, ch);
+    // A shader or a 3D scene needs a file. One that is open is taken, and else there is a new one.
+    for (const auto& [ending, lang] : {std::pair{".mssl\"", CodeLanguage::Mssl}, std::pair{".msscene\"", CodeLanguage::MsScene3D}}) {
+        const auto end = code.find(ending);
+        const auto begin = end == std::string::npos ? end : code.rfind('"', end);
+        if (begin == std::string::npos) continue;
+        int found = -1;
+        for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) if (tabLanguage(tabs_[static_cast<std::size_t>(i)]) == lang && (found < 0 || i == active_tab_)) found = i;
+        if (found < 0) { newTemplateTab(lang); found = static_cast<int>(tabs_.size()) - 1; }
+        const auto& tab = tabs_[static_cast<std::size_t>(found)];
+        const std::string name = tab.path.empty() ? tab.title : scriptReference(tab.path, entryTab().path);
+        code.replace(begin, end + std::strlen(ending) - begin, melovio::state::formatMaslStringLiteral(name));
+    }
+    return code;
+}
+
+std::string MaslStudioView::stageFiles(std::vector<std::pair<std::string, std::string>>* out) const {
+    std::string sign;
+    const std::string& script = tabs_[static_cast<std::size_t>(std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1))].text;
+    const bool scenes = script.find(".msscene") != std::string::npos;
+    for (const auto& t : tabs_) {
+        const auto lang = tabLanguage(t);
+        if (t.too_large || (lang != CodeLanguage::Mssl && lang != CodeLanguage::MsObj3D && lang != CodeLanguage::MsScene3D)) continue;
+        if (out) out->emplace_back(t.path.empty() ? t.title : t.path, t.text);
+        // Only what the stage shows is worth another compilation.
+        const std::string name = std::filesystem::path(t.path.empty() ? t.title : t.path).filename().string();
+        if (lang == CodeLanguage::MsObj3D ? scenes : script.find(name) != std::string::npos) sign += name + ":" + std::to_string(std::hash<std::string>{}(t.text)) + ";";
+    }
+    return sign;
 }
 
 void MaslStudioView::applyGizmoDrag(ImVec2 cur_canvas, float canvas_w, float canvas_h, bool snap) {
@@ -606,83 +679,64 @@ void MaslStudioView::applyGizmoDrag(ImVec2 cur_canvas, float canvas_w, float can
         return snap ? std::round(v / 10.0f) * 10.0f : std::round(v);
     };
 
-    const float dx = cur_canvas.x - gizmo_drag_start_canvas_.x;
-    const float dy = cur_canvas.y - gizmo_drag_start_canvas_.y;
+    // The numbers in the script count inside of the groups around it.
+    const float* m = gizmo_xform_;
+    const float det = m[0] * m[3] - m[1] * m[2];
+    const auto inside = [&](ImVec2 p) {
+        if (std::fabs(det) < 1e-6f) return p;
+        const float x = p.x - m[4], y = p.y - m[5];
+        return ImVec2((m[3] * x - m[2] * y) / det, (m[0] * y - m[1] * x) / det);
+    };
+    cur_canvas = inside(cur_canvas);
+    const ImVec2 from = inside(gizmo_drag_start_canvas_);
+    const float dx = cur_canvas.x - from.x;
+    const float dy = cur_canvas.y - from.y;
 
     auto evalCoord = [&](const melovio::state::MaslParsedArg* arg, float axis_dim, float fallback) -> float {
         if (!arg) return fallback;
         if (arg->is_numeric) return arg->numeric_val;
         if (arg->is_dim_ratio) return arg->dim_ratio * axis_dim;
+        if (const auto track = melovio::state::keyframesOf(gizmo_start_source_, *arg)) return melovio::state::evalMaslKeyframeTrack(*track, shot_time_);
         return fallback;
     };
 
+    // What is animated gets a keyframe at this moment, and a formula goes on computing.
     std::vector<melovio::state::MaslArgPatch> patches;
-    auto pushCoordPatch = [&](const melovio::state::MaslParsedArg* arg, float new_px) {
-        if (!arg || (!arg->is_numeric && !arg->is_dim_ratio)) return;
-        patches.push_back({arg->value_start, arg->value_end,
-                           melovio::state::formatMaslCoordForArg(*arg, new_px, canvas_w, canvas_h)});
+    auto pushCoordPatch = [&](const melovio::state::MaslParsedArg* arg, float new_px, float old_px) {
+        if (arg && new_px != old_px) patches.push_back(melovio::state::movedBy(gizmo_start_source_, *arg, old_px, new_px - old_px, shot_time_, canvas_w, canvas_h));
     };
 
-    if (active_gizmo_ == GizmoHandle::Move) {
-        if (call.fn_name == "line") {
-            const auto* x0 = call.positional(0);
-            const auto* y0 = call.positional(1);
-            const auto* x1 = call.positional(2);
-            const auto* y1 = call.positional(3);
-            pushCoordPatch(x0, snapVal(evalCoord(x0, canvas_w, gizmo_start_bbox_[0]) + dx));
-            pushCoordPatch(y0, snapVal(evalCoord(y0, canvas_h, gizmo_start_bbox_[1]) + dy));
-            pushCoordPatch(x1, snapVal(evalCoord(x1, canvas_w, gizmo_start_bbox_[2]) + dx));
-            pushCoordPatch(y1, snapVal(evalCoord(y1, canvas_h, gizmo_start_bbox_[3]) + dy));
-        } else if (call.fn_name == "text") {
-            const auto* ax = call.positional(1);
-            const auto* ay = call.positional(2);
-            const float fx = (gizmo_start_bbox_[0] + gizmo_start_bbox_[2]) * 0.5f;
-            const float fy = (gizmo_start_bbox_[1] + gizmo_start_bbox_[3]) * 0.5f;
-            pushCoordPatch(ax, snapVal(evalCoord(ax, canvas_w, fx) + dx));
-            pushCoordPatch(ay, snapVal(evalCoord(ay, canvas_h, fy) + dy));
-        } else if (call.fn_name == "circle") {
-            const auto* ax = call.positional(0);
-            const auto* ay = call.positional(1);
-            const float fx = (gizmo_start_bbox_[0] + gizmo_start_bbox_[2]) * 0.5f;
-            const float fy = (gizmo_start_bbox_[1] + gizmo_start_bbox_[3]) * 0.5f;
-            pushCoordPatch(ax, snapVal(evalCoord(ax, canvas_w, fx) + dx));
-            pushCoordPatch(ay, snapVal(evalCoord(ay, canvas_h, fy) + dy));
-        } else {
-            const auto* ax = call.positional(0);
-            const auto* ay = call.positional(1);
-            pushCoordPatch(ax, snapVal(evalCoord(ax, canvas_w, gizmo_start_bbox_[0]) + dx));
-            pushCoordPatch(ay, snapVal(evalCoord(ay, canvas_h, gizmo_start_bbox_[1]) + dy));
-        }
-    } else if (active_gizmo_ == GizmoHandle::CircleRadius && call.fn_name == "circle") {
+    if (active_gizmo_ == GizmoHandle::CircleRadius && call.fn_name == "circle") {
         const auto* ar = call.namedOrPositional("r", 2);
-        const float cx = (gizmo_start_bbox_[0] + gizmo_start_bbox_[2]) * 0.5f;
-        const float cy = (gizmo_start_bbox_[1] + gizmo_start_bbox_[3]) * 0.5f;
-        const float new_r = std::max(4.0f, snapVal(std::hypot(cur_canvas.x - cx, cur_canvas.y - cy)));
-        pushCoordPatch(ar, new_r);
+        const ImVec2 c = inside(ImVec2((gizmo_start_bbox_[0] + gizmo_start_bbox_[2]) * 0.5f, (gizmo_start_bbox_[1] + gizmo_start_bbox_[3]) * 0.5f));
+        const float new_r = std::max(4.0f, snapVal(std::hypot(cur_canvas.x - c.x, cur_canvas.y - c.y)));
+        const float bigger = std::sqrt(std::max(1e-6f, std::fabs(det)));
+        pushCoordPatch(ar, new_r, evalCoord(ar, canvas_h, (gizmo_start_bbox_[2] - gizmo_start_bbox_[0]) * 0.5f / bigger));
     } else if (active_gizmo_ == GizmoHandle::LineP0 && call.fn_name == "line") {
-        pushCoordPatch(call.positional(0), snapVal(cur_canvas.x));
-        pushCoordPatch(call.positional(1), snapVal(cur_canvas.y));
+        pushCoordPatch(call.positional(0), snapVal(cur_canvas.x), evalCoord(call.positional(0), canvas_w, from.x));
+        pushCoordPatch(call.positional(1), snapVal(cur_canvas.y), evalCoord(call.positional(1), canvas_h, from.y));
     } else if (active_gizmo_ == GizmoHandle::LineP1 && call.fn_name == "line") {
-        pushCoordPatch(call.positional(2), snapVal(cur_canvas.x));
-        pushCoordPatch(call.positional(3), snapVal(cur_canvas.y));
+        pushCoordPatch(call.positional(2), snapVal(cur_canvas.x), evalCoord(call.positional(2), canvas_w, from.x));
+        pushCoordPatch(call.positional(3), snapVal(cur_canvas.y), evalCoord(call.positional(3), canvas_h, from.y));
     } else if (call.fn_name == "text" && active_gizmo_ == GizmoHandle::ResizeSE) {
-        const auto* as = call.named("size");
-        if (as && as->is_numeric) {
-            const float new_sz = std::max(8.0f, snapVal(as->numeric_val + dy * 0.8f));
-            pushCoordPatch(as, new_sz);
+        if (const auto* as = call.named("size")) {
+            const float old = evalCoord(as, canvas_h, 48.0f);
+            pushCoordPatch(as, std::max(8.0f, snapVal(old + dy * 0.8f)), old);
         }
     } else if (active_gizmo_ == GizmoHandle::ResizeNW || active_gizmo_ == GizmoHandle::ResizeNE ||
                active_gizmo_ == GizmoHandle::ResizeSW || active_gizmo_ == GizmoHandle::ResizeSE) {
-        const auto* ax = call.positional(0);
-        const auto* ay = call.positional(1);
-        const auto* aw = call.positional(2);
-        const auto* ah = call.positional(3);
+        const auto at = static_cast<std::size_t>(std::max(0, call.positionIndex()));
+        const auto* ax = call.positional(at);
+        const auto* ay = call.positional(at + 1u);
+        const auto* aw = call.positional(at + 2u);
+        const auto* ah = call.positional(at + 3u);
         float x0 = evalCoord(ax, canvas_w, gizmo_start_bbox_[0]);
         float y0 = evalCoord(ay, canvas_h, gizmo_start_bbox_[1]);
         float w = evalCoord(aw, canvas_w, gizmo_start_bbox_[2] - gizmo_start_bbox_[0]);
         float h = evalCoord(ah, canvas_h, gizmo_start_bbox_[3] - gizmo_start_bbox_[1]);
         float x1 = x0 + w;
         float y1 = y0 + h;
+        const float old[4] = {x0, y0, w, h};
         if (active_gizmo_ == GizmoHandle::ResizeNW || active_gizmo_ == GizmoHandle::ResizeSW) {
             x0 = std::min(x1 - 12.0f, snapVal(x0 + dx));
         } else {
@@ -693,57 +747,34 @@ void MaslStudioView::applyGizmoDrag(ImVec2 cur_canvas, float canvas_w, float can
         } else {
             y1 = std::max(y0 + 12.0f, snapVal(y1 + dy));
         }
-        pushCoordPatch(ax, x0);
-        pushCoordPatch(ay, y0);
-        pushCoordPatch(aw, x1 - x0);
-        pushCoordPatch(ah, y1 - y0);
+        // A turned element turns around its middle, which moves now. The corner across from the mouse is to stay.
+        const float* g = gizmo_page_;
+        if (const float d = g[0] * g[3] - g[1] * g[2]; std::fabs(d) > 1e-6f) {
+            const float mx = (x0 + x1) * 0.5f - (old[0] + old[2] * 0.5f), my = (y0 + y1) * 0.5f - (old[1] + old[3] * 0.5f);
+            const float wx = m[0] * mx + m[2] * my, wy = m[1] * mx + m[3] * my;
+            const float by_x = (g[3] * wx - g[2] * wy) / d - mx, by_y = (g[0] * wy - g[1] * wx) / d - my;
+            x0 += by_x; x1 += by_x;
+            y0 += by_y; y1 += by_y;
+        }
+        pushCoordPatch(ax, x0, old[0]);
+        pushCoordPatch(ay, y0, old[1]);
+        pushCoordPatch(aw, x1 - x0, old[2]);
+        pushCoordPatch(ah, y1 - y0, old[3]);
     }
 
-    if (!patches.empty() && melovio::state::applyMaslPatches(patched, std::move(patches))) {
+    if (!patches.empty() && melovio::state::applyMaslPatches(patched, std::move(patches)) && patched != entry.text) {
         entry.text = std::move(patched);
         entry.dirty = true;
-        compileCurrentScript();
-    }
-}
-
-void MaslStudioView::nudgeSelectedElement(float dx, float dy, float canvas_w, float canvas_h) {
-    if (selected_source_line_ <= 0 || tabs_.empty()) return;
-    entry_tab_ = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
-    auto& entry = tabs_[static_cast<std::size_t>(entry_tab_)];
-    const auto call = melovio::state::parseMaslCallAtLine(entry.text, selected_source_line_);
-    if (!call.valid) return;
-
-    std::vector<melovio::state::MaslArgPatch> patches;
-    auto nudgeArg = [&](const melovio::state::MaslParsedArg* arg, float delta, float axis_dim) {
-        if (!arg || delta == 0.0f || (!arg->is_numeric && !arg->is_dim_ratio)) return;
-        const float cur = arg->is_numeric ? arg->numeric_val : arg->dim_ratio * axis_dim;
-        patches.push_back({arg->value_start, arg->value_end,
-                           melovio::state::formatMaslCoordForArg(*arg, cur + delta, canvas_w, canvas_h)});
-    };
-
-    if (call.fn_name == "line") {
-        nudgeArg(call.positional(0), dx, canvas_w);
-        nudgeArg(call.positional(1), dy, canvas_h);
-        nudgeArg(call.positional(2), dx, canvas_w);
-        nudgeArg(call.positional(3), dy, canvas_h);
-    } else if (call.fn_name == "text") {
-        nudgeArg(call.positional(1), dx, canvas_w);
-        nudgeArg(call.positional(2), dy, canvas_h);
-    } else {
-        nudgeArg(call.positional(0), dx, canvas_w);
-        nudgeArg(call.positional(1), dy, canvas_h);
-    }
-
-    if (!patches.empty() && melovio::state::applyMaslPatches(entry.text, std::move(patches))) {
-        entry.dirty = true;
+        entry.editor.reload();
         compileCurrentScript();
     }
 }
 
 void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas_h) {
+    if (!tabs_.empty() && selected_source_line_ <= 0 && !picked_.empty()) { renderPickedInspector(canvas_w, canvas_h); return; }
     if (selected_source_line_ <= 0 || tabs_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("Click something on the stage to change it here. The script follows.");
+        ImGui::TextWrapped("Click something on the stage to change it here. Shift-click, or drag around several things, to change them together.");
         ImGui::PopStyleColor();
         return;
     }
@@ -764,7 +795,7 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
         }
     }
 
-    ImGui::TextColored(melovio::app::palette::kAccentPrimary, "%s", call.fn_name.c_str());
+    ImGui::TextColored(melovio::app::palette::kAccentPrimary, "%s", melovio::state::elementName(call.fn_name).c_str());
     ImGui::SameLine(0.0f, 6.0f);
     ImGui::TextDisabled("Line %d", selected_source_line_);
     ImGui::SameLine(0.0f, 8.0f);
@@ -776,11 +807,7 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
     ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.45f, 0.14f, 0.20f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.62f, 0.18f, 0.26f, 1.0f));
     if (ImGui::SmallButton("Delete")) {
-        if (melovio::state::deleteMaslCallAtLine(entry.text, selected_source_line_)) {
-            entry.dirty = true;
-            selected_source_line_ = 0;
-            compileCurrentScript();
-        }
+        deletePicked();
         ImGui::PopStyleColor(2);
         return;
     }
@@ -791,6 +818,7 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
     auto applySingle = [&](std::size_t s, std::size_t e, const std::string& rep) {
         if (melovio::state::applyMaslPatches(entry.text, {{s, e, rep}})) {
             entry.dirty = true;
+            entry.editor.reload();
             compileCurrentScript();
             changed = true;
         }
@@ -798,96 +826,35 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
     auto applyUpsert = [&](const std::string& key, const std::string& val_expr) {
         if (melovio::state::upsertMaslNamedArg(entry.text, call, key, val_expr)) {
             entry.dirty = true;
+            entry.editor.reload();
             compileCurrentScript();
             changed = true;
         }
     };
 
-    auto editCoordArg = [&](const char* label, const melovio::state::MaslParsedArg* arg,
-                            float axis_dim, float speed, float min_v, float max_v, float bake_val) {
-        if (!arg || changed) return;
-        ImGui::PushID(label);
-        if (arg->is_numeric || arg->is_dim_ratio) {
-            float val = arg->is_numeric ? arg->numeric_val : arg->dim_ratio * axis_dim;
-            if (ImGui::DragFloat(label, &val, speed, min_v, max_v, arg->is_dim_ratio ? "%.1f px (ratio)" : "%.2f")) {
-                applySingle(arg->value_start, arg->value_end,
-                            melovio::state::formatMaslCoordForArg(*arg, val, canvas_w, canvas_h));
-            }
-        } else {
-            char buf[256]{};
-            std::snprintf(buf, sizeof(buf), "%s", arg->raw_value.c_str());
-            ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - 108.0f));
-            const bool enter = ImGui::InputText(label, buf, sizeof(buf), ImGuiInputTextFlags_EnterReturnsTrue);
-            if (enter || ImGui::IsItemDeactivatedAfterEdit()) {
-                if (arg->raw_value != buf) applySingle(arg->value_start, arg->value_end, buf);
-            }
-            if (!changed) {
-                ImGui::SameLine(0.0f, 4.0f);
-                if (ImGui::SmallButton("Bake")) {
-                    applySingle(arg->value_start, arg->value_end, melovio::state::formatMaslNumber(bake_val));
-                }
-                hint("Replace dynamic expression with evaluated pixel value");
-            }
+    if (const auto* txt_arg = call.fn_name == "text" ? call.positional(0) : nullptr; txt_arg && txt_arg->is_string) {
+        char buf[512]{};
+        std::snprintf(buf, sizeof(buf), "%s", txt_arg->string_val.c_str());
+        if (ImGui::InputText("Text", buf, sizeof(buf), ImGuiInputTextFlags_EnterReturnsTrue) || ImGui::IsItemDeactivatedAfterEdit()) {
+            if (txt_arg->string_val != buf) applySingle(txt_arg->value_start, txt_arg->value_end, melovio::state::formatMaslStringLiteral(buf));
         }
-        ImGui::PopID();
-    };
-
-    const float bb_x = sel_item ? sel_item->bbox[0] : canvas_w * 0.5f;
-    const float bb_y = sel_item ? sel_item->bbox[1] : canvas_h * 0.5f;
-    const float bb_w = sel_item ? std::max(1.0f, sel_item->bbox[2] - sel_item->bbox[0]) : 100.0f;
-    const float bb_h = sel_item ? std::max(1.0f, sel_item->bbox[3] - sel_item->bbox[1]) : 100.0f;
-
-    ImGui::TextDisabled("Transform");
-    if (call.fn_name == "circle") {
-        editCoordArg("CX", call.positional(0), canvas_w, 1.0f, -4000.0f, 8000.0f, bb_x + bb_w * 0.5f);
-        editCoordArg("CY", call.positional(1), canvas_h, 1.0f, -4000.0f, 8000.0f, bb_y + bb_h * 0.5f);
-        editCoordArg("Radius", call.namedOrPositional("r", 2), canvas_h, 0.5f, 1.0f, 4000.0f, bb_w * 0.5f);
-    } else if (call.fn_name == "line") {
-        editCoordArg("X1", call.positional(0), canvas_w, 1.0f, -4000.0f, 8000.0f, bb_x);
-        editCoordArg("Y1", call.positional(1), canvas_h, 1.0f, -4000.0f, 8000.0f, bb_y);
-        editCoordArg("X2", call.positional(2), canvas_w, 1.0f, -4000.0f, 8000.0f, bb_x + bb_w);
-        editCoordArg("Y2", call.positional(3), canvas_h, 1.0f, -4000.0f, 8000.0f, bb_y + bb_h);
-    } else if (call.fn_name == "text") {
-        if (const auto* txt_arg = call.positional(0); txt_arg && txt_arg->is_string && !changed) {
-            char buf[512]{};
-            std::snprintf(buf, sizeof(buf), "%s", txt_arg->string_val.c_str());
-            if (ImGui::InputText("Text", buf, sizeof(buf), ImGuiInputTextFlags_EnterReturnsTrue) ||
-                ImGui::IsItemDeactivatedAfterEdit()) {
-                if (txt_arg->string_val != buf) {
-                    applySingle(txt_arg->value_start, txt_arg->value_end,
-                                melovio::state::formatMaslStringLiteral(buf));
-                }
-            }
-        }
-        editCoordArg("X", call.positional(1), canvas_w, 1.0f, -4000.0f, 8000.0f, bb_x + bb_w * 0.5f);
-        editCoordArg("Y", call.positional(2), canvas_h, 1.0f, -4000.0f, 8000.0f, bb_y + bb_h * 0.5f);
-        if (const auto* sz = call.named("size")) {
-            editCoordArg("Size", sz, canvas_h, 0.5f, 4.0f, 512.0f, 48.0f);
-        } else if (!changed && ImGui::SmallButton("+ Size")) {
-            applyUpsert("size", "48");
-        }
-    } else {
-        editCoordArg("X", call.positional(0), canvas_w, 1.0f, -4000.0f, 8000.0f, bb_x);
-        editCoordArg("Y", call.positional(1), canvas_h, 1.0f, -4000.0f, 8000.0f, bb_y);
-        editCoordArg("W", call.positional(2), canvas_w, 1.0f, 1.0f, 8000.0f, bb_w);
-        editCoordArg("H", call.positional(3), canvas_h, 1.0f, 1.0f, 8000.0f, bb_h);
-        if (call.fn_name == "rounded_rect") {
-            editCoordArg("Corner R", call.namedOrPositional("r", 4), canvas_h, 0.5f, 0.0f, 1000.0f, 16.0f);
-        }
+        if (changed) return;
+    }
+    if (renderElementValues(call, sel_item, canvas_w, canvas_h)) return;
+    if (call.positionIndex() < 0) {
+        ImGui::TextWrapped("This is drawn from a list of points. In a group it can be moved, too.");
+        if (ImGui::Button("Put it in a group")) { groupPicked(); return; }
     }
 
-    if (changed) return;
-
     ImGui::Spacing();
-    ImGui::TextDisabled("Appearance & Params");
+    if (call.named("fill") || call.named("stroke") || call.named("color") || call.fn_name == "rect" || call.fn_name == "rounded_rect" || call.fn_name == "circle") ImGui::TextDisabled("Looks");
 
     auto editColorArg = [&](const char* key, const char* label, const char* default_hex) {
         if (changed) return;
         const auto* arg = call.named(key);
         if (!arg) return;
         ImGui::PushID(key);
-        if (arg->is_color) {
-            float rgba[4] = {arg->rgba[0], arg->rgba[1], arg->rgba[2], arg->rgba[3]};
+        if (float rgba[4]; melovio::state::maslColorOf(entry.text, *arg, rgba)) {
             if (ImGui::ColorEdit4(label, rgba,
                                   ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf)) {
                 const bool prefer_wa = arg->color_uses_with_alpha || rgba[3] < 0.995f;
@@ -920,23 +887,10 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
     }
 
     if (changed) return;
-    if (call.fn_name == "line") {
-        editCoordArg("Stroke W", call.named("width"), canvas_h, 0.2f, 0.5f, 128.0f, 3.0f);
-    } else if (call.fn_name != "gradient_rect" && call.fn_name != "shader_rect") {
-        editCoordArg("Stroke W", call.named("stroke_width"), canvas_h, 0.2f, 0.0f, 128.0f, 2.0f);
-    }
-    editCoordArg("Feather", call.named("feather"), canvas_h, 0.1f, 0.0f, 64.0f, 1.0f);
-    if (call.fn_name == "gradient_rect") {
-        editCoordArg("Angle", call.named("angle"), 360.0f, 0.5f, -360.0f, 360.0f, 135.0f);
-    }
-    if (call.fn_name == "shader_rect") {
-        static constexpr const char* kPNames[4] = {"p0", "p1", "p2", "p3"};
-        for (const char* pn : kPNames) {
-            if (const auto* pa = call.named(pn)) {
-                editCoordArg(pn, pa, 1.0f, 0.05f, -1000.0f, 1000.0f, 0.0f);
-            }
-        }
-    }
+    const auto more = [&](const char* label, const char* key, const ValueRange& range) { return call.named(key) && valueField(call, {label, key, 0u, 0.0f}, range); };
+    if (more("Soft edge", "feather", {canvas_h, 0.1f, 0.0f, 64.0f, 1.0f})) return;
+    if (call.fn_name == "gradient_rect" && more("Angle", "angle", {360.0f, 0.5f, -360.0f, 360.0f, 135.0f})) return;
+    if (call.fn_name == "shader_rect") for (const char* name : {"p0", "p1", "p2", "p3"}) if (more(name, name, {1.0f, 0.05f, -1000.0f, 1000.0f})) return;
 }
 
 void MaslStudioView::openVideoExport() {
@@ -948,6 +902,7 @@ void MaslStudioView::openVideoExport() {
     VideoExportPanel::Script script;
     script.text = entry.text;
     script.path = entry.path;
+    (void)stageFiles(&script.files);
     for (std::uint32_t i = 0u; i < masl_get_shot_count(masl_engine_); ++i) {
         const char* name = masl_get_shot_name(masl_engine_, i);
         script.shots.push_back({name ? name : "shot", masl_get_shot_start_sec(masl_engine_, i), masl_get_shot_duration_sec(masl_engine_, i)});
@@ -1043,7 +998,9 @@ void MaslStudioView::compileSdf3DPreview() {
 }
 
 void MaslStudioView::render3DViewport(float eval_t) {
-    if (!ImGui::Begin("3D###MASL 3D Viewport")) {
+    scene_shown_ = ImGui::Begin("3D###MASL 3D Viewport");
+    if (!scene_shown_) {
+        scene_drag_.what = SceneDrag::None;
         ImGui::End();
         return;
     }
@@ -1076,35 +1033,76 @@ void MaslStudioView::render3DViewport(float eval_t) {
     };
 
     // ==================== TOOLBAR ====================
-    auto shadeBtn = [&](const char* lbl, int mode) {
-        const bool active = (cam3d_shading_ == mode);
-        if (active) {
-            ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.22f, 0.42f, 0.72f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.28f, 0.50f, 0.84f, 1.0f));
+    if (primaryButton("Add")) ImGui::OpenPopup("##Add3D");
+    hint("Cubes, balls, trees, lights and more. They join the scene that is shown, or a new one.");
+    if (ImGui::BeginPopup("##Add3D")) { renderSceneAddMenu(); ImGui::EndPopup(); }
+    if (shownScene()) {
+        static constexpr std::array<std::pair<const char*, const char*>, 3> kTools = {{{"Move", "Drag an arrow, or the object itself over the ground. With Alt it goes up and down. (G)"}, {"Turn", "Drag a ring. (R)"}, {"Size", "Drag a handle, or the middle for all sides. (S)"}}};
+        for (int i = 0; i < 3; ++i) {
+            const auto& [name, about] = kTools[static_cast<std::size_t>(i)];
+            flow(name, i == 0 ? 12.0f : 3.0f);
+            const bool on = scene_tool_ == i;
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+            if (ImGui::Button(name)) scene_tool_ = i;
+            if (on) ImGui::PopStyleColor();
+            hint(about);
         }
-        if (ImGui::SmallButton(lbl)) cam3d_shading_ = mode;
-        if (active) ImGui::PopStyleColor(2);
-    };
-    shadeBtn("Lit", 0);
-    ImGui::SameLine(0.0f, 3.0f);
-    shadeBtn("Normals", 1);
-    ImGui::SameLine(0.0f, 3.0f);
-    shadeBtn("Clay", 2);
-
-    ImGui::SameLine(0.0f, 10.0f);
-    ImGui::Checkbox("Grid", &cam3d_show_grid_);
-    ImGui::SameLine(0.0f, 8.0f);
-    ImGui::Checkbox("Animate", &cam3d_animate_);
-    ImGui::SameLine(0.0f, 8.0f);
-    {
+        flow("Snap     ", 8.0f);
+        ImGui::Checkbox("Snap", &scene_snap_);
+        hint("Moves in quarters, turns in steps of 15 degrees. Ctrl does the opposite while it is held.");
+        flow("Put on stage", 12.0f);
+        if (ImGui::Button("Put on stage")) putSceneOnStage();
+        hint("Draws this scene in the .masl script, where videos are made.");
+    }
+    flow("Camera", 12.0f);
+    if (ImGui::Button("Camera")) ImGui::OpenPopup("##Camera3D");
+    if (ImGui::BeginPopup("##Camera3D")) {
+        auto* scene = shownScene();
+        if (ImGui::MenuItem("Look through the scene's camera", nullptr, false, scene != nullptr)) lookThroughSceneCamera(*scene);
+        if (ImGui::MenuItem("Put the scene's camera here", nullptr, false, scene != nullptr)) {
+            melovio::state::setSceneCamera(scene->text, {cam_pos[0], cam_pos[1], cam_pos[2]}, {cam3d_target_[0], cam3d_target_[1], cam3d_target_[2]}, cam3d_fov_);
+            sourceChanged(*scene);
+            studio_.say("The stage and videos now see the scene from here");
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Start position")) {
+            cam3d_yaw_ = 0.55f;
+            cam3d_pitch_ = 0.32f;
+            cam3d_dist_ = 4.6f;
+            cam3d_target_[0] = 0.0f; cam3d_target_[1] = 0.35f; cam3d_target_[2] = 0.0f;
+            cam3d_fov_ = 50.0f;
+        }
+        if (ImGui::MenuItem("Copy as text")) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "camera3d main { pos: (%.2f, %.2f, %.2f), target: (%.2f, %.2f, %.2f), fov: %.0f }",
+                          cam_pos[0], cam_pos[1], cam_pos[2],
+                          cam3d_target_[0], cam3d_target_[1], cam3d_target_[2], cam3d_fov_);
+            ImGui::SetClipboardText(buf);
+            studio_.say("Copied the camera");
+        }
+        ImGui::EndPopup();
+    }
+    flow("View", 4.0f);
+    if (ImGui::Button("View")) ImGui::OpenPopup("##View3D");
+    if (ImGui::BeginPopup("##View3D")) {
+        ImGui::RadioButton("Lit", &cam3d_shading_, 0);
+        ImGui::RadioButton("Clay", &cam3d_shading_, 2);
+        ImGui::RadioButton("Normals", &cam3d_shading_, 1);
+        ImGui::Separator();
+        ImGui::Checkbox("Grid", &cam3d_show_grid_);
+        ImGui::Checkbox("Animate", &cam3d_animate_);
+        hint("Follows the playhead. Off: the scene as it is at the start.");
+        ImGui::Separator();
         // Less to compute for small graphics chips. Videos are always made in full size.
         static constexpr std::array<const char*, 4> kScales = {"Half size", "Three quarters", "Full size", "1.5x"};
-        static constexpr std::array<std::uint32_t, 4> kHeights = {360u, 540u, 720u, 1080u};
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.5f);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 1.0f));
-        combo("##Scale3D", cam3d_scale_, kScales);
-        ImGui::PopStyleVar();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9.0f);
+        combo("Drawn in", cam3d_scale_, kScales);
         hint("How finely the 3D view is drawn. Smaller is faster.");
+        ImGui::EndPopup();
+    }
+    {
+        static constexpr std::array<std::uint32_t, 4> kHeights = {360u, 540u, 720u, 1080u};
         const std::uint32_t want = kHeights[static_cast<std::size_t>(std::clamp(cam3d_scale_, 0, 3))];
         if (sdf3d_gl_ && sdf3d_gl_h_ != want) {
             sdf3d_gl_w_ = want * 16u / 9u;
@@ -1113,29 +1111,6 @@ void MaslStudioView::render3DViewport(float eval_t) {
             restoreGlStateAfterMasl();
         }
     }
-    ImGui::SameLine(0.0f, 8.0f);
-    if (ImGui::SmallButton("Reset Cam")) {
-        cam3d_yaw_ = 0.55f;
-        cam3d_pitch_ = 0.32f;
-        cam3d_dist_ = 4.6f;
-        cam3d_target_[0] = 0.0f; cam3d_target_[1] = 0.35f; cam3d_target_[2] = 0.0f;
-        cam3d_fov_ = 50.0f;
-    }
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("Copy camera3d")) {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf),
-                      "camera3d main { pos: (%.2f, %.2f, %.2f), target: (%.2f, %.2f, %.2f), fov: %.0f }",
-                      cam_pos[0], cam_pos[1], cam_pos[2],
-                      cam3d_target_[0], cam3d_target_[1], cam3d_target_[2], cam3d_fov_);
-        ImGui::SetClipboardText(buf);
-        status_msg_ = "Copied camera3d block to clipboard";
-    }
-    ImGui::SameLine(0.0f, 10.0f);
-    if (ImGui::SmallButton("+ .msobj")) newTemplateTab(CodeLanguage::MsObj3D);
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("+ .msscene")) newTemplateTab(CodeLanguage::MsScene3D);
-
     ImGui::Separator();
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -1143,8 +1118,12 @@ void MaslStudioView::render3DViewport(float eval_t) {
     const float vp_h = std::max(80.0f, avail.y);
 
     if (!sdf3d_ok_) {
-        ImGui::TextColored(melovio::app::palette::kAccentRose, "3D SDF Compile Error:");
-        ImGui::TextWrapped("%s", sdf3d_error_.c_str());
+        const int at = sdf3d_tab_;
+        stageError("The 3D file has a mistake", sdf3d_error_, at < 0 ? std::function<void()>{} : [this, at] {
+            active_tab_ = pending_select_tab_ = at;
+            if (const auto place = melovio::state::parseMaslErrorPlace(sdf3d_error_); place.line > 0) tabs_[static_cast<std::size_t>(at)].editor.goToLine(place.line);
+            ImGui::SetWindowFocus("###MASL Script Editor");
+        });
         ImGui::End();
         return;
     }
@@ -1154,6 +1133,18 @@ void MaslStudioView::render3DViewport(float eval_t) {
                                       cam3d_fov_, cam3d_show_grid_, cam3d_shading_);
         masl_set_sdf3d_preview_size(sdf3d_preview_engine_, sdf3d_gl_w_, sdf3d_gl_h_);
         const float t_eval = cam3d_animate_ ? eval_t : 0.0f;
+        int outlined = -1;
+        if (const auto* scene = shownScene()) {
+            const auto items = melovio::state::readScene(scene->text);
+            const int chosen = selectedSceneItem(*scene, items.size());
+            outlined = melovio::state::scenePlaceNumber(items, chosen);
+            // A floor without an end has no outline but the horizon.
+            if (const int object = outlined < 0 ? -1 : melovio::state::sceneObjectOf(items, chosen); object >= 0)
+                for (const auto& i : items) if (i.kind == "shape" && i.name == "plane" && i.begin > items[static_cast<std::size_t>(object)].begin && i.begin < items[static_cast<std::size_t>(object)].end) outlined = -1;
+        }
+        const auto& accent = melovio::app::palette::kAccentPrimary;
+        const float outline[3] = {accent.x, accent.y, accent.z};
+        masl_set_sdf3d_preview_selection(sdf3d_preview_engine_, outlined, outline);
         const void* pkt = masl_eval_frame(sdf3d_preview_engine_, t_eval);
         if (pkt) {
             masl_gl_render(sdf3d_gl_, pkt);
@@ -1188,7 +1179,7 @@ void MaslStudioView::render3DViewport(float eval_t) {
                 scene_cam.up[c] = upv[c];
             }
             scene_cam.fov = cam3d_fov_;
-            const bool on_handles = renderSceneHandles(scene_cam, img_min, img_max);
+            const bool on_handles = renderSceneHandles(scene_cam, img_min, img_max, t_eval);
             const bool hov = ImGui::IsItemHovered() && !on_handles;
 
             if (hov) {
@@ -1231,17 +1222,17 @@ void MaslStudioView::render3DViewport(float eval_t) {
                 dl->AddText(ImVec2(tip.x + 3.0f, tip.y - 7.0f), c32, ax.lbl);
             }
 
-            // Bottom-left camera HUD pill
-            char hud[160];
-            std::snprintf(hud, sizeof(hud),
-                          "Pos (%.1f, %.1f, %.1f) · Target (%.1f, %.1f, %.1f) · Drag=Orbit · Shift/Right=Pan · Wheel=Zoom",
-                          cam_pos[0], cam_pos[1], cam_pos[2],
-                          cam3d_target_[0], cam3d_target_[1], cam3d_target_[2]);
-            const ImVec2 hsz = ImGui::CalcTextSize(hud);
-            const ImVec2 hp(img_min.x + 10.0f, img_max.y - hsz.y - 12.0f);
-            dl->AddRectFilled(ImVec2(hp.x - 5.0f, hp.y - 3.0f), ImVec2(hp.x + hsz.x + 6.0f, hp.y + hsz.y + 3.0f),
-                              skin32(13, 15, 20, 185), 3.0f);
-            dl->AddText(hp, skin32(190, 198, 214, 235), hud);
+            // What the mouse does
+            const auto pill = [&](const char* text, float y) {
+                const ImVec2 size = ImGui::CalcTextSize(text);
+                const ImVec2 at(img_min.x + 10.0f, y);
+                if (size.x + 24.0f > img_max.x - img_min.x) return;
+                dl->AddRectFilled(ImVec2(at.x - 5.0f, at.y - 3.0f), ImVec2(at.x + size.x + 6.0f, at.y + size.y + 3.0f), skin32(13, 15, 20, 185), 3.0f);
+                dl->AddText(at, skin32(190, 198, 214, 235), text);
+            };
+            const float line = ImGui::GetTextLineHeight();
+            pill(shownScene() ? "Drag an object to move it · Drag elsewhere to look around · Right drag to shift · Wheel to zoom" : "Drag to look around · Right drag to shift · Wheel to zoom", img_max.y - line - 12.0f);
+            if (sdf3d_tab_ < 0 && !node_graph_.previewEnabled()) pill("This is an example. Press Add to start a scene of your own.", img_min.y + 10.0f);
         } else {
             ImGui::TextDisabled("3D SDF OpenGL texture unavailable.");
         }
@@ -1263,6 +1254,11 @@ bool MaslStudioView::compileCurrentScript() {
 
     entry_tab_ = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
     const auto& entry = tabs_[static_cast<std::size_t>(entry_tab_)];
+    std::vector<std::pair<std::string, std::string>> files;
+    stage_files_ = stageFiles(&files);
+    std::vector<const char*> names, sources;
+    for (const auto& [name, text] : files) { names.push_back(name.c_str()); sources.push_back(text.c_str()); }
+    masl_set_open_files(masl_engine_, names.data(), sources.data(), static_cast<std::uint32_t>(names.size()));
     const bool ok = !entry.path.empty()
         ? masl_compile_with_path(masl_engine_, entry.text.data(), entry.text.size(), entry.path.c_str())
         : masl_compile(masl_engine_, entry.text.data(), entry.text.size());
@@ -1329,6 +1325,13 @@ bool MaslStudioView::loadFileIntoTab(const std::string& path, bool make_entry, b
 
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
+        // Scripts can name tabs that have no file yet.
+        for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+            const auto& t = tabs_[static_cast<std::size_t>(i)];
+            if (!t.path.empty() || t.title != std::filesystem::path(path).filename().string()) continue;
+            active_tab_ = pending_select_tab_ = i;
+            return true;
+        }
         status_msg_ = "Failed to open .masl: " + path;
         return false;
     }
@@ -1404,7 +1407,23 @@ bool MaslStudioView::saveScriptToFile(const std::string& path) {
     }
 
     const bool path_changed = (tab.path != out_path);
+    const std::string old_name = tab.path.empty() ? tab.title : std::string{};
     tab.path = out_path;
+    // Other open files may name this one as it was called before it had a file, and this one may name files by their whole path.
+    const auto rename = [](MaslScriptTab& t, const std::string& from, const std::string& to) {
+        for (std::size_t k = 0u; from != to && (k = t.text.find(from, k)) != std::string::npos; k += to.size()) { t.text.replace(k, from.size(), to); t.dirty = true; t.editor.reload(); }
+    };
+    for (auto& t : tabs_) {
+        if (&t == &tab) continue;
+        if (!old_name.empty()) rename(t, "\"" + old_name + "\"", "\"" + scriptReference(out_path, t.path) + "\"");
+        if (path_changed && !t.path.empty()) rename(tab, "\"" + scriptReference(t.path, {}) + "\"", "\"" + scriptReference(t.path, out_path) + "\"");
+    }
+    if (tab.dirty && path_changed) {
+        std::ofstream again(out_path, std::ios::binary | std::ios::trunc);
+        again.write(tab.text.data(), static_cast<std::streamsize>(tab.text.size()));
+        again.close();
+        if (!again) { status_msg_ = "Could not write: " + out_path; return false; }
+    }
     tab.dirty = false;
     updateTabTitle(tab, active_tab_);
     syncProjectPaths();
@@ -1548,10 +1567,15 @@ void MaslStudioView::syncFromProject() {
     history_.clear();
     selected_stops_.clear();
     selected_source_line_ = 0;
+    picked_.clear();
+    inside_group_ = 0;
     if (node_graph_.isDirty() || !node_graph_.filePath().empty()) {
         node_graph_.loadStarterDraw();
         graph_preview_dirty_ = true;
     }
+    if (std::error_code ec; !project_.masl.node_graph_path.empty() && std::filesystem::exists(project_.masl.node_graph_path, ec))
+        openVisualGraphFromFile(project_.masl.node_graph_path);
+    known_graph_path_ = node_graph_.filePath();
     if (project_.masl.script_path.empty() && project_.masl.open_scripts.empty()) {
         if (!loaded_entry_path_.empty() || hasUnsavedWork()) {
             loadStarterTemplate();
@@ -1607,6 +1631,10 @@ MaslStudioActions MaslStudioView::render() {
     ensureEngineReady();
 
     if (tabs_.empty()) loadStarterTemplate();
+    if (node_graph_.filePath() != known_graph_path_) {      // opened, saved under a name, or a new one
+        known_graph_path_ = project_.masl.node_graph_path = node_graph_.filePath();
+        project_.markDirty();
+    }
     if (!compiled_ok_ && !initial_compile_attempted_ && compile_error_.empty()) {
         compileCurrentScript();
     }
@@ -1622,6 +1650,8 @@ MaslStudioActions MaslStudioView::render() {
         ? std::max(0.0f, static_cast<float>(playhead_sec + project_.masl.time_offset_sec))
         : manual_time_sec_;
     last_eval_t_ = eval_t;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) shot_time_ = shotTime();
+    followPicked();
 
     // ==================== 1. MASL SCRIPT EDITOR ====================
     if (ImGui::Begin("Script###MASL Script Editor")) {
@@ -1887,13 +1917,23 @@ MaslStudioActions MaslStudioView::render() {
     ImGui::End();
 
     // ==================== 2. MASL LIVE VIEWPORT ====================
-    if (ImGui::Begin("Stage###MASL Live Viewport")) {
+    stage_shown_ = ImGui::Begin("Stage###MASL Live Viewport");
+    if (stage_shown_) {
+        // Shaders and 3D files that are open are seen as they are there, saved or not.
+        if (auto_compile_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::GetTime() - typed_at_ > 0.4 && stageFiles(nullptr) != stage_files_) compileCurrentScript();
         const bool is_mssl_tab = (!tabs_.empty() &&
             tabLanguage(tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))]) == CodeLanguage::Mssl);
         const bool use_graph_preview = node_graph_.previewEnabled() && !node_graph_.is3D() && mssl_preview_engine_;
         const bool use_mssl_preview = !use_graph_preview && is_mssl_tab && preview_active_mssl_ && mssl_preview_engine_;
         const bool is_masl_stage = !use_graph_preview && !use_mssl_preview;
 
+        if (primaryButton("Add")) ImGui::OpenPopup("##AddToStage");
+        hint("Shapes, text, pictures, effects and the words of the song.");
+        if (ImGui::BeginPopup("##AddToStage")) {
+            renderStageAddMenu(static_cast<float>(std::max<std::uint32_t>(1u, info.width > 0u ? info.width : gl_w_)), static_cast<float>(std::max<std::uint32_t>(1u, info.height > 0u ? info.height : gl_h_)));
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(0.0f, 12.0f);
         // 1-click workspace preset pills
         static constexpr const char* kPresets[4] = {"Stage", "Code", "Nodes", "3D"};
         ImGui::TextDisabled("Layout:");
@@ -2041,9 +2081,7 @@ MaslStudioActions MaslStudioView::render() {
                                     else if (pid == "accent_line") { bw = 240.0f; bh = 16.0f; }
                                     drawPlacementPreview(bw, bh, pr.full_canvas, pr.name);
                                     if (pl->IsDelivery()) {
-                                        const std::string code = melovio::state::formatMaslPreset(
-                                            static_cast<std::size_t>(idx), mouse_c.x, mouse_c.y, cw, ch);
-                                        insertPresetIntoEntry(code);
+                                        insertPresetIntoEntry(presetCode(static_cast<std::size_t>(idx), mouse_c.x, mouse_c.y, cw, ch));
                                     }
                                 }
                             }
@@ -2063,185 +2101,7 @@ MaslStudioActions MaslStudioView::render() {
                         ImGui::EndDragDropTarget();
                     }
 
-                    // Hover, click picking, and 2D gizmo overlays
-                    if (show_gizmos_) {
-                        auto pointInBox = [](ImVec2 p, const float b[4], float pad) -> bool {
-                            return p.x >= b[0] - pad && p.x <= b[2] + pad &&
-                                   p.y >= b[1] - pad && p.y <= b[3] + pad;
-                        };
-                        auto hitHandle = [&](ImVec2 sp) -> bool {
-                            return std::fabs(io.MousePos.x - sp.x) <= 9.0f &&
-                                   std::fabs(io.MousePos.y - sp.y) <= 9.0f;
-                        };
-                        auto drawSquareHandle = [&](ImVec2 sp, ImU32 col) {
-                            dl->AddRectFilled(ImVec2(sp.x - 5.0f, sp.y - 5.0f), ImVec2(sp.x + 5.0f, sp.y + 5.0f),
-                                              skin32(19, 20, 24, 240), 1.5f);
-                            dl->AddRect(ImVec2(sp.x - 5.0f, sp.y - 5.0f), ImVec2(sp.x + 5.0f, sp.y + 5.0f),
-                                        col, 1.5f, 0, 1.8f);
-                        };
-
-                        const int et = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
-                        const std::string& entry_src = tabs_[static_cast<std::size_t>(et)].text;
-
-                        const ViewportPickItem* sel_item = nullptr;
-                        for (const auto& it : frame_pick_items_) {
-                            if (it.source_line == selected_source_line_) {
-                                sel_item = &it;
-                                break;
-                            }
-                        }
-
-                        // Compute handles for currently selected item
-                        struct HandlePt { GizmoHandle h; ImVec2 sp; };
-                        std::vector<HandlePt> handles;
-                        if (sel_item) {
-                            const auto parsed = melovio::state::parseMaslCallAtLine(entry_src, sel_item->source_line);
-                            const float bx0 = sel_item->bbox[0], by0 = sel_item->bbox[1];
-                            const float bx1 = sel_item->bbox[2], by1 = sel_item->bbox[3];
-                            if (parsed.valid && parsed.fn_name == "circle") {
-                                const float cx = (bx0 + bx1) * 0.5f;
-                                const float cy = (by0 + by1) * 0.5f;
-                                handles.push_back({GizmoHandle::CircleRadius, toScreen(bx1, cy)});
-                                const ImVec2 cs = toScreen(cx, cy);
-                                const ImU32 mint = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary);
-                                dl->AddLine(ImVec2(cs.x - 7.0f, cs.y), ImVec2(cs.x + 7.0f, cs.y), mint, 1.5f);
-                                dl->AddLine(ImVec2(cs.x, cs.y - 7.0f), ImVec2(cs.x, cs.y + 7.0f), mint, 1.5f);
-                            } else if (parsed.valid && parsed.fn_name == "line") {
-                                auto evalP = [&](const melovio::state::MaslParsedArg* a, float dim, float fb) {
-                                    if (!a) return fb;
-                                    if (a->is_numeric) return a->numeric_val;
-                                    if (a->is_dim_ratio) return a->dim_ratio * dim;
-                                    return fb;
-                                };
-                                const float lx0 = evalP(parsed.positional(0), cw, bx0);
-                                const float ly0 = evalP(parsed.positional(1), ch, by0);
-                                const float lx1 = evalP(parsed.positional(2), cw, bx1);
-                                const float ly1 = evalP(parsed.positional(3), ch, by1);
-                                handles.push_back({GizmoHandle::LineP0, toScreen(lx0, ly0)});
-                                handles.push_back({GizmoHandle::LineP1, toScreen(lx1, ly1)});
-                            } else if (parsed.valid && parsed.fn_name == "text") {
-                                handles.push_back({GizmoHandle::ResizeSE, toScreen(bx1, by1)});
-                            } else {
-                                handles.push_back({GizmoHandle::ResizeNW, toScreen(bx0, by0)});
-                                handles.push_back({GizmoHandle::ResizeNE, toScreen(bx1, by0)});
-                                handles.push_back({GizmoHandle::ResizeSW, toScreen(bx0, by1)});
-                                handles.push_back({GizmoHandle::ResizeSE, toScreen(bx1, by1)});
-                            }
-                        }
-
-                        // Click handling (handles first, then topmost item)
-                        if (vp_clicked) {
-                            GizmoHandle hit_h = GizmoHandle::None;
-                            for (const auto& hp : handles) {
-                                if (hitHandle(hp.sp)) {
-                                    hit_h = hp.h;
-                                    break;
-                                }
-                            }
-                            if (hit_h != GizmoHandle::None && sel_item) {
-                                active_gizmo_ = hit_h;
-                                gizmo_drag_start_canvas_ = mouse_c;
-                                std::memcpy(gizmo_start_bbox_, sel_item->bbox, sizeof(gizmo_start_bbox_));
-                                gizmo_start_source_ = entry_src;
-                                gizmo_drag_moved_ = false;
-                            } else {
-                                const ViewportPickItem* picked = nullptr;
-                                for (auto it = frame_pick_items_.rbegin(); it != frame_pick_items_.rend(); ++it) {
-                                    if (pointInBox(mouse_c, it->bbox, 6.0f / std::max(0.1f, sx))) {
-                                        picked = &(*it);
-                                        break;
-                                    }
-                                }
-                                if (picked) {
-                                    selected_source_line_ = picked->source_line;
-                                    active_gizmo_ = GizmoHandle::Move;
-                                    gizmo_drag_start_canvas_ = mouse_c;
-                                    std::memcpy(gizmo_start_bbox_, picked->bbox, sizeof(gizmo_start_bbox_));
-                                    gizmo_start_source_ = entry_src;
-                                    gizmo_drag_moved_ = false;
-                                } else {
-                                    selected_source_line_ = 0;
-                                    active_gizmo_ = GizmoHandle::None;
-                                }
-                            }
-                        }
-
-                        // Active gizmo drag
-                        if (active_gizmo_ != GizmoHandle::None) {
-                            if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                                const float dist = std::hypot(mouse_c.x - gizmo_drag_start_canvas_.x,
-                                                              mouse_c.y - gizmo_drag_start_canvas_.y);
-                                if (gizmo_drag_moved_ || dist > 1.5f) {
-                                    gizmo_drag_moved_ = true;
-                                    applyGizmoDrag(mouse_c, cw, ch, snap_to_grid_ || io.KeyShift);
-                                }
-                            } else {
-                                active_gizmo_ = GizmoHandle::None;
-                                gizmo_drag_moved_ = false;
-                            }
-                        }
-
-                        // Hover highlight (when not dragging)
-                        if (vp_hovered && active_gizmo_ == GizmoHandle::None) {
-                            for (auto it = frame_pick_items_.rbegin(); it != frame_pick_items_.rend(); ++it) {
-                                if (pointInBox(mouse_c, it->bbox, 6.0f / std::max(0.1f, sx))) {
-                                    if (it->source_line != selected_source_line_) {
-                                        const ImVec2 h0 = toScreen(it->bbox[0], it->bbox[1]);
-                                        const ImVec2 h1 = toScreen(it->bbox[2], it->bbox[3]);
-                                        const ImU32 violet = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentAnimate);
-                                        dl->AddRect(h0, h1, violet, 2.0f, 0, 1.5f);
-                                        char lbl[64];
-                                        std::snprintf(lbl, sizeof(lbl), "%s · L%d", it->label.c_str(), it->source_line);
-                                        dl->AddText(ImVec2(h0.x + 2.0f, std::max(img_min.y, h0.y - 16.0f)), violet, lbl);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Selection box, header pill & handles
-                        if (sel_item) {
-                            const ImVec2 s0 = toScreen(sel_item->bbox[0], sel_item->bbox[1]);
-                            const ImVec2 s1 = toScreen(sel_item->bbox[2], sel_item->bbox[3]);
-                            const ImU32 mint = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary);
-                            dl->AddRectFilled(s0, s1, skin32(56, 217, 200, 18), 2.0f);
-                            dl->AddRect(s0, s1, mint, 2.0f, 0, 2.0f);
-                            char pill[64];
-                            std::snprintf(pill, sizeof(pill), "%s · L%d", sel_item->label.c_str(), sel_item->source_line);
-                            const ImVec2 ts = ImGui::CalcTextSize(pill);
-                            const ImVec2 pill_pos(s0.x, std::max(img_min.y + 2.0f, s0.y - ts.y - 6.0f));
-                            dl->AddRectFilled(pill_pos, ImVec2(pill_pos.x + ts.x + 10.0f, pill_pos.y + ts.y + 4.0f),
-                                              skin32(19, 20, 24, 235), 3.0f);
-                            dl->AddRect(pill_pos, ImVec2(pill_pos.x + ts.x + 10.0f, pill_pos.y + ts.y + 4.0f), mint, 3.0f);
-                            dl->AddText(ImVec2(pill_pos.x + 5.0f, pill_pos.y + 2.0f), mint, pill);
-                            for (const auto& hp : handles) drawSquareHandle(hp.sp, mint);
-                        }
-
-                        // Keyboard shortcuts while viewport is focused/hovered and not typing in text inputs
-                        if (selected_source_line_ > 0 && !io.WantTextInput &&
-                            (vp_hovered || ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))) {
-                            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                                selected_source_line_ = 0;
-                                active_gizmo_ = GizmoHandle::None;
-                            } else if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
-                                auto& entry = tabs_[static_cast<std::size_t>(et)];
-                                if (melovio::state::deleteMaslCallAtLine(entry.text, selected_source_line_)) {
-                                    entry.dirty = true;
-                                    selected_source_line_ = 0;
-                                    active_gizmo_ = GizmoHandle::None;
-                                    compileCurrentScript();
-                                }
-                            } else {
-                                const float step = io.KeyShift ? 10.0f : 1.0f;
-                                float ndx = 0.0f, ndy = 0.0f;
-                                if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow))  ndx -= step;
-                                if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) ndx += step;
-                                if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))    ndy -= step;
-                                if (ImGui::IsKeyPressed(ImGuiKey_DownArrow))  ndy += step;
-                                if (ndx != 0.0f || ndy != 0.0f) nudgeSelectedElement(ndx, ndy, cw, ch);
-                            }
-                        }
-                    }
+                    if (show_gizmos_) renderStageHandles(img_min, ImVec2(sx, sy), cw, ch, vp_hovered, vp_clicked);
                 }
             } else {
                 ImGui::TextDisabled("MASL OpenGL output texture unavailable (verify OpenGL 3.3 Core context).");
@@ -2298,6 +2158,7 @@ MaslStudioActions MaslStudioView::render() {
                 }
             }
         }
+        const auto presets = [&] {
         if (ImGui::CollapsingHeader("Presets", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             ImGui::TextWrapped("Click to insert, or drag onto the stage.");
@@ -2314,14 +2175,7 @@ MaslStudioActions MaslStudioView::render() {
                     prev_cat = pr.category;
                 }
                 if (ImGui::Button(pr.name, ImVec2(-1.0f, 0.0f))) {
-                    const std::string code = melovio::state::formatMaslPreset(i, cw * 0.5f, ch * 0.5f, cw, ch);
-                    if (!tabs_.empty() && tabLanguage(tabs_[static_cast<std::size_t>(std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1))]) == CodeLanguage::Masl &&
-                        active_tab_ == entry_tab_) {
-                        insertPresetIntoEntry(code);
-                    } else if (!tabs_.empty()) {
-                        active_tab_ = std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1);
-                        tabs_[static_cast<std::size_t>(active_tab_)].editor.requestInsert(code + "\n");
-                    }
+                    insertPresetIntoEntry(presetCode(i, cw * 0.5f, ch * 0.5f, cw, ch));
                 }
                 if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
                     const int idx_i = static_cast<int>(i);
@@ -2332,6 +2186,41 @@ MaslStudioActions MaslStudioView::render() {
                 hint(pr.description);
             }
         }
+        };
+        const auto blocks = [&] {
+        if (ImGui::CollapsingHeader("3D building blocks", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("Click to add to the 3D scene, or drag into the 3D view.");
+            ImGui::PopStyleColor();
+            const auto& shapes = melovio::state::sceneShapes();
+            const float width = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            const char* group = "";
+            bool second = false;
+            for (std::size_t i = 0u; i < shapes.size(); ++i) {
+                if (std::strcmp(group, shapes[i].group) != 0) {
+                    group = shapes[i].group;
+                    ImGui::TextColored(melovio::app::palette::kAccentAnimate, "%s", group);
+                    second = false;
+                }
+                if (second) ImGui::SameLine();
+                second = !second;
+                ImGui::PushID(shapes[i].id);
+                if (ImGui::Button(shapes[i].name, ImVec2(width, 0.0f))) {
+                    addSceneShape(i, nullptr);
+                    ImGui::SetWindowFocus("###MASL 3D Viewport");
+                }
+                if (ImGui::BeginDragDropSource()) {
+                    const int idx = static_cast<int>(i);
+                    ImGui::SetDragDropPayload("MSSCENE_SHAPE", &idx, sizeof(idx));
+                    ImGui::Text("Drop %s into the 3D view", shapes[i].name);
+                    ImGui::EndDragDropSource();
+                }
+                ImGui::PopID();
+            }
+        }
+        };
+        if (scene_shown_) { blocks(); presets(); }        // what fits the view comes first
+        else { presets(); blocks(); }
         if (!imported_paths_.empty() && ImGui::CollapsingHeader("Linked Imports", ImGuiTreeNodeFlags_DefaultOpen)) {
             for (std::size_t i = 0u; i < imported_paths_.size(); ++i) {
                 const std::string fname = std::filesystem::path(imported_paths_[i]).filename().string();
@@ -2357,7 +2246,17 @@ MaslStudioActions MaslStudioView::render() {
             }
             ImGui::Spacing();
         } else if (!tabs_.empty()) {
-            auto& open_tab = tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))];
+            auto* open = &tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))];
+            const bool in_3d = scene_shown_ && tabLanguage(*open) != CodeLanguage::Mssl;
+            if (in_3d && sdf3d_tab_ >= 0 && static_cast<std::size_t>(sdf3d_tab_) < tabs_.size()) open = &tabs_[static_cast<std::size_t>(sdf3d_tab_)];
+            else if (in_3d && sdf3d_tab_ < 0) {
+                if (primaryButton("Add")) ImGui::OpenPopup("##FirstInScene");
+                if (ImGui::BeginPopup("##FirstInScene")) { renderSceneAddMenu(); ImGui::EndPopup(); open = &tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))]; }
+                ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("starts a 3D scene");
+            }
+            auto& open_tab = *open;
             const auto lang = tabLanguage(open_tab);
             if (lang == CodeLanguage::Mssl || lang == CodeLanguage::MsObj3D || lang == CodeLanguage::MsScene3D) {
                 ImGui::TextColored(melovio::app::palette::kAccentPrimary, "%s", open_tab.title.c_str());
@@ -2366,6 +2265,10 @@ MaslStudioActions MaslStudioView::render() {
                 ImGui::Spacing();
             }
         }
+        if (stage_shown_ || !scene_shown_) {
+        followPicked();
+        renderElementList();
+        followPicked();
         ImGui::TextColored(melovio::app::palette::kAccentPrimary, "Selected on the stage");
         ImGui::Separator();
         renderSelectedElementInspector(cw, ch);
@@ -2377,19 +2280,7 @@ MaslStudioActions MaslStudioView::render() {
         }
 
         ImGui::Spacing();
-        if (ImGui::CollapsingHeader("Frame Elements", ImGuiTreeNodeFlags_DefaultOpen)) {
-            if (frame_pick_items_.empty()) {
-                ImGui::TextDisabled("No pickable draw commands in current frame.");
-            } else {
-                for (int i = static_cast<int>(frame_pick_items_.size()) - 1; i >= 0; --i) {
-                    const auto& it = frame_pick_items_[static_cast<std::size_t>(i)];
-                    char lbl[96];
-                    std::snprintf(lbl, sizeof(lbl), "%s · L%d##fe_%d", it.label.c_str(), it.source_line, i);
-                    if (ImGui::Selectable(lbl, it.source_line == selected_source_line_)) {
-                        selected_source_line_ = it.source_line;
-                    }
-                }
-            }
+        renderEffects();
         }
 
         ImGui::Spacing();

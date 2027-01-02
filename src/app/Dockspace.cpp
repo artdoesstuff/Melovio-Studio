@@ -152,6 +152,7 @@ Command Dockspace::renderBars(const std::string& file, bool unsaved) {
         }
         if (ImGui::BeginMenu("Help")) {
             item("Welcome", nullptr, Command::Welcome);
+            item("Documentation", "Shift+F1", Command::Manual);
             item("Shortcuts", "F1", Command::Shortcuts);
             ImGui::Separator();
             item("About Melovio Studio", nullptr, Command::About);

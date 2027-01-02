@@ -8,9 +8,11 @@
 
 namespace melovio::state {
 
+namespace source_detail {
 namespace {
 bool letter(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; }
 bool digit(char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }
+} // namespace
 bool inWord(char c) { return letter(c) || digit(c); }
 
 /// Comments and strings as blanks; everything else stays where it is.
@@ -20,7 +22,7 @@ std::string onlyCode(std::string_view s) {
         std::size_t end = i;
         if (s[i] == '"') {
             end = i + 1u;
-            while (end < s.size() && s[end] != '"' && s[end] != '\n') ++end;
+            while (end < s.size() && s[end] != '"' && s[end] != '\n') end += s[end] == '\\' && end + 1u < s.size() && s[end + 1u] != '\n' ? 2u : 1u;
             end = std::min(end + 1u, s.size());
         } else if (s.substr(i, 2u) == "//") {
             end = std::min(s.find('\n', i), s.size());
@@ -33,6 +35,7 @@ std::string onlyCode(std::string_view s) {
     return out;
 }
 
+namespace {
 bool readNumber(std::string_view s, float& out) {
     if (s.empty()) return false;
     std::size_t i = s[0] == '-' || s[0] == '+' ? 1u : 0u, digits = 0u, points = 0u;
@@ -60,6 +63,8 @@ void trim(const std::string& s, std::size_t& begin, std::size_t& end) {
     while (begin < end && std::isspace(static_cast<unsigned char>(s[begin]))) ++begin;
     while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1u]))) --end;
 }
+
+} // namespace
 
 /// The end of a value that starts at `i`: a comma, line end or brace outside of parentheses, or the next "name:".
 std::size_t valueEnd(const std::string& code, std::size_t i) {
@@ -135,7 +140,8 @@ void readRange(std::string_view text, SourceField& f) {
     while (stop < b1 && (digit(note[stop]) || note[stop] == '.' || note[stop] == '-')) ++stop;
     f.ranged = readNumber(std::string_view(note).substr(a0, a1 - a0), f.low) && readNumber(std::string_view(note).substr(b0, stop - b0), f.high) && f.high > f.low;
 }
-} // namespace
+} // namespace source_detail
+using namespace source_detail;
 
 std::string sourceNumber(float v) {
     if (!std::isfinite(v)) return "0";

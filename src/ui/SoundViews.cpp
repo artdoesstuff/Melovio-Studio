@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <set>
+#include <utility>
 
 namespace melovio::ui {
 
@@ -20,6 +21,7 @@ namespace wsfx = wauvio::sfx::wsfx;
 
 struct SoundRow {
     std::string id, name, group, about;
+    std::string tags = {};              ///< more words to find it by
 };
 
 /// The emoji pack as a list. Its sounds are read when one of them is asked for.
@@ -34,7 +36,11 @@ const std::vector<SoundRow>& emojiRows() {
                 const auto from = at + std::strlen(key) + 2u;
                 return text.substr(from, text.find('"', from) - from);
             };
-            v.push_back({std::string("emoji:") + e.id, quoted("name"), "Emoji", quoted("description") + "\nPlays for " + e.emojis + " in a score."});
+            const auto line = [&](const char* key) {
+                const auto at = text.find("\n" + std::string(key) + " ");
+                return at == std::string::npos ? std::string() : text.substr(at + 1u, text.find('\n', at + 1u) - at - 1u);
+            };
+            v.push_back({std::string("emoji:") + e.id, quoted("name"), "Emoji", quoted("description") + "\nPlays for " + e.emojis + " in a score.", line("tags")});
         }
         return v;
     }();
@@ -234,10 +240,10 @@ void SoundViews::instruments() {
     for (const auto& e : melovio::engine::instrumentCatalog()) {
         ImGui::PushID(id++);
         const bool in_family = family_ == 0 || families()[static_cast<std::size_t>(family_)] == e.family;
-        if (in_family && (instrument_search_.empty() || containsNoCase(e.name, instrument_search_) || containsNoCase(e.family, instrument_search_))) {
+        if (in_family && (instrument_search_.empty() || containsWords(std::string(e.title) + " " + e.name + " " + e.family + " " + e.tags, instrument_search_))) {
             MidiTrackData midi;
-            midi.instrument_name = e.name;
-            row(midi, e.name, family_ == 0 ? e.family : nullptr, std::strcmp(e.family, "percussion") == 0);
+            midi.instrument_name = e.title;
+            row(midi, e.title, family_ == 0 ? e.family : nullptr, std::strcmp(e.family, "percussion") == 0);
         }
         ImGui::PopID();
     }
@@ -270,7 +276,7 @@ void SoundViews::listSounds(const char* list_id, float height, bool in_designer)
         for (const auto& r : rows) {
             ImGui::PushID(id++);
             const bool in_group = category_ == 0 || kGroups[static_cast<std::size_t>(category_)] == r.group;
-            const bool found = sound_search_.empty() || containsNoCase(r.name, sound_search_) || containsNoCase(r.id, sound_search_) || containsNoCase(r.about, sound_search_);
+            const bool found = sound_search_.empty() || containsWords(r.name + " " + r.id + " " + r.about + " " + r.tags, sound_search_);
             if (in_group && found) {
                 if (ImGui::SmallButton("+")) placeSound(r.id, -1.0);
                 hint("Put it on the timeline at the playhead");
@@ -417,6 +423,17 @@ void SoundViews::renderDesigner() {
 void SoundViews::renderScenes() {
     namespace scenes = sfx::scenes;
     if (!ImGui::Begin("Scenes")) { ImGui::End(); return; }
+    if (ImGui::BeginTabBar("##ScenePages")) {
+        const bool scene = ImGui::BeginTabItem("Scene", nullptr, std::exchange(show_scene_, false) ? ImGuiTabItemFlags_SetSelected : 0);
+        if (scene) { renderSceneWords(); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Make a part (.wscene)", nullptr, std::exchange(show_part_, false) ? ImGuiTabItemFlags_SetSelected : 0)) { renderPartMaker(); ImGui::EndTabItem(); }
+        ImGui::EndTabBar();
+    }
+    ImGui::End();
+}
+
+void SoundViews::renderSceneWords() {
+    namespace scenes = sfx::scenes;
     ImGui::TextWrapped("Describe a place, and Wauvio fills it with sound. The parts know each other: cars hiss on a wet road, owls only call after dark.");
     ImGui::SetNextItemWidth(-1.0f);
     inputText("##Scene", scene_, "rainy street at night");
@@ -482,6 +499,9 @@ void SoundViews::renderScenes() {
             scene_ += (scene_.empty() ? "" : " ") + name;
         });
     }
+    flow("Make one...");
+    if (ImGui::Button("Make one...")) show_part_ = true;
+    hint("A word of your own, with sounds that you choose.");
 
     ImGui::SeparatorText("Words");
     ImGui::BeginChild("##SceneWords");
@@ -506,7 +526,6 @@ void SoundViews::renderScenes() {
         }
     }
     ImGui::EndChild();
-    ImGui::End();
 }
 
 } // namespace melovio::ui

@@ -17,6 +17,9 @@ private:
     melovio::state::Project& project_;
     melovio::engine::EngineBridge& engine_;
     bool loop_enabled_ = false;
+    float bpm_ = 120.0f;
+    int beats_ = 4;
+    bool bpm_held_ = false, beats_held_ = false;
     bool metronome_enabled_ = true;
     float metronome_gain_ = 0.7f;
 };

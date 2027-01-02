@@ -82,6 +82,9 @@ void VideoExportPanel::dialog() {
 void VideoExportPanel::begin(const std::string& path) {
     auto run = std::make_shared<Run>();
     run->engine = masl_create(8u * 1024u * 1024u);
+    std::vector<const char*> names, sources;
+    for (const auto& [name, text] : script_.files) { names.push_back(name.c_str()); sources.push_back(text.c_str()); }
+    if (run->engine) masl_set_open_files(run->engine, names.data(), sources.data(), static_cast<std::uint32_t>(names.size()));
     const bool ok = run->engine && (script_.path.empty()
         ? masl_compile(run->engine, script_.text.data(), script_.text.size())
         : masl_compile_with_path(run->engine, script_.text.data(), script_.text.size(), script_.path.c_str()));

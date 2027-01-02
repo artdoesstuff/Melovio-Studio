@@ -72,28 +72,12 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
         }
     }
     ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("+ Keyframes")) {
-        const auto cur_kfs = melovio::state::parseMaslKeyframeTracks(entry.text);
-        const std::string vname = "kf_" + std::to_string(cur_kfs.size() + 1u);
-        if (melovio::state::insertStarterKeyframeTrack(entry.text, vname, activeShotNameAt(eval_t)).inserted) {
-            entry.dirty = true;
-            selected_kf_track_ = static_cast<int>(cur_kfs.size());
-            selected_bezier_idx_ = -1;
-            selected_kf_stop_ = 0;
-            compileCurrentScript();
-        }
-    }
+    if (ImGui::SmallButton("+ Keyframes")) ImGui::OpenPopup("##Keyframes");
+    hint("Animates a value of what is chosen on the stage, from this moment on.");
+    if (ImGui::BeginPopup("##Keyframes")) { renderKeyframeMenu(); ImGui::EndPopup(); }
     ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("+ Bezier")) {
-        const auto cur_bz = melovio::state::parseMaslBezierCalls(entry.text);
-        const std::string vname = "curve_" + std::to_string(cur_bz.size() + 1u);
-        if (melovio::state::insertStarterBezier(entry.text, vname, activeShotNameAt(eval_t)).inserted) {
-            entry.dirty = true;
-            selected_bezier_idx_ = static_cast<int>(cur_bz.size());
-            timeline_mode_ = 1;
-            compileCurrentScript();
-        }
-    }
+    if (ImGui::SmallButton("Fit to song")) fitToSong();
+    hint("The last shot lasts until the song ends.");
 
     ImGui::SameLine(0.0f, 12.0f);
     ImGui::Checkbox("Snap Beat", &timeline_snap_beat_);
@@ -124,7 +108,8 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
     ImGui::Separator();
 
     const auto shots = melovio::state::parseMaslShots(entry.text);
-    const auto kf_tracks = melovio::state::parseMaslKeyframeTracks(entry.text);
+    auto kf_tracks = melovio::state::parseMaslKeyframeTracks(entry.text);
+    for (auto& t : kf_tracks) t.label = melovio::state::trackName(entry.text, t);
     const auto bezier_calls = melovio::state::parseMaslBezierCalls(entry.text);
 
     float total_t = std::max(1.0f, max_dur);
@@ -185,7 +170,7 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
                 }
             }
         }
-        if (stops.size() > 2u) {
+        if (stops.size() > 1u) {
             ImGui::SameLine(0.0f, 8.0f);
             if (ImGui::SmallButton("Delete Stop")) {
                 stops.erase(stops.begin() + s_idx);
@@ -560,7 +545,7 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
                 for (std::size_t si = 0u; si < kf_tracks[ti].stops.size(); ++si)
                     if (!selected_stops_.count({static_cast<int>(ti), static_cast<int>(si)})) kept.push_back(kf_tracks[ti].stops[si]);
                 // keyframes() needs two.
-                if (kept.size() != kf_tracks[ti].stops.size() && kept.size() >= 2u) melovio::state::patchMaslKeyframeTrack(patched, kf_tracks[ti], std::move(kept));
+                if (kept.size() != kf_tracks[ti].stops.size() && !kept.empty()) melovio::state::patchMaslKeyframeTrack(patched, kf_tracks[ti], std::move(kept));
             }
             replace(std::move(patched));
             selected_stops_.clear();

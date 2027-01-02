@@ -6,6 +6,7 @@
 #include <wauvio/sfx.hpp>
 #include <wauvio/sfx/scenes/scene.hpp>
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -29,6 +30,13 @@ public:
     /// Puts a sound on the timeline. Ids are Wauvio's; the emoji pack has "emoji:" in front.
     void placeSound(const std::string& id, double start_sec);
 
+    /// There is a part that was changed and not saved.
+    bool hasUnsavedPart() const noexcept { return part_changed_; }
+    /// Saves it, asking for a name if it has none. `then` runs only once it is saved.
+    void savePartThen(std::function<void()> then);
+    void openPart(const std::string& path);         ///< .wscene, in "Make a part"
+    void showPartMaker() { show_part_ = true; }
+
 private:
     void instruments();
     void sounds();
@@ -37,6 +45,13 @@ private:
     void render(const wauvio::sfx::Preset& preset, const std::map<std::string, float>& values, int seed, double start_sec, bool place);
     std::optional<wauvio::sfx::Preset> designed();
     std::string designedText() const;
+    // A .wscene part of one's own (ScenePartView.cpp)
+    void renderSceneWords();
+    void renderPartMaker();
+    bool renderPartElement(wauvio::sfx::scenes::Element& element, std::size_t index);
+    void usePart(wauvio::sfx::scenes::Part part, const std::string& path = {});
+    bool savePart(const std::string& wanted);
+    std::string partFolder() const;
     void playNote(const melovio::state::MidiTrackData& midi, const std::string& name, bool drums);
 
     melovio::app::Studio& studio_;
@@ -65,6 +80,16 @@ private:
     std::string scene_read_;                        ///< the words that the facts below belong to
     std::string scene_problem_;
     std::vector<int> scene_versions_{1};
+
+    std::optional<wauvio::sfx::scenes::Part> part_;
+    std::string part_path_;
+    std::string part_text_;
+    std::string part_error_;
+    std::string part_with_;                         ///< words that are heard together with it, for trying it out
+    bool part_as_text_ = false;
+    bool part_changed_ = false;
+    bool show_part_ = false;                        ///< pages to turn to
+    bool show_scene_ = false;
 };
 
 } // namespace melovio::ui

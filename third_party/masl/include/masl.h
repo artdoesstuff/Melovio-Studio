@@ -49,6 +49,7 @@ const char*    masl_get_import_path(const masl_engine_t* engine, uint32_t index)
 uint32_t       masl_get_asset_count(const masl_engine_t* engine);
 uint32_t       masl_get_asset_slot(const masl_engine_t* engine, uint32_t index);
 const char*    masl_get_asset_path(const masl_engine_t* engine, uint32_t index);
+bool           masl_get_asset_size(const masl_engine_t* engine, uint32_t index, uint32_t* out_width, uint32_t* out_height); // false if the file can't be read
 
 // Shot boundary metadata
 uint32_t       masl_get_shot_count(const masl_engine_t* engine);
@@ -126,6 +127,16 @@ bool                masl_get_draw_cmd_bounds(const masl_engine_t* engine,
                                              float out_bbox[4],
                                              uint32_t* out_source_line,
                                              uint32_t* out_prim_type);
+/* .mssl, .msobj and .msscene files as they are in an editor: the next compilation reads these texts and not the files.
+   A name without a folder stands in for a file of that name that was not saved yet. Copies what it is given. */
+void                masl_set_open_files(masl_engine_t* engine, const char* const* names, const char* const* sources, uint32_t count);
+
+/* Where translate(), rotate() and scale() put this command: x' = m0 x + m2 y + m4, y' = m1 x + m3 y + m5. */
+bool                masl_get_draw_cmd_transform(const masl_engine_t* engine, uint32_t index, float out_xform[6]);
+/* Its own numbers, before any transform: x, y, w, h for a rectangle. */
+bool                masl_get_draw_cmd_geometry(const masl_engine_t* engine, uint32_t index, float out_geom[4]);
+/* The same transform without the `rotate:` and `scale:` of the drawing call itself: what the numbers in the script count in. */
+bool                masl_get_draw_cmd_page(const masl_engine_t* engine, uint32_t index, float out_xform[6]);
 
 // MASL 1.0: Procedural 3D SDF (.msobj / .msscene) compiler, live preview & orbit camera override
 bool                masl_compile_sdf3d_to_glsl(masl_engine_t* engine,
@@ -147,6 +158,12 @@ void                masl_set_sdf3d_preview_camera(masl_engine_t* engine,
                                                   float fov_deg,
                                                   bool show_grid,
                                                   int shading_mode);
+
+/* shading_mode 3 draws numbers instead of a picture: the nearest `place` of each pixel, counted from 1 in the order of the
+   file, as red * 256 + green * 16 + blue, each (byte / 16). 0 = nothing that was placed. */
+
+/* Draws a line around one `place`, counted from 0; -1 for none. */
+void                masl_set_sdf3d_preview_selection(masl_engine_t* engine, int place, const float rgb[3]);
 
 /* The size in pixels that the 3D preview is drawn in, 1280 x 720 after compiling. Give the renderer the same. */
 void                masl_set_sdf3d_preview_size(masl_engine_t* engine, uint32_t width, uint32_t height);
