@@ -63,7 +63,7 @@ private:
     std::filesystem::file_time_type seen_{};
     double next_look_ = 0.0;
 
-    bool open_ = false;
+    bool open_ = false, was_writing_ = false;
     bool editable_ = false;             ///< the theme in use is an .mstyle
     CodeEditor editor_;
     std::string text_;

@@ -206,6 +206,31 @@ int olderProjects() {
     return 0;
 }
 
+/// Words go onto the notes that are there, and get notes of their own when there are none left.
+int wordsBecomeNotes() {
+    Project p;                                   // 4/4
+    p.bpm = 120.0;
+    std::vector<VocalNoteData> notes;
+    putLyrics(p, notes, {{"la"}}, 0u, false);
+    CHECK(notes.empty());
+
+    putLyrics(p, notes, {{"hel", "lo", "world"}, {"good", "night"}}, 0u, true);
+    CHECK(notes.size() == 5u);
+    CHECK(near(notes[0].start_sec, 0.0) && near(notes[1].start_sec, 0.5) && near(notes[2].start_sec, 1.0));
+    CHECK(near(notes[3].start_sec, 2.0) && near(notes[4].start_sec, 2.5));      // a line begins at a bar
+    CHECK(notes[0].midi_note == 69 && notes[3].lyric == "good" && notes[0].id != notes[1].id);
+
+    std::swap(notes[0], notes[4]);               // the order of time counts, not the one in the list
+    notes[4].midi_note = 60;
+    putLyrics(p, notes, {{"a", "b"}}, 3u, true);
+    CHECK(notes.size() == 5u && notes[0].lyric == "hel" && notes[3].lyric == "a" && notes[4].lyric == "b");
+    putLyrics(p, notes, {{"c", "d"}}, 4u, false);
+    CHECK(notes.size() == 5u && notes[4].lyric == "c");
+    putLyrics(p, notes, {{"e", "f"}}, 4u, true);
+    CHECK(notes.size() == 6u && notes[5].lyric == "f" && notes[5].start_sec >= notes[4].start_sec + notes[4].duration_sec);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -213,6 +238,7 @@ int main() {
     RUN(newNotesAreHeard);
     RUN(tempoKeepsTheBeat);
     RUN(olderProjects);
+    RUN(wordsBecomeNotes);
     std::puts("arrange_test passed");
     return 0;
 }

@@ -8,6 +8,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -48,18 +49,23 @@ MidiEditorView::MidiEditorView(melovio::app::Studio& studio, melovio::engine::Mi
     , midi_worker_(midi_worker) {}
 
 melovio::state::Track* MidiEditorView::resolveActiveMidiTrack() {
+    // The track that is chosen elsewhere is the one that is shown here.
+    if (const auto id = project_.selected_track_id; id != seen_selected_) {
+        seen_selected_ = id;
+        if (const auto* t = project_.findTrack(id); t && t->type == melovio::state::TrackType::Midi && id != active_track_id_) setActiveTrack(id);
+    }
     if (auto* t = project_.findTrack(active_track_id_)) {
         if (t->type == melovio::state::TrackType::Midi) return t;
     }
     if (auto* t = project_.findTrack(project_.selected_track_id)) {
         if (t->type == melovio::state::TrackType::Midi) {
-            active_track_id_ = t->id;
+            setActiveTrack(t->id);
             return t;
         }
     }
     for (auto& t : project_.tracks) {
         if (t.type == melovio::state::TrackType::Midi) {
-            active_track_id_ = t.id;
+            setActiveTrack(t.id);
             return &t;
         }
     }
@@ -131,7 +137,7 @@ MidiEditorActions MidiEditorView::render() {
     if (ImGui::BeginCombo("##MidiTrackSel", tr->name.c_str())) {
         for (const auto& t : project_.tracks) {
             if (t.type != melovio::state::TrackType::Midi) continue;
-            if (ImGui::Selectable((t.name + "##" + std::to_string(t.id)).c_str(), t.id == tr->id)) active_track_id_ = t.id;   // two tracks can have the same name
+            if (ImGui::Selectable((t.name + "##" + std::to_string(t.id)).c_str(), t.id == tr->id)) project_.selected_track_id = t.id;   // two tracks can have the same name
         }
         ImGui::EndCombo();
     }
@@ -146,6 +152,7 @@ MidiEditorActions MidiEditorView::render() {
     hint("Plays a note when you add it, click it or move it up or down");
 
     ImGui::SameLine();
+    ImGui::BeginDisabled(!tr->midi.notes.empty());
     if (ImGui::Button("Demo")) {
         auto before = tr->midi;
         auto after = tr->midi;
@@ -163,7 +170,10 @@ MidiEditorActions MidiEditorView::render() {
         }
         undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyMidiTrackCommand>(
             project_, tr->id, std::move(before), std::move(after), "Add Demo Chords"));
+        fit_ = true;
     }
+    ImGui::EndDisabled();
+    hint("A few chords to try things with, for a track that is still empty");
 
     ImGui::SameLine();
     ImGui::BeginDisabled(hand_.count() == 0u);
@@ -192,7 +202,11 @@ MidiEditorActions MidiEditorView::render() {
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 size = ImGui::GetContentRegionAvail();
+    const ImVec2 size(ImGui::GetContentRegionAvail().x, std::max(40.0f, ImGui::GetContentRegionAvail().y - kScrollBarH));
+    constexpr float kKeyW = 58.0f;
+    double song_end = 0.0;
+    for (const auto& n : tr->midi.notes) song_end = std::max(song_end, n.start_sec + n.duration_sec);
+    timeScrollBar("##scroll", pixels_per_sec_, scroll_sec_, song_end, origin.x + kKeyW, origin.x + size.x, origin.y + size.y);
     ImGui::InvisibleButton("##MidiPRInteract", size,
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
                            ImGuiButtonFlags_MouseButtonMiddle);
@@ -200,7 +214,6 @@ MidiEditorActions MidiEditorView::render() {
     const bool hovered = ImGui::IsItemHovered();
     const ImGuiIO& io = ImGui::GetIO();
     const ImVec2 mouse = io.MousePos;
-    constexpr float kKeyW = 58.0f;
     constexpr float kRulerH = 26.0f;
 
     auto secToX = [&](double s) -> float {
@@ -218,6 +231,9 @@ MidiEditorActions MidiEditorView::render() {
     };
 
     // Show all notes: the whole time, and their middle pitch in the middle.
+    // What shows everything still does when the window gets another size.
+    const std::array<double, 3> view{pixels_per_sec_, scroll_sec_, static_cast<double>(top_midi_)};
+    if (size.x != fitted_size_.x || size.y != fitted_size_.y) fit_ = fit_ || view == fitted_;
     if (fit_ && size.x > kKeyW) {
         fit_ = false;
         double end = 0.0;
@@ -228,6 +244,8 @@ MidiEditorActions MidiEditorView::render() {
             const int rows = std::max(1, static_cast<int>((size.y - kRulerH) / row_height_));
             top_midi_ = std::clamp((lo + hi + rows) / 2, std::min(127, rows), 127);
         }
+        fitted_ = {pixels_per_sec_, scroll_sec_, static_cast<double>(top_midi_)};
+        fitted_size_ = size;
     }
     bottom_midi_ = std::max(0, top_midi_ - static_cast<int>((size.y - kRulerH) / row_height_) - 1);
 

@@ -72,7 +72,7 @@ void VideoExportPanel::dialog() {
     if (primaryButton("Choose a file...")) {
         ImGui::CloseCurrentPopup();
         const std::string ending = melovio::engine::videoCodecExtension(static_cast<VideoCodec>(codec_));
-        studio_.dialogs.save({{"Video", ending.substr(1u)}}, [this](const std::string& p) { begin(p); });
+        studio_.dialogs.save({{"Video", ending.substr(1u)}}, [this](const std::string& p) { begin(p); }, studio_.song_name);
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();

@@ -267,10 +267,22 @@ TimelineActions TimelineView::render() {
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float canvas_w = std::max(120.0f, avail.x - headerWidth() - 6.0f);
     const float total_h = std::max(160.0f, avail.y);
-    const float lanes_view_h = std::max(60.0f, total_h - rulerHeight() - 10.0f);
+    const float lanes_view_h = std::max(60.0f, total_h - rulerHeight() - 10.0f - kScrollBarH);
     const float total_tracks_h = static_cast<float>(project_.tracks.size()) * track_height_;
     const float max_scroll_y = std::max(0.0f, total_tracks_h - lanes_view_h);
     scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll_y);
+    // A track that was chosen or added elsewhere comes into view; several new ones begin at the top. What is clicked here is seen already.
+    if (project_.selected_track_id != seen_selected_ || project_.tracks.size() > seen_tracks_) {
+        for (std::size_t i = 0u; i < project_.tracks.size() && !ImGui::IsMouseDown(ImGuiMouseButton_Left); ++i) {
+            if (project_.tracks[i].id != project_.selected_track_id) continue;
+            const float top = static_cast<float>(i) * track_height_, low = top + track_height_ - lanes_view_h;
+            const float to = std::clamp(project_.tracks.size() > seen_tracks_ + 1u && seen_tracks_ > 0u ? top : std::clamp(scroll_y_, std::min(low, top), top), 0.0f, max_scroll_y);
+            sync_header_scroll_y_ = sync_header_scroll_y_ || to != scroll_y_;
+            scroll_y_ = to;
+        }
+    }
+    seen_selected_ = project_.selected_track_id;
+    seen_tracks_ = project_.tracks.size();
 
     // Left Track Header Column (fixed ruler spacer + scrollable track list synchronized with canvas)
     ImGui::BeginChild("##TrackHeadersOuter", ImVec2(headerWidth(), total_h), true,
@@ -280,7 +292,7 @@ TimelineActions TimelineView::render() {
     ImGui::SetCursorPosY(rulerHeight());
 
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 0.0f));
-    ImGui::BeginChild("##TrackHeadersList", ImVec2(0.0f, 0.0f), false,
+    ImGui::BeginChild("##TrackHeadersList", ImVec2(0.0f, -kScrollBarH), false,
                       ImGuiWindowFlags_AlwaysVerticalScrollbar);
     if (sync_header_scroll_y_) {
         ImGui::SetScrollY(scroll_y_);
@@ -412,7 +424,10 @@ TimelineActions TimelineView::render() {
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 size = ImGui::GetContentRegionAvail();
+    const ImVec2 size(ImGui::GetContentRegionAvail().x, std::max(40.0f, ImGui::GetContentRegionAvail().y - kScrollBarH));
+    double song_end = 0.0;
+    for (const auto& t : project_.tracks) for (const auto& c : t.clips) song_end = std::max(song_end, c.start_sec + c.duration_sec);
+    timeScrollBar("##scroll", pixels_per_sec_, scroll_sec_, song_end, origin.x, origin.x + size.x, origin.y + size.y);
     ImGui::InvisibleButton("##TimelineInteract", size,
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle | ImGuiButtonFlags_MouseButtonRight);
 
@@ -438,7 +453,6 @@ TimelineActions TimelineView::render() {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MELOVIO_SFX")) {
             actions.dropped_sfx_id = std::string(static_cast<const char*>(payload->Data));
             actions.dropped_sfx_sec = snap.round(xToSec(mouse.x));
-            status_msg_ = "Dropped SFX: " + actions.dropped_sfx_id;
         }
         ImGui::EndDragDropTarget();
     }
@@ -623,7 +637,7 @@ TimelineActions TimelineView::render() {
             dl->AddRect(p0, p1,
                         clip.selected ? skin32(255, 255, 255, 235) : toImU32(tr.color, 0.9f),
                         4.0f, 0, clip.selected ? 2.0f : 1.0f);
-            dl->AddText(ImVec2(p0.x + 6.0f, y0 + 2.0f), skin32(245, 248, 255, 255), clip.name.c_str());
+            dl->AddText(ImVec2(p0.x + 6.0f, y0 + 2.0f), skin32(245, 248, 255, 255), (playsNotes(tr) ? tr.name : clip.name).c_str());
 
             if (hovered && !in_ruler && mouse.x >= x0 && mouse.x <= x1 && mouse.y >= y0 && mouse.y <= y1) {
                 const bool near_edge = (mouse.x <= x0 + 8.0f) || (mouse.x >= x1 - 8.0f) ||

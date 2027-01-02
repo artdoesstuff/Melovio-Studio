@@ -219,7 +219,7 @@ void ThemePanel::exportTheme() {
         std::string error;
         if (melovio::theme::pack(*theme_, pathOf(path), error)) studio_.say("Wrote " + utf8(pathOf(path).filename()) + ". Others open it with File > Open or by dropping it on the window.");
         else studio_.complain("Could not write the theme: " + error);
-    });
+    }, theme_->name);
 }
 
 void ThemePanel::renderMenu() {
@@ -294,6 +294,10 @@ void ThemePanel::render() {
     ImGui::SetNextWindowSize(ImVec2(em * 58.0f, em * 38.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
     if (!ImGui::Begin("Theme editor", &open_, ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+    // The first Escape leaves the text, the next one closes the window.
+    const bool writing = std::exchange(was_writing_, ImGui::GetIO().WantTextInput);
+    if (!writing && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) open_ = false;
 
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(theme_ ? theme_->name.c_str() : "");

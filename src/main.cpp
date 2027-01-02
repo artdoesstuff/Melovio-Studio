@@ -45,6 +45,7 @@
 #include <SDL3/SDL_opengl.h>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
 
@@ -210,6 +211,8 @@ int main(int argc, char* argv[]) {
     melovio::app::TrackRenders renders(studio, vocal_worker, midi_worker);
 
     melovio::ui::TransportBar transport_bar(studio);
+    transport_bar.setMetronome(settings.flag("metronome", true), settings.number("metronome_gain", 0.7f));
+    dialogs.setFolder(settings.text("folder"));
     melovio::ui::AudioSettingsModal audio_modal(audio, engine);
     melovio::ui::ExportModal export_modal(studio, offline_exporter);
     melovio::ui::TimelineView timeline_view(studio);
@@ -238,11 +241,14 @@ int main(int argc, char* argv[]) {
     melovio::app::Recovery recovery(pref_dir.empty() ? std::filesystem::path{} : pref_dir / "recovery");
     const auto unsaved = [&] { return project.revision() != saved_revision || masl_view.hasUnsavedWork() || sound_views.hasUnsavedPart(); };
 
+    // Another song may have tracks with the same numbers, so the editors look at it anew.
+    const auto lookAnew = [&] { midi_view.setActiveTrack(0u); vocal_view.setActiveTrack(0u); };
     const auto startProject = [&](const std::function<void()>& tracks) {
         engine.stop();
         project = melovio::state::Project{};
         tracks();
         undo_stack.clear();
+        lookAnew();
         masl_view.syncFromProject();
         project.markEngineDirty();
         project_path.clear();
@@ -275,6 +281,7 @@ int main(int argc, char* argv[]) {
             return;
         }
         undo_stack.clear();
+        lookAnew();
         for (const auto& [id, asset] : project.assets) peak_worker.requestPeaks(asset);
         masl_view.syncFromProject();
         project.markEngineDirty();
@@ -291,6 +298,7 @@ int main(int argc, char* argv[]) {
         studio.say("Opened " + fileName(path) + (converted ? ". Saving makes a new file, so the old one stays as it is." : ""));
     };
 
+    static constexpr const char* kNewSong = "My song";
     const auto writeProject = [&](const std::string& path, bool autosave) {
         std::string err;
         if (!melovio::state::saveProjectMvp(project, path, &err)) {
@@ -313,13 +321,23 @@ int main(int argc, char* argv[]) {
             if (writeProject(path, false) && then) then();
         };
         if (!ask && !project_path.empty()) write(project_path);
-        else dialogs.save(files::project, write);
+        else dialogs.save(files::project, write, project_path.empty() ? std::string(kNewSong) : fileName(project_path));
     };
     const auto saveAll = [&](Then then) {
         const auto rest = [&, then] {
             if (project.revision() != saved_revision) saveProject(false, then);
             else if (then) then();
         };
+        // A new song asks for one name, and its new scripts get files beside it.
+        if (project_path.empty()) {
+            dialogs.save(files::project, [&, then](const std::string& path) {
+                if (!masl_view.saveNewBeside(path) || !writeProject(path, false)) return;
+                sound_views.savePartThen(then);
+            }, kNewSong);
+            return;
+        }
+        // New scripts get a file beside it here too. Only where that fails, each asks for a place.
+        (void)masl_view.saveNewBeside(project_path);
         masl_view.saveAllThen([&, rest] { sound_views.savePartThen(rest); });
     };
 
@@ -359,7 +377,7 @@ int main(int argc, char* argv[]) {
         dialogs.save(files::midi, [&](const std::string& p) {
             if (melovio::engine::exportProjectToMidiFile(project, p)) studio.say("Wrote " + fileName(p));
             else studio.complain("Could not write " + fileName(p));
-        });
+        }, studio.song_name);
     };
     const auto openScore = [&](const std::string& path) {
         score_view.openFile(path);
@@ -370,6 +388,7 @@ int main(int argc, char* argv[]) {
     melovio::ui::ThemePanel themes(studio, settings, pref_dir.empty() ? std::filesystem::path("themes") : pref_dir / "themes");
     melovio::ui::ShellWindows shell(settings, themes, discord);
     bool about = false;
+    Tab seen_tab = dockspace.tab();
 
     // A file dropped on the window, or given on the command line.
     const auto openAny = [&](const std::string& path) {
@@ -449,7 +468,7 @@ int main(int argc, char* argv[]) {
                     std::ofstream out(p, std::ios::binary);
                     if (out << text && out.flush()) report(p, std::move(notes));
                     else studio.complain("Could not write " + fileName(p));
-                });
+                }, studio.song_name);
                 break;
             case Command::ExportWauvio:
                 dialogs.save(files::project, [&](const std::string& p) {
@@ -460,7 +479,7 @@ int main(int argc, char* argv[]) {
                         if (!melovio::state::exportWauvioMvp(song, p, &notes, &err)) throw std::runtime_error(err);
                         return [&, p, notes] { report(p, notes); };
                     });
-                });
+                }, studio.song_name + " for Wauvio");
                 break;
             case Command::AudioSettings: audio_modal.open(); break;
             case Command::Undo:
@@ -514,6 +533,7 @@ int main(int argc, char* argv[]) {
                 default: break;
             }
         } else if (e.key == SDLK_SPACE) {
+            if (dockspace.tab() == Tab::Animate && masl_view.takesSpace()) return;      // the node graph opens its menu
             if (engine.telemetry().is_playing.load(std::memory_order_relaxed)) engine.pause();
             else engine.play();
         } else if (e.key == SDLK_F1) {
@@ -686,6 +706,18 @@ int main(int argc, char* argv[]) {
     std::string window_title;
     std::array<float, 4096> tap_buf{};
 
+    const auto isArrow = [](SDL_Keycode k) { return k == SDLK_LEFT || k == SDLK_RIGHT || k == SDLK_UP || k == SDLK_DOWN; };
+    // Keys that no text needs keep working while one is being written: Ctrl+S saves a script, and F1 shows the shortcuts.
+    // AltGr is Ctrl+Alt on Windows and writes letters. In a number, Space plays, too, and the number is taken as it is.
+    const auto leavesText = [](const SDL_KeyboardEvent& e) {
+        const ImGuiContext& g = *ImGui::GetCurrentContext();
+        const bool number = g.ActiveId != 0 && g.TempInputId == g.ActiveId;
+        const bool ctrl = (e.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0 && (e.mod & SDL_KMOD_ALT) == 0;
+        const bool editing = e.key == SDLK_A || e.key == SDLK_C || e.key == SDLK_X || e.key == SDLK_V || e.key == SDLK_Z || e.key == SDLK_Y || e.key == SDLK_D;
+        if (e.key != SDLK_F1 && !(number && e.key == SDLK_SPACE) && !(ctrl && e.key < SDLK_SCANCODE_MASK && e.key > SDLK_SPACE && !editing)) return false;
+        if (number) ImGui::ClearActiveID();
+        return true;
+    };
     while (running) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -699,7 +731,7 @@ int main(int argc, char* argv[]) {
                 melovio::app::setThemeScale(SDL_GetWindowDisplayScale(window), settings.number("scale", 1.0f));
             } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
                 openAny(event.drop.data);
-            } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && !io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+            } else if (event.type == SDL_EVENT_KEY_DOWN && (!event.key.repeat || isArrow(event.key.key)) && (!io.WantTextInput || leavesText(event.key)) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
                 onKey(event.key);
             }
         }
@@ -726,6 +758,7 @@ int main(int argc, char* argv[]) {
         if (!recovery.found() && !unsaved()) recovery.clear();
         if (now - settings_saved >= std::chrono::seconds(5)) { settings.save(); settings_saved = now; }
 
+        studio.song_name = project_path.empty() ? std::string(kNewSong) : std::filesystem::path(std::u8string(project_path.begin(), project_path.end())).stem().string();
         const std::string shown_name = project_path.empty() ? "Untitled" : fileName(project_path);
         if (const std::string title = "Melovio Studio — " + shown_name + (unsaved() ? "*" : ""); title != window_title) {
             SDL_SetWindowTitle(window, title.c_str());
@@ -757,6 +790,13 @@ int main(int argc, char* argv[]) {
         melovio::app::beginThemeFrame();
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        // Space plays and the arrows move clips and notes, so they don't also press the button that was clicked last or go to another one.
+        if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+            const ImGuiID mine = ImHashStr("Studio's keys");
+            ImGui::SetKeyOwner(ImGuiKey_Space, mine);
+            if (const Tab t = dockspace.tab(); t == Tab::Arrange || t == Tab::Notes || t == Tab::Voice)
+                for (const ImGuiKey k : {ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow}) ImGui::SetKeyOwner(k, mine);
+        }
         ImGui::NewFrame();
         melovio::app::drawThemeBackground(static_cast<float>(ImGui::GetTime()),
             std::max(engine.telemetry().master_peak_l.load(std::memory_order_relaxed), engine.telemetry().master_peak_r.load(std::memory_order_relaxed)));
@@ -801,7 +841,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
             case Tab::Voice: {
-                const auto a = vocal_view.render();
+                const auto a = vocal_view.render(!voice_creator.inFront());
                 if (a.request_load_voicebank) dialogs.open(files::voices, [&](const std::string& p) { vocal_view.assignExternalVoicebank(p); });
                 if (a.request_import_vocal_midi) dialogs.open(files::midi, importVocalMidi);
                 if (a.request_import_lyrics_file) dialogs.open(files::lyrics, [&](const std::string& p) { vocal_view.loadLyricsFromFile(p); });
@@ -838,15 +878,16 @@ int main(int argc, char* argv[]) {
                         }
                     });
                 }
-                if (a.request_save_masl_as) dialogs.save(masl_view.scriptFilters(), [&](const std::string& p) { masl_view.saveScriptToFile(p); });
+                if (a.request_save_masl_as) dialogs.save(masl_view.scriptFilters(), [&](const std::string& p) { masl_view.saveScriptToFile(p); }, masl_view.scriptName());
                 if (a.request_open_msvsm) dialogs.open(files::msvsm, [&](const std::string& p) { masl_view.openVisualGraphFromFile(p); });
-                if (a.request_save_msvsm_as) dialogs.save(files::msvsm, [&](const std::string& p) { masl_view.saveVisualGraphToFile(p); });
+                if (a.request_save_msvsm_as) dialogs.save(files::msvsm, [&](const std::string& p) { masl_view.saveVisualGraphToFile(p); }, "nodes");
                 if (a.request_export_mp4) masl_view.openVideoExport();
                 break;
             }
         }
 
         themes.render();
+        if (std::exchange(seen_tab, dockspace.tab()) != dockspace.tab()) shell.closeWelcome();
         shell.render();
         melovio::ui::renderManualWindow();
 
@@ -920,6 +961,12 @@ int main(int argc, char* argv[]) {
             ImGui::EndPopup();
         }
 
+        // A double click on a number means all of it, and not only the part after the point.
+        if (const auto& g = *ImGui::GetCurrentContext(); g.TempInputId != 0 && g.ActiveId == g.TempInputId && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+            if (auto* text = ImGui::GetInputTextState(g.TempInputId)) {
+                text->SelectAll();
+                text->SelectedAllMouseLock = true;
+            }
         ImGui::Render();
         int fb_w = 0, fb_h = 0;
         SDL_GetWindowSizeInPixels(window, &fb_w, &fb_h);
@@ -940,6 +987,9 @@ int main(int argc, char* argv[]) {
         settings.set("window_maximized", maximized);
         settings.set("layouts_of", std::string(MELOVIO_STUDIO_VERSION));
         settings.set("layouts", dockspace.layouts());
+        settings.set("metronome", transport_bar.metronome());
+        settings.set("metronome_gain", transport_bar.metronomeGain());
+        settings.set("folder", dialogs.folder());
         settings.save();
     }
     audio.close();

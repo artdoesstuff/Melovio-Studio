@@ -5,6 +5,7 @@
 
 #include "../engine/LyricTokenizer.hpp"
 #include "../state/ProjectCommands.hpp"
+#include "../state/SongEdit.hpp"
 #include "../voice/VoicebankTools.hpp"
 #include <wauvio/vocal/v2.hpp>
 #include <wauvio/vocal/v3.hpp>
@@ -12,6 +13,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -85,18 +87,23 @@ VocalEditorView::VocalEditorView(melovio::app::Studio& studio, melovio::engine::
     , vocal_worker_(vocal_worker) {}
 
 melovio::state::Track* VocalEditorView::resolveActiveVocalTrack() {
+    // The track that is chosen elsewhere is the one that is shown here.
+    if (const auto id = project_.selected_track_id; id != seen_selected_) {
+        seen_selected_ = id;
+        if (const auto* t = project_.findTrack(id); t && t->type == melovio::state::TrackType::VocalSynth && id != active_track_id_) setActiveTrack(id);
+    }
     if (auto* t = project_.findTrack(active_track_id_)) {
         if (t->type == melovio::state::TrackType::VocalSynth) return t;
     }
     if (auto* t = project_.findTrack(project_.selected_track_id)) {
         if (t->type == melovio::state::TrackType::VocalSynth) {
-            active_track_id_ = t->id;
+            setActiveTrack(t->id);
             return t;
         }
     }
     for (auto& t : project_.tracks) {
         if (t.type == melovio::state::TrackType::VocalSynth) {
-            active_track_id_ = t.id;
+            setActiveTrack(t.id);
             return &t;
         }
     }
@@ -160,7 +167,7 @@ void VocalEditorView::loadLyricsFromFile(const std::string& path) {
     open_bulk_lyric_modal_ = true;
 }
 
-VocalEditorActions VocalEditorView::render() {
+VocalEditorActions VocalEditorView::render(bool settings) {
     VocalEditorActions actions{};
     auto* tr = resolveActiveVocalTrack();
 
@@ -179,111 +186,98 @@ VocalEditorActions VocalEditorView::render() {
     }
 
     renderPianoRollPanel(*tr, actions);
-    renderExpressionLanesPanel(*tr);
-    renderInspectorPanel(*tr, actions);
+    if (settings) {
+        renderExpressionLanesPanel(*tr);
+        renderInspectorPanel(*tr, actions);
+    }
     return actions;
 }
 
 void VocalEditorView::renderBulkLyricModal(melovio::state::Track& track,
                                            VocalEditorActions& actions) {
     if (open_bulk_lyric_modal_) {
-        ImGui::OpenPopup("Assign Lyrics to Notes");
+        ImGui::OpenPopup("Lyrics");
         open_bulk_lyric_modal_ = false;
     }
 
-    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(540.0f, 410.0f), ImGuiCond_Appearing);
+    const float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(em * 36.0f, 0.0f), ImGuiCond_Always);
+    bool open = true;
+    if (!ImGui::BeginPopupModal("Lyrics", &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) return;
 
-    if (ImGui::BeginPopupModal("Assign Lyrics to Notes", nullptr, ImGuiWindowFlags_NoResize)) {
-        if (ImGui::Button("Load .txt / .lrc File...")) {
-            actions.request_import_lyrics_file = true;
-        }
-        if (!bulk_lyric_source_label_.empty()) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("Loaded: %s", bulk_lyric_source_label_.c_str());
-        }
+    ImGui::TextDisabled("Write or paste the words. A new line makes a short rest.");
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    // ImGui takes back what was typed when Escape is pressed; here it only closes the window.
+    const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+    const std::string typed = escape ? bulk_lyrics_buf_ : "";
+    ImGui::InputTextMultiline("##BulkLyricsEdit", bulk_lyrics_buf_, sizeof(bulk_lyrics_buf_), ImVec2(-1.0f, em * 11.0f));
+    if (escape) std::snprintf(bulk_lyrics_buf_, sizeof(bulk_lyrics_buf_), "%s", typed.c_str());
 
-        ImGui::Spacing();
-        ImGui::TextUnformatted("Split Mode:");
+    if (ImGui::Button("Open a text file...")) actions.request_import_lyrics_file = true;
+    hint("A .txt or .lrc file");
+    if (!bulk_lyric_source_label_.empty()) {
         ImGui::SameLine();
-        ImGui::RadioButton("Kana / Mora (さくら / sakura)", &bulk_split_mode_, 0);
-        ImGui::SameLine();
-        ImGui::RadioButton("Words (Spaces)", &bulk_split_mode_, 1);
-
-        ImGui::Checkbox("Start from selected note (otherwise from first note)", &bulk_from_selected_);
-
-        ImGui::Spacing();
-        ImGui::InputTextMultiline("##BulkLyricsEdit", bulk_lyrics_buf_, sizeof(bulk_lyrics_buf_),
-                                  ImVec2(-1.0f, 165.0f));
-
-        const auto mode = (bulk_split_mode_ == 0)
-            ? melovio::engine::LyricSplitMode::KanaMora
-            : melovio::engine::LyricSplitMode::Words;
-        const auto tokens = melovio::engine::tokenizeLyrics(bulk_lyrics_buf_, mode);
-
-        ImGui::Spacing();
-        ImGui::TextColored(skin4(0.45f, 0.86f, 0.78f, 1.0f),
-                           "Parsed %zu tokens  |  Track has %zu notes",
-                           tokens.size(), track.vocal.notes.size());
-
-        // Compact token preview bar
-        std::string preview;
-        const std::size_t show_n = std::min<std::size_t>(tokens.size(), 18u);
-        for (std::size_t i = 0u; i < show_n; ++i) {
-            if (i > 0u) preview += "  ";
-            preview += "[" + tokens[i] + "]";
-        }
-        if (tokens.size() > show_n) preview += " ...";
-        ImGui::TextWrapped("%s", preview.empty() ? "(Enter or load lyrics above)" : preview.c_str());
-
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
-
-        const bool can_apply = !tokens.empty() && !track.vocal.notes.empty();
-        ImGui::BeginDisabled(!can_apply);
-        ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.20f, 0.56f, 0.44f, 1.0f));
-        if (ImGui::Button("Apply Lyrics", ImVec2(128.0f, 0.0f))) {
-            auto before = track.vocal;
-            auto after = track.vocal;
-
-            // Sort note indices chronologically so lyrics flow left-to-right
-            std::vector<std::size_t> order(after.notes.size());
-            std::iota(order.begin(), order.end(), 0u);
-            std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-                return after.notes[a].start_sec < after.notes[b].start_sec;
-            });
-
-            std::size_t start_idx = 0u;
-            if (bulk_from_selected_ && hand_.count() != 0u) {
-                for (std::size_t k = 0u; k < order.size(); ++k) {
-                    if (after.notes[order[k]].id == hand_.main()) {
-                        start_idx = k;
-                        break;
-                    }
-                }
-            }
-
-            std::size_t tok_i = 0u;
-            for (std::size_t k = start_idx; k < order.size() && tok_i < tokens.size(); ++k, ++tok_i) {
-                after.notes[order[k]].lyric = tokens[tok_i];
-            }
-
-            undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
-                project_, track.id, std::move(before), std::move(after), "Assign Bulk Lyrics"));
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::PopStyleColor();
-        ImGui::EndDisabled();
-
-        ImGui::SameLine();
-        if (ImGui::Button("Close", ImVec2(90.0f, 0.0f))) {
-            ImGui::CloseCurrentPopup();
-        }
-
-        ImGui::EndPopup();
+        ImGui::TextDisabled("%s", bulk_lyric_source_label_.c_str());
     }
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("One note for each");
+    ImGui::SameLine();
+    ImGui::RadioButton("syllable (さ・く・ら, sa ku ra)", &bulk_split_mode_, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton("word", &bulk_split_mode_, 1);
+
+    // ---- The words, line by line ----
+    const auto mode = bulk_split_mode_ == 0 ? melovio::engine::LyricSplitMode::KanaMora : melovio::engine::LyricSplitMode::Words;
+    std::vector<melovio::state::SungLine> lines;
+    std::size_t count = 0u;
+    std::string preview;
+    std::istringstream in(bulk_lyrics_buf_);
+    for (std::string line; std::getline(in, line);) {
+        auto words = melovio::engine::tokenizeLyrics(line, mode);
+        if (words.empty()) continue;
+        for (const auto& w : words) if (count++ < 24u) preview += (preview.empty() ? "" : " \xC2\xB7 ") + w;
+        lines.push_back(std::move(words));
+    }
+
+    std::vector<std::size_t> order(track.vocal.notes.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return track.vocal.notes[a].start_sec < track.vocal.notes[b].start_sec; });
+    std::size_t first = 0u;
+    if (hand_.count() != 0u) {
+        ImGui::Checkbox("Begin at the chosen note", &bulk_from_selected_);
+        for (std::size_t k = 0u; bulk_from_selected_ && k < order.size(); ++k) if (track.vocal.notes[order[k]].id == hand_.main()) { first = k; break; }
+    }
+    const std::size_t room = order.size() - first;
+    const std::size_t left = count > room ? count - room : 0u;
+    if (left > 0u && room > 0u) ImGui::Checkbox("Add notes for the words that have none", &bulk_add_notes_);
+    const bool add = left > 0u && (bulk_add_notes_ || room == 0u);
+
+    ImGui::PushTextWrapPos(0.0f);
+    if (count > 0u) {
+        ImGui::TextDisabled("%s%s", preview.c_str(), count > 24u ? " ..." : "");
+        const std::string n = std::to_string(count) + (mode == melovio::engine::LyricSplitMode::Words ? (count == 1u ? " word" : " words") : (count == 1u ? " syllable" : " syllables"));
+        if (left == 0u) ImGui::TextColored(kGood, "%s for %zu notes%s", n.c_str(), room, room > count ? ". The notes behind them keep their words." : "");
+        else if (add) ImGui::TextColored(kGood, "%s: %zu new notes, all on one pitch. Drag them up and down to make the melody.", n.c_str(), left);
+        else ImGui::TextColored(kWarn, "%s, but only %zu notes. The last %zu are left out.", n.c_str(), room, left);
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+
+    ImGui::BeginDisabled(count == 0u);
+    if (primaryButton("Sing these words")) {
+        auto after = track.vocal;
+        melovio::state::putLyrics(project_, after.notes, lines, first, add);
+        undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(project_, track.id, track.vocal, std::move(after), "Write Lyrics"));
+        lyric_edit_note_id_ = 0u;
+        fit_ = fit_ || add;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || escape) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
@@ -309,7 +303,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         for (const auto& t : project_.tracks) {
             if (t.type != melovio::state::TrackType::VocalSynth) continue;
             const bool sel = (t.id == track.id);
-            if (ImGui::Selectable((t.name + "##" + std::to_string(t.id)).c_str(), sel)) active_track_id_ = t.id;   // two tracks can have the same name
+            if (ImGui::Selectable((t.name + "##" + std::to_string(t.id)).c_str(), sel)) project_.selected_track_id = t.id;   // two tracks can have the same name
         }
         ImGui::EndCombo();
     }
@@ -336,7 +330,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         open_bulk_lyric_modal_ = true;
     }
     ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Assign an entire lyric file (.txt/.lrc) or pasted text across notes as Kana/Mora or Words");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Write or paste the words of the song. Words without a note get one.");
 
     flow("Import .mid...");
     if (ImGui::Button("Import .mid...")) {
@@ -379,6 +373,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     }
 
     flow("Demo");
+    ImGui::BeginDisabled(!track.vocal.notes.empty());
     if (ImGui::Button("Demo")) {
         auto before = track.vocal;
         auto after = track.vocal;
@@ -397,19 +392,22 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         }
         undo_stack_.pushAndExecute(std::make_unique<melovio::state::ModifyVocalTrackCommand>(
             project_, track.id, std::move(before), std::move(after), "Add Vocal Demo Phrase"));
+        fit_ = true;
     }
+    ImGui::EndDisabled();
+    hint("A short phrase to try things with, for a track that is still empty");
 
-    flow("Re-Synth V3 | 1000 notes", 10.0f);
+    flow("Sing again 1000 notes", 10.0f);
     const bool busy = vocal_worker_.isTrackRendering(track.id);
     if (busy) {
-        ImGui::TextColored(skin4(0.95f, 0.76f, 0.28f, 1.0f), "Synthesizing...");
+        ImGui::TextColored(skin4(0.95f, 0.76f, 0.28f, 1.0f), "Getting ready to sing...");
     } else {
-        if (ImGui::Button("Re-Synth")) {
+        if (ImGui::Button("Sing again")) {
             vocal_worker_.requestTrackRender(track.id, track.vocal, bpm, sr);
         }
+        hint("Makes the sound of the whole track again. After a change this happens by itself.");
         ImGui::SameLine();
-        ImGui::TextColored(skin4(0.35f, 0.85f, 0.62f, 1.0f), "V%d | %zu notes",
-                           std::clamp(track.vocal.vocal_generation, 1, 4), track.vocal.notes.size());
+        ImGui::TextColored(skin4(0.35f, 0.85f, 0.62f, 1.0f), track.vocal.notes.size() == 1u ? "%zu note" : "%zu notes", track.vocal.notes.size());
     }
 
     renderBulkLyricModal(track, actions);
@@ -463,7 +461,11 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 size = ImGui::GetContentRegionAvail();
+    const ImVec2 size(ImGui::GetContentRegionAvail().x, std::max(40.0f, ImGui::GetContentRegionAvail().y - kScrollBarH));
+    constexpr float kKeyW = 58.0f;
+    double song_end = 0.0;
+    for (const auto& n : track.vocal.notes) song_end = std::max(song_end, n.start_sec + n.duration_sec);
+    timeScrollBar("##scroll", pixels_per_sec_, scroll_sec_, song_end, origin.x + kKeyW, origin.x + size.x, origin.y + size.y);
     ImGui::InvisibleButton("##PRInteract", size,
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
                            ImGuiButtonFlags_MouseButtonMiddle);
@@ -471,11 +473,13 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     const bool hovered = ImGui::IsItemHovered();
     const ImGuiIO& io = ImGui::GetIO();
     const ImVec2 mouse = io.MousePos;
-    constexpr float kKeyW = 58.0f;
     constexpr float kRulerH = 26.0f;
 
     // Show all notes: the whole time, and their middle pitch in the middle.
     const int rows = std::max(1, static_cast<int>((size.y - kRulerH) / row_height_));
+    // What shows everything still does when the window gets another size.
+    const std::array<double, 3> view{pixels_per_sec_, scroll_sec_, static_cast<double>(top_midi_)};
+    if (size.x != fitted_size_.x || size.y != fitted_size_.y) fit_ = fit_ || view == fitted_;
     if (fit_ && size.x > kKeyW) {
         fit_ = false;
         double end = 0.0;
@@ -485,6 +489,8 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             showRange(pixels_per_sec_, scroll_sec_, static_cast<double>(size.x - kKeyW), 0.0, std::max(end, grid.beat * grid.beats * 2.0), kMinZoom, kMaxZoom);
             top_midi_ = std::clamp((lo + hi + rows) / 2, std::min(kHighest, kLowest + rows), kHighest);
         }
+        fitted_ = {pixels_per_sec_, scroll_sec_, static_cast<double>(top_midi_)};
+        fitted_size_ = size;
     }
 
     if (tel.is_playing.load(std::memory_order_relaxed) && project_.follow_playhead) {
@@ -741,7 +747,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
 
     if (track.vocal.notes.empty())
         emptyState(ImVec2(origin.x + kKeyW, origin.y + kRulerH), ImVec2(origin.x + size.x, origin.y + size.y), "Nothing to sing yet",
-                   "Click to add notes, then write the words with \"Lyrics...\". \"Demo\" shows how a finished line looks.");
+                   "Click to add notes, or begin with the words under \"Lyrics...\". \"Demo\" shows how a finished line looks.");
 
     dl->PopClipRect(); // end grid notes & pitch curve clip rect
 
@@ -870,7 +876,7 @@ void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
             project_, track.id, std::move(before), std::move(after), "Clear Expression Lane"));
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("Left-drag to draw continuous curve (-1.0 .. +1.0)");
+    ImGui::TextDisabled("Draw the curve with the left mouse button");
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     ImGui::BeginChild("##ExprCanvas", avail, true,

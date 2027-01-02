@@ -395,4 +395,32 @@ void setTempo(Project& p, double bpm) {
     p.markDirty();
 }
 
+void putLyrics(Project& project, std::vector<VocalNoteData>& notes, const std::vector<SungLine>& lines, std::size_t first, bool add) {
+    std::stable_sort(notes.begin(), notes.end(), [](const auto& a, const auto& b) { return a.start_sec < b.start_sec; });
+    const double beat = 60.0 / std::max(1.0, project.bpm) * 4.0 / std::max(1, project.time_sig_den), bar = beat * std::max(1, project.time_sig_num);
+    const auto upTo = [](double sec, double step) { return std::ceil(sec / step - 1e-6) * step; };
+    double at = 0.0;
+    for (const auto& n : notes) at = std::max(at, n.start_sec + n.duration_sec);
+    at = upTo(at, beat);
+    const int pitch = notes.empty() ? 69 : notes.back().midi_note;
+    std::size_t next = std::min(first, notes.size());
+    const std::size_t had = notes.size();
+    for (const auto& line : lines) {
+        for (std::size_t w = 0u; w < line.size(); ++w) {
+            if (next < had) { notes[next++].lyric = line[w]; continue; }
+            if (!add) return;
+            if (w == 0u) at = upTo(at, bar);
+            VocalNoteData n;
+            n.id = project.allocateId();
+            n.start_sec = at;
+            n.duration_sec = beat;
+            n.midi_note = pitch;
+            n.lyric = line[w];
+            notes.push_back(std::move(n));
+            at += beat;
+        }
+        if (next >= had) at += beat * 0.5;       // a breath
+    }
+}
+
 } // namespace melovio::state

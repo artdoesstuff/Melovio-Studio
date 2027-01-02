@@ -106,9 +106,14 @@ public:
     void restore(const melovio::app::Recovery::Work& work);
     /// Saves everything, asking for names one after the other. `then` runs only once all is saved.
     void saveAllThen(std::function<void()> then);
+    /// Gives each new script and a new node graph a file of its own, beside the animation or, if that is new too, in a folder
+    /// beside the project. Nothing that exists is overwritten. False = something could not be written.
+    bool saveNewBeside(const std::string& project_path);
+    std::string scriptName() const { return tabs_.empty() ? std::string() : tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))].title; }
     /// The endings that fit the tab in front.
     melovio::app::FileFilters scriptFilters() const;
 
+    bool takesSpace() const noexcept { return nodes_shown_ && node_graph_.takesSpace(); }
     bool canUndo() const noexcept { return history_.canUndo(); }
     bool canRedo() const noexcept { return history_.canRedo(); }
     void undoRedo(bool redo);

@@ -17,6 +17,8 @@ about: All keys, also as a list to search with F1.
 | `Ctrl+,` | Preferences |
 | `Ctrl+Shift+F12` | Back to Studio's own look, if a theme can't be read |
 
+All but undo and redo work while you write in a script or a field, too. So `Ctrl+S` saves the script that you are writing.
+
 ## Playing
 | Keys | |
 | --- | --- |

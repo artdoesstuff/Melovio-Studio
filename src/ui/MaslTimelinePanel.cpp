@@ -55,15 +55,15 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
             ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.38f, 0.30f, 0.68f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.46f, 0.37f, 0.78f, 1.0f));
         }
-        if (ImGui::SmallButton(lbl)) timeline_mode_ = mode;
+        if (ImGui::Button(lbl)) timeline_mode_ = mode;
         if (active) ImGui::PopStyleColor(2);
     };
-    modeBtn("Dope Sheet", 0);
+    modeBtn("Shots and keys", 0);
     ImGui::SameLine(0.0f, 4.0f);
     modeBtn("Curves", 1);
 
-    ImGui::SameLine(0.0f, 10.0f);
-    if (ImGui::SmallButton("+ Shot")) {
+    flow("+ Shot", 10.0f);
+    if (ImGui::Button("+ Shot")) {
         const auto cur_shots = melovio::state::parseMaslShots(entry.text);
         const std::string sname = "shot_" + std::to_string(cur_shots.size() + 1u);
         if (melovio::state::appendMaslShot(entry.text, sname, 2.0f)) {
@@ -71,38 +71,39 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
             compileCurrentScript();
         }
     }
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("+ Keyframes")) ImGui::OpenPopup("##Keyframes");
+    flow("+ Keyframes", 4.0f);
+    if (ImGui::Button("+ Keyframes")) ImGui::OpenPopup("##Keyframes");
     hint("Animates a value of what is chosen on the stage, from this moment on.");
     if (ImGui::BeginPopup("##Keyframes")) { renderKeyframeMenu(); ImGui::EndPopup(); }
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("Fit to song")) fitToSong();
+    flow("Fit to song", 4.0f);
+    if (ImGui::Button("Fit to song")) fitToSong();
     hint("The last shot lasts until the song ends.");
 
-    ImGui::SameLine(0.0f, 12.0f);
-    ImGui::Checkbox("Snap Beat", &timeline_snap_beat_);
+    flow("Snap to beats", 12.0f + ImGui::GetFrameHeight());
+    ImGui::Checkbox("Snap to beats", &timeline_snap_beat_);
     ImGui::SameLine(0.0f, 6.0f);
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%.0f BPM", bpm);
 
     if (timeline_mode_ == 0) {
-        ImGui::SameLine(0.0f, 12.0f);
+        flow("Follow", 12.0f + ImGui::GetFrameHeight());
         ImGui::Checkbox("Follow", &timeline_follow_);
         hint("Keep the playhead in view while the song plays.");
-        ImGui::SameLine(0.0f, 8.0f);
-        if (ImGui::SmallButton("Fit")) { timeline_zoom_ = 1.0f; timeline_scroll_ = 0.0f; }
+        flow("Show all", 8.0f);
+        if (ImGui::Button("Show all")) { timeline_zoom_ = 1.0f; timeline_scroll_ = 0.0f; }
         hint("Show everything. Ctrl and the mouse wheel zoom, Shift and the wheel scroll.");
     }
 
-    ImGui::SameLine(0.0f, 14.0f);
+    flow("Export video...", 14.0f);
     if (export_.busy()) {
         const std::string text = export_.progressText();
-        ImGui::ProgressBar(export_.progress(), ImVec2(ImGui::GetFontSize() * 13.0f, ImGui::GetTextLineHeight() + 2.0f), text.c_str());
+        ImGui::ProgressBar(export_.progress(), ImVec2(ImGui::GetFontSize() * 13.0f, 0.0f), text.c_str());
         ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::SmallButton("Cancel")) export_.cancel();
+        if (ImGui::Button("Cancel")) export_.cancel();
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.122f, 0.431f, 0.416f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.157f, 0.537f, 0.518f, 1.0f));
-        if (ImGui::SmallButton("Export video...")) actions.request_export_mp4 = true;
+        if (ImGui::Button("Export video...")) actions.request_export_mp4 = true;
         ImGui::PopStyleColor(2);
     }
     ImGui::Separator();
@@ -339,8 +340,11 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
             if (sx1 - sx0 > 24.0f) {
                 char slbl[96];
                 std::snprintf(slbl, sizeof(slbl), "%s  %.1f s", sh.name.c_str(), sh.duration_sec);
-                dl->PushClipRect(ImVec2(sx0, shot_y0), ImVec2(sx1 - 4.0f, shot_y1), true);
-                dl->AddText(ImVec2(std::max(sx0, tl_p0.x) + 6.0f, shot_y0 + line * 0.6f), skin32(236, 239, 245, 240), slbl);
+                const float seen_to = i + 1u < shots.size() && shots[i + 1u].start_sec > sh.start_sec ? std::min(sx1, timeToX(shots[i + 1u].start_sec)) : sx1;
+                dl->PushClipRect(ImVec2(sx0, shot_y0), ImVec2(seen_to - 4.0f, shot_y1), true);
+                // The change from the last shot is drawn over the beginning of this one.
+                const float seen_from = i > 0u && shots[i - 1u].transition_sec > 0.0f ? timeToX(shots[i - 1u].start_sec + shots[i - 1u].duration_sec) : sx0;
+                dl->AddText(ImVec2(std::max({sx0, seen_from, tl_p0.x}) + 6.0f, shot_y0 + line * 0.6f), skin32(236, 239, 245, 240), slbl);
                 dl->PopClipRect();
             }
             if (on_shots && mouse.x >= sx0 && mouse.x <= sx1 + 1.0f) over_shot = static_cast<int>(i);
@@ -348,6 +352,19 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
                 drag_shot_trim_idx_ = static_cast<int>(i);
                 timeline_drag_start_source_ = entry.text;
             }
+        }
+        // Where one shot changes into the next, both are there.
+        for (std::size_t i = 0u; i + 1u < shots.size(); ++i) {
+            const auto& sh = shots[i];
+            if (sh.transition_sec <= 0.0f) continue;
+            const float end = sh.start_sec + sh.duration_sec;
+            const ImVec2 a(timeToX(end - sh.transition_sec), shot_y0 + 2.0f), b(timeToX(end), shot_y1 - 2.0f);
+            const ImU32 col = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentKeyframe);
+            dl->AddRectFilled(a, b, skin32(242, 184, 75, 56), 3.0f);
+            dl->AddLine(a, b, col, 1.5f);
+            dl->AddLine(ImVec2(a.x, b.y), ImVec2(b.x, a.y), col, 1.5f);
+            if (on_shots && mouse.x >= a.x && mouse.x <= b.x && drag_shot_body_ < 0 && drag_shot_trim_idx_ < 0)
+                ImGui::SetTooltip("%s into %s, %.2f s\nRight-click a shot to change it", sh.transition.c_str(), shots[i + 1u].name.c_str(), sh.transition_sec);
         }
         if (clicked && over_shot >= 0 && drag_shot_trim_idx_ < 0) {
             drag_shot_body_ = over_shot;
@@ -581,6 +598,14 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
                 ImGui::TextDisabled("%s", shots[i].name.c_str());
                 if (ImGui::MenuItem("Move left", nullptr, false, i > 0u)) done(melovio::state::swapMaslShots(entry.text, i, i - 1u));
                 if (ImGui::MenuItem("Move right", nullptr, false, i + 1u < shots.size())) done(melovio::state::swapMaslShots(entry.text, i, i + 1u));
+                if (ImGui::BeginMenu("Change into the next shot", i + 1u < shots.size())) {
+                    static constexpr std::pair<const char*, const char*> kKinds[] = {{"Cut", ""}, {"Crossfade", "crossfade"}, {"Through a color", "dip"}, {"Wipe", "wipe"}, {"Slide", "slide"}};
+                    for (const auto& [label, kind] : kKinds) {
+                        const bool now = shots[i].transition == kind || (std::string_view(kind) == "dip" && shots[i].transition == "dip_to_black");
+                        if (ImGui::MenuItem(label, nullptr, now) && !now) done(melovio::state::setMaslShotTransition(entry.text, i, kind, std::min(0.5f, shots[i].duration_sec * 0.5f)));
+                    }
+                    ImGui::EndMenu();
+                }
                 if (ImGui::MenuItem("Duplicate")) done(melovio::state::duplicateMaslShot(entry.text, i));
                 if (ImGui::MenuItem("Delete", nullptr, false, shots.size() > 1u)) done(melovio::state::deleteMaslShot(entry.text, i));
                 if (ImGui::MenuItem("Export this shot...")) actions.request_export_mp4 = true;

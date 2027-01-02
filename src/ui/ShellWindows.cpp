@@ -132,6 +132,8 @@ void ShellWindows::renderWelcome() {
     const float em = ImGui::GetFontSize();
     bool open = true;
     if (beginCentered("Welcome", &open, ImVec2(em * 52.0f, em * 33.0f))) {
+        // Work that begins somewhere else needs no welcome any more.
+        if (!ImGui::IsWindowAppearing() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) open = false;
         ImVec2 logo;
         if (const ImTextureID tex = melovio::app::themeLogo(logo); tex != ImTextureID{}) {
             const float k = std::min({em * 20.0f / logo.x, em * 5.0f / logo.y, 1.0f});

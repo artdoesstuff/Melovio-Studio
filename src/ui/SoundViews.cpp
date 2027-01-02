@@ -384,7 +384,7 @@ void SoundViews::renderDesigner() {
             out << text;
             if (!out.flush()) studio_.complain("Can't write " + f);
             else studio_.say("Saved " + fileName(f));
-        });
+        }, chosen_id_);
     }
     ImGui::Separator();
 

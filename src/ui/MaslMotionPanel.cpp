@@ -354,7 +354,7 @@ void MaslStudioView::fitToSong() {
     if (end <= 0.0) { studio_.complain("The song is still empty, so it has no length"); return; }
     const std::uint32_t shots = compiled_ok_ ? masl_get_shot_count(masl_engine_) : 0u;
     auto& entry = entryTab();
-    if (shots == 0u || shots != state::parseMaslShots(entry.text).size()) { studio_.complain("The shots of this script have lengths or transitions that only the script can change"); return; }
+    if (shots == 0u || shots != state::parseMaslShots(entry.text).size()) { studio_.complain("The shots of this script come from another file, so only the script can change them"); return; }
     const auto song = static_cast<float>(end + project_.masl.time_offset_sec);
     if (!state::fitToSong(entry.text, song, masl_get_shot_start_sec(masl_engine_, shots - 1u))) { studio_.complain("The song ends before the last shot begins"); return; }
     scriptChanged();

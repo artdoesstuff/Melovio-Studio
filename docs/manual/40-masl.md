@@ -88,7 +88,7 @@ shot "three" at 16b (2bars) transition wipe(0.5s, angle: 25, feather: 0.04, ease
 }
 ```
 
-The transition goes between the length and the `{`. It is the way into that shot:
+The transition goes between the length and the `{`. It is the way from that shot into the next one, so the last shot needs none. The next shot begins that much earlier. With `pad: true` the shot gets longer instead, and the next one begins where it would without a transition.
 
 | Transition | What it does |
 | --- | --- |

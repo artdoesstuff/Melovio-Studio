@@ -31,7 +31,7 @@ These need FFmpeg. Install it so that the command `ffmpeg` works in a terminal, 
 ## The stage is black
 - Look at the message above the script. If there is an error, **Go to the error** jumps to it.
 - The playing position may be after the end of the animation. Press `Home`.
-- A `.msvsm` or `.mssl` file draws nothing by itself. Use it in a `.masl`, or turn on **Preview .mssl**.
+- A `.msvsm` or `.mssl` file draws nothing by itself. Use it in a `.masl`, or open it and turn on **Show this shader**.
 - A 3D scene is dark without a light. Add one, or a sky.
 
 ## The Animate tab is slow

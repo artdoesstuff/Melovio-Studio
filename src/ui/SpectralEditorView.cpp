@@ -58,11 +58,31 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     const auto asset = clipOnShow(project_, &clip_id);
     if (!asset) {
         const ImVec2 at = ImGui::GetCursorScreenPos(), room = ImGui::GetContentRegionAvail();
-        emptyState(at, ImVec2(at.x + room.x, at.y + room.y), "No clip selected", "Select a clip on the Arrange tab to see and edit its audio here.");
+        emptyState(at, ImVec2(at.x + room.x, at.y + room.y), "No audio yet", "Add a recording or write some notes, and their sound can be seen and edited here.");
         ImGui::End();
         return;
     }
 
+    // The clip can be chosen here too, without a way back to the Arrange tab.
+    const auto label = [this](const melovio::state::Track& t, const melovio::state::Clip& c) {
+        const double bar = 60.0 / std::max(1.0, project_.bpm) * 4.0 / std::max(1, project_.time_sig_den) * std::max(1, project_.time_sig_num);
+        const std::string where = ", bar " + std::to_string(static_cast<int>(c.start_sec / bar + 1e-6) + 1);
+        return t.name + (t.type == melovio::state::TrackType::Audio && c.name != t.name ? ": " + c.name : "") + where;
+    };
+    std::uint64_t on_track = 0u;
+    const auto* shown = project_.findClip(clip_id, &on_track);
+    const auto* shown_track = project_.findTrack(on_track);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18.0f);
+    if (ImGui::BeginCombo("Clip", shown && shown_track ? label(*shown_track, *shown).c_str() : "", ImGuiComboFlags_HeightLarge)) {
+        std::uint64_t chosen = 0u;
+        for (const auto& t : project_.tracks)
+            for (const auto& c : t.clips) {
+                if (!project_.findAsset(c.asset_id)) continue;
+                if (ImGui::Selectable((label(t, c) + "##" + std::to_string(c.id)).c_str(), c.id == clip_id)) chosen = c.id;
+            }
+        if (chosen != 0u) project_.selectSingleClip(chosen);
+        ImGui::EndCombo();
+    }
     const std::size_t n = asset->numFrames();
     const double sr = static_cast<double>(std::max<std::uint32_t>(1u, asset->sample_rate));
     const double nyquist = sr * 0.5;
@@ -177,7 +197,10 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     ImDrawList* spec_dl = ImGui::GetWindowDrawList();
     const ImVec2 sp0 = ImGui::GetCursorScreenPos();
     const ImVec2 ssz = ImGui::GetContentRegionAvail();
-    last_spec_canvas_w_ = std::max(64.0f, ssz.x);
+    // What shows the whole clip still does when the window gets another size.
+    const float wide = std::max(64.0f, ssz.x);
+    if (wide != last_spec_canvas_w_ && samples_per_pixel_ >= 0.99 * static_cast<double>(n) / static_cast<double>(last_spec_canvas_w_)) need_initial_fit_ = true;
+    last_spec_canvas_w_ = wide;
     const double fit_spp = std::max(0.05, static_cast<double>(n) / static_cast<double>(last_spec_canvas_w_));
     max_spp = fit_spp;
     if (need_initial_fit_) {
@@ -502,8 +525,8 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     }
 
     char info[128];
-    std::snprintf(info, sizeof(info), "%s | %zu samples | Sel: %zu..%zu | %.2f smp/px",
-                  asset->display_name.c_str(), n, sel_start_, sel_end_, samples_per_pixel_);
+    const double rate = std::max(1.0, static_cast<double>(asset->sample_rate));
+    std::snprintf(info, sizeof(info), "%.2f s, chosen: %.2f s to %.2f s", static_cast<double>(n) / rate, static_cast<double>(sel_start_) / rate, static_cast<double>(sel_end_) / rate);
     dl->AddText(ImVec2(p0.x + 8.0f, p0.y + 6.0f), skin32(210, 222, 238, 220), info);
 
     dl->PopClipRect();

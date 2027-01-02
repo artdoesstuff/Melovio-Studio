@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 
 namespace melovio::state {
 
@@ -104,11 +105,47 @@ bool parseFloatExact(std::string_view sv, float& out) {
     return true;
 }
 
-bool parseTimeLiteral(std::string_view sv, float& out) {
-    std::string s = trimCopy(sv);
-    if (s.empty()) return false;
-    if (s.back() == 's' || s.back() == 'S') s.pop_back();
-    return parseFloatExact(s, out);
+struct TimeValue { float sec = 0.0f, unit_sec = 1.0f; std::string unit = "s"; };
+
+/// "2", "2.5s", "4b", "1.5beats", "4bars", as MASL reads them: a bar has four beats.
+std::optional<TimeValue> readTime(std::string_view sv, float bpm) {
+    const std::string s = trimCopy(sv);
+    char* end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    if (end == s.c_str() || !std::isfinite(v)) return std::nullopt;
+    const std::string unit = trimCopy(std::string_view(end));
+    TimeValue out;
+    if (unit == "b" || unit == "beat" || unit == "beats") { out.unit_sec = 60.0f / bpm; out.unit = "b"; }
+    else if (unit == "bar" || unit == "bars") { out.unit_sec = 240.0f / bpm; out.unit = "bars"; }
+    else if (!unit.empty() && unit != "s" && unit != "S") return std::nullopt;
+    out.sec = v * out.unit_sec;
+    return out;
+}
+
+void skipBlank(const std::string& src, std::size_t& i) {
+    while (i < src.size() && (isSpace(src[i]) || skipComment(src, i))) if (i < src.size() && isSpace(src[i])) ++i;
+}
+
+/// The tempo that the script gives for its beats and bars.
+float scriptBpm(const std::string& src) {
+    for (std::size_t i = 0u; i < src.size();) {
+        if (skipComment(src, i)) continue;
+        if (src[i] == '"') { i = skipString(src, i); continue; }
+        if (!isIdentStart(src[i])) { ++i; continue; }
+        const std::size_t from = i;
+        while (i < src.size() && isIdentChar(src[i])) ++i;
+        if (std::string_view(src).substr(from, i - from) == "shot") break;
+        if (std::string_view(src).substr(from, i - from) != "bpm") continue;
+        skipBlank(src, i);
+        if (const float v = std::strtof(src.c_str() + i, nullptr); v > 0.0f) return v;
+    }
+    return 120.0f;
+}
+
+std::string_view wordAt(const std::string& src, std::size_t i) {
+    std::size_t e = i;
+    if (e < src.size() && isIdentStart(src[e])) while (e < src.size() && isIdentChar(src[e])) ++e;
+    return std::string_view(src).substr(i, e - i);
 }
 
 std::string unescapeQuoted(std::string_view sv) {
@@ -388,7 +425,7 @@ float evalMaslKeyframeTrack(const MaslKeyframeTrack& track, float local_time) no
 std::vector<MaslShotBlock> parseMaslShots(const std::string& source) {
     std::vector<MaslShotBlock> out;
     int depth = 0;
-    float running_t = 0.0f;
+    float running_t = 0.0f, bpm = 120.0f;
     std::size_t i = 0u;
     while (i < source.size()) {
         if (skipComment(source, i)) continue;
@@ -401,14 +438,35 @@ std::vector<MaslShotBlock> parseMaslShots(const std::string& source) {
         if (depth == 0 && isIdentStart(source[i])) {
             const std::size_t kw_start = i;
             while (i < source.size() && isIdentChar(source[i])) ++i;
-            if (std::string_view(source.data() + kw_start, i - kw_start) == "shot") {
+            const std::string_view keyword(source.data() + kw_start, i - kw_start);
+            if (keyword == "bpm") {
                 std::size_t j = i;
-                while (j < source.size() && isSpace(source[j])) ++j;
+                skipBlank(source, j);
+                if (const float v = j < source.size() ? std::strtof(source.c_str() + j, nullptr) : 0.0f; v > 0.0f) bpm = v;
+                continue;
+            }
+            if (keyword == "shot") {
+                MaslShotBlock blk{};
+                std::size_t j = i;
+                skipBlank(source, j);
                 if (j >= source.size() || source[j] != '"') continue;
                 const std::size_t str_end = skipString(source, j);
-                std::string sname = unescapeQuoted(std::string_view(source.data() + j, str_end - j));
+                blk.name = unescapeQuoted(std::string_view(source.data() + j, str_end - j));
                 j = str_end;
-                while (j < source.size() && isSpace(source[j])) ++j;
+                skipBlank(source, j);
+                float at_sec = 0.0f;
+                if (wordAt(source, j) == "at") {
+                    j += 2u;
+                    skipBlank(source, j);
+                    blk.at_start = j;
+                    while (j < source.size() && !isSpace(source[j]) && source[j] != '(' && source[j] != '/') ++j;
+                    blk.at_end = j;
+                    const auto at = readTime(std::string_view(source).substr(blk.at_start, blk.at_end - blk.at_start), bpm);
+                    if (!at) continue;
+                    at_sec = at->sec;
+                    blk.anchored = true;
+                    skipBlank(source, j);
+                }
                 if (j >= source.size() || source[j] != '(') continue;
                 const std::size_t rp = findMatchingDelim(source, j, '(', ')');
                 if (rp == std::string::npos) continue;
@@ -417,25 +475,54 @@ std::vector<MaslShotBlock> parseMaslShots(const std::string& source) {
                 std::size_t de = rp;
                 while (ds < de && isSpace(source[ds])) ++ds;
                 while (de > ds && isSpace(source[de - 1u])) --de;
-                float dur = 0.0f;
-                if (!parseTimeLiteral(std::string_view(source.data() + ds, de - ds), dur)) continue;
+                const auto length = readTime(std::string_view(source).substr(ds, de - ds), bpm);
+                if (!length) continue;
 
                 std::size_t k = rp + 1u;
-                while (k < source.size() && isSpace(source[k])) ++k;
+                skipBlank(source, k);
+                blk.trans_start = blk.trans_end = rp + 1u;
+                if (wordAt(source, k) == "transition") {
+                    blk.trans_start = k;
+                    k += std::string_view("transition").size();
+                    skipBlank(source, k);
+                    blk.transition = std::string(wordAt(source, k));
+                    k += blk.transition.size();
+                    skipBlank(source, k);
+                    const std::size_t close = findMatchingDelim(source, k, '(', ')');
+                    if (close == std::string::npos) continue;
+                    const std::string_view options = std::string_view(source).substr(k + 1u, close - k - 1u);
+                    const auto lasts = readTime(options.substr(0u, options.find(',')), bpm);
+                    if (!lasts) continue;
+                    blk.transition_sec = std::max(0.0f, lasts->sec);
+                    for (std::size_t p = options.find("pad"); p != std::string_view::npos; p = options.find("pad", p + 3u)) {
+                        std::size_t v = p + 3u;
+                        while (v < options.size() && (isSpace(options[v]) || options[v] == ':')) ++v;
+                        if (options.substr(v, 4u) == "true") blk.pad_sec = blk.transition_sec;
+                    }
+                    blk.trans_end = k = close + 1u;
+                    skipBlank(source, k);
+                }
                 if (k >= source.size() || source[k] != '{') continue;
                 const std::size_t rb = findMatchingDelim(source, k, '{', '}');
                 if (rb == std::string::npos) continue;
 
-                MaslShotBlock blk{};
-                blk.name = std::move(sname);
-                blk.start_sec = running_t;
-                blk.duration_sec = dur;
+                // The same sums as MASL's own: a transition lets the next shot begin before this one ends.
+                blk.duration_sec = length->sec + blk.pad_sec;
+                blk.transition_sec = std::min(blk.transition_sec, std::max(0.0f, blk.duration_sec) * 0.9f);
+                blk.start_sec = blk.anchored ? at_sec : running_t;
+                if (!blk.anchored && !out.empty() && out.back().transition_sec > 0.0f) {
+                    auto& before = out.back();
+                    before.transition_sec = std::min(before.transition_sec, std::max(0.0f, blk.duration_sec) * 0.9f);
+                    blk.start_sec = std::max(before.start_sec, before.start_sec + before.duration_sec - before.transition_sec);
+                }
+                blk.unit_sec = length->unit_sec;
+                blk.unit = length->unit;
                 blk.start_line = countLinesUpTo(source, kw_start);
                 blk.block_start = lineStartOffset(source, kw_start);
                 blk.block_end = rb + 1u;
                 blk.dur_start = ds;
                 blk.dur_end = de;
-                running_t += std::max(0.0f, dur);
+                running_t = blk.start_sec + std::max(0.0f, blk.duration_sec);
                 out.push_back(std::move(blk));
                 i = rb + 1u;
                 continue;
@@ -450,9 +537,30 @@ std::vector<MaslShotBlock> parseMaslShots(const std::string& source) {
 bool patchMaslShotDuration(std::string& source, std::size_t shot_index, float new_duration_sec) {
     const auto shots = parseMaslShots(source);
     if (shot_index >= shots.size()) return false;
-    const float clamped = std::clamp(new_duration_sec, 0.25f, 3600.0f);
-    const std::string rep = formatMaslNumber(clamped) + "s";
+    const auto& shot = shots[shot_index];
+    const float clamped = std::clamp(new_duration_sec - shot.pad_sec, 0.25f, 3600.0f);
+    const std::string rep = formatMaslNumber(clamped / shot.unit_sec) + shot.unit;    // beats stay beats
     return applyMaslPatches(source, {{shots[shot_index].dur_start, shots[shot_index].dur_end, rep}});
+}
+
+bool setMaslShotTransition(std::string& source, std::size_t shot_index, const std::string& kind, float length_sec) {
+    const auto shots = parseMaslShots(source);
+    if (shot_index >= shots.size()) return false;
+    const auto& s = shots[shot_index];
+    std::string words = source.substr(s.trans_start, s.trans_end - s.trans_start);
+    if (kind.empty()) {
+        if (words.empty()) return false;
+        std::size_t from = s.trans_start;
+        while (from > 0u && (source[from - 1u] == ' ' || source[from - 1u] == '\t')) --from;
+        source.erase(from, s.trans_end - from);
+        return true;
+    }
+    if (!words.empty()) {
+        words.replace(words.find(s.transition, std::string_view("transition").size()), s.transition.size(), kind);
+        return applyMaslPatches(source, {{s.trans_start, s.trans_end, words}});
+    }
+    source.insert(s.trans_start, " transition " + kind + "(" + formatMaslNumber(std::clamp(length_sec, 0.05f, 60.0f)) + "s)");
+    return true;
 }
 
 bool swapMaslShots(std::string& source, std::size_t index_a, std::size_t index_b) {
@@ -461,8 +569,14 @@ bool swapMaslShots(std::string& source, std::size_t index_a, std::size_t index_b
     if (index_a > index_b) std::swap(index_a, index_b);
     const auto& a = shots[index_a];
     const auto& b = shots[index_b];
-    const std::string sa = source.substr(a.block_start, a.block_end - a.block_start);
-    const std::string sb = source.substr(b.block_start, b.block_end - b.block_start);
+    std::string sa = source.substr(a.block_start, a.block_end - a.block_start);
+    std::string sb = source.substr(b.block_start, b.block_end - b.block_start);
+    // A fixed time belongs to the place, or the one that moves would stay where it is.
+    if (a.anchored && b.anchored) {
+        const std::string ta = source.substr(a.at_start, a.at_end - a.at_start), tb = source.substr(b.at_start, b.at_end - b.at_start);
+        sa.replace(a.at_start - a.block_start, ta.size(), tb);
+        sb.replace(b.at_start - b.block_start, tb.size(), ta);
+    }
     return applyMaslPatches(source, {
         {b.block_start, b.block_end, sa},
         {a.block_start, a.block_end, sb},
@@ -509,6 +623,7 @@ bool deleteMaslShot(std::string& source, std::size_t shot_index) {
 std::vector<MaslKeyframeTrack> parseMaslKeyframeTracks(const std::string& source) {
     std::vector<MaslKeyframeTrack> out;
     const auto shots = parseMaslShots(source);
+    const float bpm = scriptBpm(source);
     std::size_t i = 0u;
     while (i < source.size()) {
         if (skipComment(source, i)) continue;
@@ -536,11 +651,8 @@ std::vector<MaslKeyframeTrack> parseMaslKeyframeTracks(const std::string& source
                 if (item.empty()) return;
                 const std::size_t colon = item.find(':');
                 if (colon == std::string::npos) { ok = false; return; }
-                float t_val = 0.0f;
-                if (!parseTimeLiteral(std::string_view(item).substr(0u, colon), t_val)) {
-                    ok = false;
-                    return;
-                }
+                const auto at = readTime(std::string_view(item).substr(0u, colon), bpm);
+                if (!at) { ok = false; return; }
                 std::string rhs = trimCopy(std::string_view(item).substr(colon + 1u));
                 std::string ease_name = "linear";
                 // Look for trailing `ease <ident>`
@@ -558,7 +670,7 @@ std::vector<MaslKeyframeTrack> parseMaslKeyframeTracks(const std::string& source
                     ok = false;
                     return;
                 }
-                stops.push_back({t_val, v_val, std::move(ease_name)});
+                stops.push_back({at->sec, v_val, std::move(ease_name), at->unit_sec, at->unit});
             };
 
             for (std::size_t j = p + 1u; j < rp; ++j) {
@@ -604,7 +716,7 @@ std::string formatMaslKeyframesCall(std::vector<MaslKeyframeStop> stops) {
     std::string out = "keyframes(";
     for (std::size_t i = 0u; i < stops.size(); ++i) {
         if (i > 0u) out += ", ";
-        out += formatCompact4(std::max(0.0f, stops[i].time_sec)) + "s: " + formatMaslNumber(stops[i].value);
+        out += formatCompact4(std::max(0.0f, stops[i].time_sec) / stops[i].unit_sec) + stops[i].unit + ": " + formatMaslNumber(stops[i].value);
         if (i > 0u && !stops[i].ease.empty() && stops[i].ease != "linear") {
             out += " ease " + stops[i].ease;
         }

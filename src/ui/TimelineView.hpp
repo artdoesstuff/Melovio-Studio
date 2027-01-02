@@ -53,6 +53,8 @@ private:
 
     double pixels_per_sec_ = 120.0;
     double scroll_sec_ = 0.0;
+    std::uint64_t seen_selected_ = 0;
+    std::size_t seen_tracks_ = 0;
     float scroll_y_ = 0.0f;
     bool sync_header_scroll_y_ = false;
     float track_height_ = 74.0f;

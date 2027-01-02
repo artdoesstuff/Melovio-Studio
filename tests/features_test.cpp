@@ -754,6 +754,61 @@ shot "intro" (2.0s) {
     return 0;
 }
 
+/// The timeline has to agree with MASL about when each shot begins, whatever its first line looks like.
+int maslShotsOfEveryKind() {
+    using namespace melovio::state;
+    std::string script = R"MASL(canvas 1280x720 @ 60fps
+bpm 128
+shot "one" (4bars) transition crossfade(1b, ease: cubic_out) { background(#101010) }
+shot "two" /* a { in a comment */ (4bars)
+    transition wipe(0.5s, angle: 25, feather: 0.04, pad: true)
+{ let y = keyframes(0b: 0, 4b: 100 ease quad_out) circle(200, y, 40, fill: #FFFFFF) }
+shot "three" (3s) { background(#202020) }
+shot "four" at 20s (8beats) transition dip_to_black(1s) { background(#303030) }
+shot "five" (2.5) { background(#404040) }
+)MASL";
+    const auto agrees = [](const std::string& text, std::size_t count) {
+        masl_engine_t* e = masl_create(2u * 1024u * 1024u);
+        bool same = masl_compile(e, text.data(), text.size()) != 0;
+        const auto shots = parseMaslShots(text);
+        same = same && shots.size() == count && masl_get_shot_count(e) == count;
+        for (std::uint32_t i = 0u; same && i < count; ++i)
+            same = std::fabs(masl_get_shot_start_sec(e, i) - shots[i].start_sec) < 2e-3f && std::fabs(masl_get_shot_duration_sec(e, i) - shots[i].duration_sec) < 2e-3f;
+        masl_destroy(e);
+        return same;
+    };
+    CHECK(agrees(script, 5u));
+    auto shots = parseMaslShots(script);
+    CHECK(shots[0].transition == "crossfade" && shots[1].transition == "wipe" && shots[3].anchored && shots[4].transition.empty());
+
+    // Beats and bars stay what they are, and a padded transition is not counted twice.
+    CHECK(patchMaslShotDuration(script, 0u, 240.0f / 128.0f * 2.0f));
+    CHECK(script.find("\"one\" (2bars) transition") != std::string::npos);
+    const float padded = shots[1].duration_sec;
+    CHECK(patchMaslShotDuration(script, 1u, padded));
+    CHECK(std::fabs(parseMaslShots(script)[1].duration_sec - padded) < 2e-3f);
+    auto keys = parseMaslKeyframeTracks(script);
+    CHECK(keys.size() == 1u && std::fabs(keys[0].stops[1].time_sec - 4.0f * 60.0f / 128.0f) < 1e-3f);
+    keys[0].stops[1].value = 50.0f;
+    CHECK(patchMaslKeyframeTrack(script, keys[0], keys[0].stops));
+    CHECK(script.find("keyframes(0b: 0, 4b: 50 ease quad_out)") != std::string::npos);
+    CHECK(agrees(script, 5u));
+
+    // Another kind keeps the options, a cut takes the words away.
+    CHECK(setMaslShotTransition(script, 1u, "slide"));
+    CHECK(script.find("transition slide(0.5s, angle: 25, feather: 0.04, pad: true)") != std::string::npos && agrees(script, 5u));
+    CHECK(setMaslShotTransition(script, 1u, "") && parseMaslShots(script)[1].transition.empty() && agrees(script, 5u));
+    CHECK(!setMaslShotTransition(script, 1u, ""));
+    CHECK(setMaslShotTransition(script, 2u, "crossfade", 0.5f) && agrees(script, 5u));
+    CHECK(swapMaslShots(script, 0u, 1u) && parseMaslShots(script)[0].name == "two" && agrees(script, 5u));
+
+    // What is half typed is left out and does no harm.
+    for (const char* half : {"shot", "shot \"a\"", "shot \"a\" at", "shot \"a\" at 3", "shot \"a\" (", "shot \"a\" (2s) transition", "shot \"a\" (2s) transition wipe",
+                             "shot \"a\" (2s) transition wipe(", "shot \"a\" (2s) transition wipe(1s) ", "bpm", "bpm 0 shot \"a\" (1b) {", "shot \"a\" /*"})
+        CHECK(parseMaslShots(half).empty() && parseMaslKeyframeTracks(half).empty());
+    return 0;
+}
+
 int maslTimelineKeyframesAndVideoExport() {
     using namespace melovio::state;
     using namespace melovio::engine;
@@ -976,6 +1031,7 @@ int main() {
     RUN(declarationsAndColors);
     RUN(bezierEasing);
     RUN(maslSourcePatcherAndPresets);
+    RUN(maslShotsOfEveryKind);
     RUN(maslTimelineKeyframesAndVideoExport);
     std::error_code ec;
     fs::remove_all(kDir, ec);

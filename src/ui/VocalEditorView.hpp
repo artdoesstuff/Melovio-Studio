@@ -3,6 +3,9 @@
 #include "RollTools.hpp"
 #include "../engine/VocalRenderWorker.hpp"
 
+#include <imgui.h>
+
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -18,7 +21,8 @@ class VocalEditorView {
 public:
     VocalEditorView(melovio::app::Studio& studio, melovio::engine::VocalRenderWorker& vocal_worker);
 
-    VocalEditorActions render();
+    /// Without `settings`, the settings of the track and its lanes stay away, and leave their room to what is in front.
+    VocalEditorActions render(bool settings = true);
 
     /// Assigns an external .wvb, .mvc, or .wvc voicebank path to the currently active VocalSynth track.
     void assignExternalVoicebank(const std::string& path);
@@ -68,10 +72,12 @@ private:
     melovio::engine::EngineBridge& engine_;
     melovio::engine::VocalRenderWorker& vocal_worker_;
 
-    std::uint64_t active_track_id_ = 0;
+    std::uint64_t active_track_id_ = 0, seen_selected_ = 0;
     NoteHand<melovio::state::VocalNoteData> hand_;
     LoopStrip loop_;
     bool fit_ = false;
+    std::array<double, 3> fitted_{};          // zoom, time and pitch after the last fit
+    ImVec2 fitted_size_{};
     int key_down_ = -1;
 
     enum class Tool { SelectDraw = 0, PitchPencil, PitchEraser };
@@ -94,6 +100,7 @@ private:
     char bulk_lyrics_buf_[16384] = {};
     int bulk_split_mode_ = 0; // 0=Kana/Mora, 1=Words
     bool bulk_from_selected_ = false;
+    bool bulk_add_notes_ = true;
     bool open_bulk_lyric_modal_ = false;
     std::string bulk_lyric_source_label_;
 

@@ -87,6 +87,7 @@ struct Studio {
         }, [](const std::string&) {});      // the track says what is wrong with its sound
     }
     bool hear_notes = true;
+    std::string song_name = "My song";          ///< what a new file is called at first
 
     const std::string& previewing() const noexcept { return previewing_; }
 

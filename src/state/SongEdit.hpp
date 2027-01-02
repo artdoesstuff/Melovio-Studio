@@ -117,4 +117,12 @@ void coverNewNotes(Track& track, const std::vector<Note>& before, const std::vec
 /// Changes the tempo and keeps everything at its bar and beat: notes and the places of clips move along. Recordings keep their speed.
 void setTempo(Project& project, double bpm);
 
+// ---- Words ----
+
+using SungLine = std::vector<std::string>;
+
+/// Puts the words on the notes in the order of time, from the `first` one on. With `add`, words that have no note left get
+/// one each, a beat long and at the pitch of the last note; each line then begins at a new bar.
+void putLyrics(Project& project, std::vector<VocalNoteData>& notes, const std::vector<SungLine>& lines, std::size_t first, bool add);
+
 } // namespace melovio::state

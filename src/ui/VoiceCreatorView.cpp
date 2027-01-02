@@ -128,7 +128,8 @@ void VoiceCreatorView::applyToTrack() {
 
 void VoiceCreatorView::render() {
     namespace files = melovio::app::files;
-    if (!ImGui::Begin("Voice Creator###Melovio Voice Creator (.mvc)")) {
+    in_front_ = ImGui::Begin("Voice Creator###Melovio Voice Creator (.mvc)");
+    if (!in_front_) {
         ImGui::End();
         return;
     }
@@ -165,9 +166,9 @@ void VoiceCreatorView::render() {
     if (ImGui::Button("Open...")) studio_.dialogs.open({{"Voices", "mvc;wvc"}}, [this](const std::string& p) { loadFromFile(p); });
     hint("Opens a .mvc, or turns a .wvc of Wauvio into one.");
     ImGui::SameLine();
-    if (ImGui::Button("Save .mvc...")) studio_.dialogs.save(files::mvc, [this](const std::string& p) { saveMvcToFile(p); });
+    if (ImGui::Button("Save .mvc...")) studio_.dialogs.save(files::mvc, [this](const std::string& p) { saveMvcToFile(p); }, voice_.display_name);
     ImGui::SameLine();
-    if (ImGui::Button("Export .wvc...")) studio_.dialogs.save(files::wvc, [this](const std::string& p) { exportWvcToFile(p); });
+    if (ImGui::Button("Export .wvc...")) studio_.dialogs.save(files::wvc, [this](const std::string& p) { exportWvcToFile(p); }, voice_.display_name);
     hint("For use in Wauvio.");
     ImGui::SameLine();
     if (primaryButton("Use on the vocal track")) applyToTrack();
@@ -200,14 +201,14 @@ void VoiceCreatorView::render() {
     ImGui::SameLine(0.0f, 12.0f);
     if (voice_.base_voice_id.empty() && voice_.embedded_base_wvc.empty()) {
         ImGui::TextColored(skin4(0.48f, 0.85f, 0.65f, 1.0f),
-                           "Mode: Scratch-Built Clean .mvc (%zu style overrides)",
+                           "Made from nothing, %zu styles changed",
                            voice_.style_overrides.size());
     } else if (!voice_.embedded_base_wvc.empty()) {
         ImGui::TextColored(skin4(0.55f, 0.78f, 0.96f, 1.0f),
-                           "Mode: Converted from .wvc (%zu style overrides)",
+                           "Made from a .wvc voice, %zu styles changed",
                            voice_.style_overrides.size());
     } else {
-        ImGui::TextDisabled("Mode: Derived from '%s' (governed by VOICEBANK_EULA.md)",
+        ImGui::TextDisabled("Based on %s (see VOICEBANK_EULA.md)",
                             voice_.base_voice_id.c_str());
     }
 
@@ -293,7 +294,7 @@ void VoiceCreatorView::render() {
             if (!voice_.style_overrides.empty()) {
                 if (ImGui::SmallButton("Clear All Style Overrides")) {
                     voice_.style_overrides.clear();
-                    status_msg_ = "Cleared all style overrides";
+                    status_msg_ = "All styles are as they were";
                 }
             }
             auto styleSlider = [&](const char* label, const char* key, float lo, float hi, float def_val) {

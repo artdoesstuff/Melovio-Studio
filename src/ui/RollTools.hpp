@@ -72,6 +72,31 @@ inline void showRange(double& per_sec, double& scroll_sec, double width_px, doub
     scroll_sec = std::max(0.0, from - 0.02 * length);
 }
 
+inline constexpr float kScrollBarH = 12.0f;
+
+/// The bar below a timeline or a piano roll: a drag goes to another time, and so does a click beside the grip.
+inline void timeScrollBar(const char* id, double per_sec, double& scroll_sec, double song_end_sec, float x0, float x1, float y) {
+    const double seen = static_cast<double>(x1 - x0) / per_sec, all = std::max(song_end_sec * 1.1, scroll_sec + seen);
+    if (x1 - x0 < 40.0f) return;
+    const ImVec2 back = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos({x0, y});
+    ImGui::InvisibleButton(id, {x1 - x0, kScrollBarH});
+    const float w = x1 - x0, grip = std::clamp(static_cast<float>(seen / all) * w, 24.0f, w);
+    const double over = std::max(0.0, all - seen);
+    float at = over > 0.0 ? static_cast<float>(scroll_sec / over) * (w - grip) : 0.0f;
+    if (ImGui::IsItemActivated()) {
+        const float m = ImGui::GetIO().MousePos.x - x0;
+        if (m < at || m > at + grip) scroll_sec = std::clamp(static_cast<double>((m - grip * 0.5f) / std::max(1.0f, w - grip)), 0.0, 1.0) * over;
+    } else if (ImGui::IsItemActive() && w > grip) {
+        scroll_sec = std::clamp(scroll_sec + static_cast<double>(ImGui::GetIO().MouseDelta.x / (w - grip)) * over, 0.0, over);
+    }
+    at = over > 0.0 ? static_cast<float>(scroll_sec / over) * (w - grip) : 0.0f;
+    auto* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled({x0, y + 2.0f}, {x1, y + kScrollBarH}, skin32(19, 21, 27, 255), 4.0f);
+    dl->AddRectFilled({x0 + at, y + 3.0f}, {x0 + at + grip, y + kScrollBarH - 1.0f}, ImGui::GetColorU32(ImGui::IsItemActive() ? ImGuiCol_ScrollbarGrabActive : ImGui::IsItemHovered() ? ImGuiCol_ScrollbarGrabHovered : ImGuiCol_ScrollbarGrab), 4.0f);
+    ImGui::SetCursorScreenPos(back);
+}
+
 // ---------------------------------------------------------------- The loop
 
 /// The strip along the top of a ruler: a drag there sets the part that loops, a double-click goes back to the whole song.

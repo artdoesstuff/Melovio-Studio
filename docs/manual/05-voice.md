@@ -5,10 +5,12 @@ about: Lyrics, expression, personas, Retune, doubles, and making voices.
 ## Notes and words
 The grid works like the [piano roll](04-notes.md): click to add a note, drag to move it, drag its right edge to change its length, right-click to delete it. Selecting several notes, copying, pasting and the arrow keys work the same way, too. With **Hear notes** on, Yune sings each note that you touch. Double-click a note to write its word.
 
-**Lyrics...** fills in many notes at once. Paste the text or load a `.txt` or `.lrc` file, and choose how it is split:
+**Lyrics...** fills in many notes at once. Write or paste the text, or open a `.txt` or `.lrc` file, and choose what each note gets:
 
-- **Kana / Mora** puts one syllable on each note: `さくら` or `sakura` fills three notes.
-- **Words (Spaces)** puts one word on each note.
+- **syllable** puts one on each note: `さくら` or `sakura` fills three notes.
+- **word** puts one word on each note.
+
+You can begin with the words. Words that find no note get new ones, all on one pitch, and a new line makes a short rest. Then drag the notes up and down to make the melody.
 
 **From MIDI** copies the notes of a MIDI track, and **Import .mid...** reads a melody from a file.
 

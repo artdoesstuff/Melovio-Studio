@@ -128,7 +128,7 @@ void SoundViews::savePartThen(std::function<void()> then) {
     if (!part_changed_) { if (then) then(); return; }
     if (!part_path_.empty()) { if (savePart(part_path_) && then) then(); return; }
     studio_.say("Choose a name for the sound scene part");
-    studio_.dialogs.save(melovio::app::files::scene, [this, then = std::move(then)](const std::string& f) { if (savePart(f) && then) then(); });
+    studio_.dialogs.save(melovio::app::files::scene, [this, then = std::move(then)](const std::string& f) { if (savePart(f) && then) then(); }, part_->id);
 }
 
 bool SoundViews::renderPartElement(scenes::Element& e, std::size_t index) {
@@ -237,7 +237,7 @@ void SoundViews::renderPartMaker() {
     flow("Open...");
     openButton();
     flow("Save");
-    const auto saveAs = [this] { studio_.dialogs.save(melovio::app::files::scene, [this](const std::string& f) { (void)savePart(f); }); };
+    const auto saveAs = [this] { studio_.dialogs.save(melovio::app::files::scene, [this](const std::string& f) { (void)savePart(f); }, part_ ? part_->id : std::string()); };
     ImGui::BeginDisabled(!part_error_.empty());
     if (ImGui::Button("Save")) { if (part_path_.empty()) saveAs(); else (void)savePart(part_path_); }
     flow("Save as...");

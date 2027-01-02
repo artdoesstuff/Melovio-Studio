@@ -46,7 +46,7 @@ Yune sings Japanese. Words can be kana (`さくら`) or romaji (`sakura`). Press
 1. Go to the **Animate** tab. A script is already open, and the stage shows its picture.
 2. Open **Files & Presets** and click a preset, such as **Pulse Circle**. It is added to the picture.
 3. Click the circle on the stage and drag it. The script changes along with it.
-4. Press Space. With **Sync Audio** on, the picture follows the song.
+4. Press Space. With **Follow the song** on, the picture follows the song.
 5. Press **Export video...** in the Timeline window to make a video with the sound in it.
 
 ## Finding things

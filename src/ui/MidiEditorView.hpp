@@ -4,6 +4,9 @@
 #include "../engine/InstrumentFactory.hpp"
 #include "../engine/MidiRenderWorker.hpp"
 
+#include <imgui.h>
+
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -53,10 +56,12 @@ private:
     std::string sf2_listed_;
     std::vector<melovio::engine::SoundFontPreset> sf2_presets_;
 
-    std::uint64_t active_track_id_ = 0;
+    std::uint64_t active_track_id_ = 0, seen_selected_ = 0;
     NoteHand<melovio::state::MidiNoteData> hand_;
     LoopStrip loop_;
     bool fit_ = false;
+    std::array<double, 3> fitted_{};          // zoom, time and pitch after the last fit
+    ImVec2 fitted_size_{};
     int key_down_ = -1;
     int snap_ = 2;
     double pixels_per_sec_ = 180.0;

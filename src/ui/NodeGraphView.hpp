@@ -45,6 +45,8 @@ public:
     /// The graph makes a 3D object, so the 3D view shows it instead of the stage.
     bool is3D() const noexcept { return doc_.graph_kind == "sdf3d"; }
     const std::string& graphName() const noexcept { return doc_.name; }
+    /// The mouse is over the graph, where Space opens the menu of nodes.
+    bool takesSpace() const noexcept { return takes_space_; }
     const std::string& filePath() const noexcept { return file_path_; }
     const std::string& lastError() const noexcept { return last_error_; }
     bool isDirty() const noexcept { return dirty_; }
@@ -72,6 +74,7 @@ private:
     state::VisualGraphDoc doc_;
     std::string file_path_;
     bool dirty_ = false;
+    bool takes_space_ = false;
     bool preview_in_viewport_ = false;
     std::uint32_t selected_node_id_ = 0u;
     std::set<std::uint32_t> selected_;      ///< all that are chosen, selected_node_id_ too

@@ -159,7 +159,12 @@ ComposeConfig ComposerView::config() const {
 void ComposerView::compose() {
     try {
         song_ = std::make_shared<const ComposedSong>(Composer(config()).compose());
-        summary_ = song_->summary();
+        // One line for each section, with its chords.
+        summary_.clear();
+        for (const auto& s : song_->sections) {
+            summary_ += (summary_.empty() ? "" : "\n") + (s.spec.name.empty() || s.spec.name == "Draft" ? std::string("Song") : s.spec.name) + ", " + std::to_string(s.spec.bars) + (s.spec.bars == 1 ? " bar:  " : " bars:  ");
+            for (std::size_t c = 0u; c < s.chords.size(); ++c) summary_ += (c ? "  " : "") + s.chords[c].name();
+        }
     } catch (const std::exception& e) {
         song_.reset();
         summary_.clear();

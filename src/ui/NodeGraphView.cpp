@@ -612,7 +612,8 @@ NodeGraphActions NodeGraphView::renderCanvas() {
         }
     }
 
-    if (canvas_hovered && ImGui::IsWindowFocused() && !io.WantTextInput) {
+    takes_space_ = canvas_hovered && ImGui::IsWindowFocused();
+    if (takes_space_ && !io.WantTextInput) {
         const bool ctrl = io.KeyCtrl && !io.KeyShift && !io.KeyAlt;
         if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) removeSelected();
         else if (ctrl && ImGui::IsKeyPressed(ImGuiKey_C, false)) copySelected();

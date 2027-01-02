@@ -25,7 +25,7 @@ void ExportModal::render() {
     const bool running = exporter_.isRunning();
     ImGui::BeginDisabled(running);
     if (ImGui::Button("Choose a file..."))
-        studio_.dialogs.save(melovio::app::files::mixdown, [this](const std::string& p) { path_ = p; });
+        studio_.dialogs.save(melovio::app::files::mixdown, [this](const std::string& p) { path_ = p; }, studio_.song_name);
     ImGui::SameLine();
     if (path_.empty()) ImGui::TextDisabled("WAV, FLAC, MP3 or OGG");
     else ImGui::TextWrapped("%s", path_.c_str());

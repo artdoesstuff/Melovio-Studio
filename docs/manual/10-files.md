@@ -13,7 +13,7 @@ Work that has no file yet is kept aside just as often. If Studio or the computer
 
 Projects of older versions open, too, and so do the `.mvp` files of Wauvio. Studio never writes over such a file: saving asks for a new name. **File > Export for Wauvio** writes one that Wauvio can read, and lists what does not fit into it.
 
-The scripts and the node graph of the Animate tab are files of their own, and the project opens them again. To give a project to somebody else, send those along with the `.mvp`, in the same folders.
+The scripts and the node graph of the Animate tab are files of their own, and the project opens them again. Saving the project saves them too. New ones get a file beside the main script, or in a folder next to the project that is named after it. To give a project to somebody else, send those along with the `.mvp`, in the same folders.
 
 ## Music
 | File | What it is | Read | Write |

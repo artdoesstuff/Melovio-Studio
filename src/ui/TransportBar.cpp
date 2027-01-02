@@ -119,6 +119,11 @@ void TransportBar::toggleMetronome() {
     engine_.setMetronomeEnabled(metronome_enabled_);
 }
 
+void TransportBar::setMetronome(bool on, float gain) {
+    engine_.setMetronomeEnabled(metronome_enabled_ = on);
+    engine_.setMetronomeGain(metronome_gain_ = std::clamp(gain, 0.0f, 1.2f));
+}
+
 bool TransportBar::render() {
     bool open_audio_settings = false;
     constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings;

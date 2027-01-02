@@ -159,7 +159,7 @@ void ScoreView::toolbar() {
             std::error_code ec;
             studio_.project.score_dir = fs::absolute(f, ec).parent_path().string();
             studio_.say("Saved " + fileName(f));
-        });
+        }, path_.empty() ? studio_.song_name : fileName(path_));
     }
     flow("Write from project");
     if (ImGui::Button("Write from project")) {

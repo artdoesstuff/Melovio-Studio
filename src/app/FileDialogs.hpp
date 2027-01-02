@@ -23,8 +23,12 @@ public:
     void open(FileFilters filters, std::function<void(const std::string&)> then);
     void openMany(FileFilters filters, std::function<void(const std::vector<std::string>&)> then);
 
-    /// Adds `.extension` when the chosen name has none of the listed endings.
-    void save(FileFilters filters, std::function<void(const std::string&)> then, std::function<void()> cancelled = {});
+    /// Adds `.extension` when the chosen name has none of the listed endings. `name` is what the dialog suggests.
+    void save(FileFilters filters, std::function<void(const std::string&)> then, std::string name = {}, std::function<void()> cancelled = {});
+
+    /// Where the dialogs begin: the folder that was used last.
+    const std::string& folder() const noexcept { return folder_; }
+    void setFolder(std::string folder) { folder_ = std::move(folder); }
 
     void poll();
 
@@ -41,10 +45,12 @@ private:
         std::function<void()> cancelled;
     };
     Request* prepare(FileFilters filters) const;
+    void remember(const std::string& file);
     static void SDLCALL onAnswer(void* userdata, const char* const* files, int filter);
 
     SDL_Window* window_;
     std::shared_ptr<Answers> answers_;
+    std::string folder_;
 };
 
 /// The file kinds of Studio.

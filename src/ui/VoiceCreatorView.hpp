@@ -18,6 +18,7 @@ public:
                      std::function<void(const std::string&)> apply);
 
     void render();
+    bool inFront() const noexcept { return in_front_; }
 
     const melovio::format::MvcVoice& currentVoice() const noexcept { return voice_; }
     void createCleanVoice();
@@ -45,6 +46,7 @@ private:
 
     bool open_eula_modal_ = false;
     std::string cached_eula_text_;
+    bool in_front_ = false;
 };
 
 } // namespace melovio::ui

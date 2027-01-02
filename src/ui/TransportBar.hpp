@@ -11,6 +11,9 @@ public:
     /// A bar at the top edge of the window. True when the audio settings are asked for.
     bool render();
     void toggleMetronome();
+    void setMetronome(bool on, float gain);
+    bool metronome() const noexcept { return metronome_enabled_; }
+    float metronomeGain() const noexcept { return metronome_gain_; }
 
 private:
     melovio::app::Studio& studio_;

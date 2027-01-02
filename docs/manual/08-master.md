@@ -3,7 +3,7 @@ group: Guide
 about: The audio editor, mastering, measuring a song, and the watermark.
 
 ## Audio editor
-Select an audio clip on the Arrange tab to see it here as a spectrogram and as a wave. Drag to select a part, then use the buttons:
+Choose a clip at the top, or select one on the Arrange tab, to see it as a spectrogram and as a wave. Drag to select a part, then use the buttons:
 
 | Button | What it does |
 | --- | --- |

@@ -11,7 +11,7 @@ about: Writing notes, choosing a sound, and making an instrument from a recordin
 | Select several | Drag a box with `Shift` held, or `Shift`+click them. `Ctrl+A` selects all |
 | Copy and paste | `Ctrl+C`, then `Ctrl+V` at the playing position. `Ctrl+D` puts a copy right behind |
 | Delete | Right-click a note, or press `Delete` for all that are selected |
-| Zoom in time | `Ctrl` and the mouse wheel, or **-** and **+**. **Fit** shows all notes |
+| Zoom in time | `Ctrl` and the mouse wheel, or **-** and **+**. **Fit** shows all notes. The bar below goes left and right |
 | Go left and right | `Shift` and the mouse wheel, or drag with the middle button |
 | Go to higher or lower notes | The mouse wheel |
 

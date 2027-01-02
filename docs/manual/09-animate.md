@@ -14,12 +14,12 @@ An animation is made of small text files that work together. You don't have to w
 | `.msscene` | A 3D scene with objects, lights and a camera | The 3D view |
 | `.msprt` | A particle pack: sparks, snow and the like, to use again and to share | The script |
 
-One `.masl` file is the **entry**. It is what the stage shows and what becomes the video. It can use all the others.
+One `.masl` file is the **main script**. It is what the stage shows and what becomes the video. It can use all the others.
 
 Each has its own page: [MASL](40-masl.md), [shaders](44-mssl.md), [3D objects](45-msobj.md), [3D scenes](46-msscene.md), and [particles and physics](48-particles.md). To copy something ready, look at the [recipes](43-masl-recipes.md).
 
 ## Layouts
-The buttons **Stage**, **Code**, **Nodes** and **3D** put the windows that you need in front. View > Animate Layout does the same.
+The **Layout** button puts the windows that you need in front: **Stage**, **Code**, **Nodes** or **3D**. View > Animate Layout does the same.
 
 ## The stage
 The stage shows the picture at the playing position.
@@ -56,7 +56,7 @@ A value that is computed, such as `sin(time) * 40`, keeps its formula when you d
 
 **Presets** in the **Files & Presets** window can be clicked, or dragged to where you want them. **Shader Layer** and **3D Scene** use the file of that kind that is open, or start a new one.
 
-With **Sync Audio** on, the stage follows the song. Turn it off to play the animation by itself with the **Time** slider.
+With **Follow the song** on, the stage shows the moment that is playing. If the animation ends before the song, the stage says so, and **Make it fit the song** makes the last shot longer. Turn it off to play the animation by itself with the **Time** slider.
 
 ## Make something move
 You don't need the script for this.
@@ -74,18 +74,18 @@ Press **Add an effect** in the Inspector. There are glow, blur, dark corners, co
 ## The timeline
 The top row holds the **shots**, which are the scenes of the animation. They play one after the other.
 
-- **+ Shot** adds one. Right-click a shot to move, copy, delete or export it.
+- **+ Shot** adds one. Right-click a shot to move, copy, delete or export it, or to choose how it changes into the next one: a cut, a crossfade, through a color, a wipe or a slide. The yellow cross shows where both are seen.
 - **+ Keyframes** lists the values of the selected element. Choose one to animate it from the playhead on. The plus in its row adds another keyframe at the playhead.
 - **Fit to song** makes the last shot last until the song ends.
 - Drag a keyframe to move it. `Shift`+click selects several, and so does dragging a box around them. `Delete` removes them.
 - **Ease** says how the value gets to the next keyframe: slowly at first, with a bounce, and so on. **bezier** is a curve of your own. Drag its two handles in the **Curves** view.
-- **Snap Beat** makes everything jump to the beats of the song.
-- `Ctrl` and the wheel zooms, `Shift` and the wheel scrolls, and **Fit** shows everything.
+- **Snap to beats** makes everything jump to the beats of the song.
+- `Ctrl` and the wheel zooms, `Shift` and the wheel scrolls, and **Show all** shows everything.
 
 Each row is named after what it moves, such as **star Rotation**. Keyframes that have a name of their own in the script, as in `let y = keyframes(...)`, show that name.
 
 ## The script
-**New** starts a file, **Save All** saves every open one, and **Set as Entry** makes the open `.masl` the one that the stage shows. With **Auto** on, the picture follows while you type. If there is a mistake, the last good picture stays, and **Go to the error** jumps to the line.
+**New** starts a file, **Save All** saves every open one, and **Use as main script** makes the open `.masl` the one that the stage shows. With **Auto** on, the picture follows while you type. If there is a mistake, the last good picture stays, and **Go to the error** jumps to the line.
 
 | Key | |
 | --- | --- |
