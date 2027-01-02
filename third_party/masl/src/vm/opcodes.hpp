@@ -1,7 +1,9 @@
 #pragma once
 
+#include "../sim/scene.hpp"
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -113,7 +115,35 @@ enum class OpCode : uint8_t {
     SET_SOURCE_LINE, // [u16 line] -> sets active 1-based source line for emitted DrawCmds
     PLACE_ELEMENT,   // [] -> pops (rotate_deg, scale, opacity), applied to the DrawCmds since SET_SOURCE_LINE, around their middle
 
+    // MASL 1.1: particles and physics
+    EMITTER_BEGIN,   // [] -> pops (rate, burst, at, every, until, life_min, life_max, seed): which particles are alive
+    EMITTER_NEXT,    // [i16 offset] -> the clock shows when the next particle was born; after the last one it shows now again, and this jumps
+    EMITTER_DRAW,    // [u8 shape] [u8 EmitterFlags] -> pops what describes the flight and the look of this particle
+    EMITTER_NUMBER,  // [] -> pushes the number of this particle, from 0
+    PHYSICS_BEGIN,   // [u8 PhysicsFlags] -> pops (gravity_x, gravity_y, floor, ceiling, left, right, bounce, friction)
+    PHYSICS_BODY,    // [u8 shape] -> pops (x, y, w, h, angle, vx, vy, spin, mass, bounce, friction, drag, fixed), pushes its number
+    PHYSICS_SPRING,  // [u8 1 = to a point] -> pops (a, b or x, y, length, freq, damping)
+    PHYSICS_KICK,    // [] -> pops (body, at, every, vx, vy, spin)
+    PHYSICS_END,
+    BODY_VALUE,      // [u8 0 = x, 1 = y, 2 = rotation] -> pops a body, pushes where it is
+    BODY_COUNT,      // [] -> how many bodies there are so far
+
     HALT
+};
+
+enum EmitterFlags : uint8_t {
+    EMITTER_HAS_FLOOR     = 1,
+    EMITTER_HAS_COLOR_END = 2,
+    EMITTER_HAS_SIZE_END  = 4
+};
+
+enum class EmitterShape : uint8_t { Circle = 0, Square, Confetti, Spark, Glow, Image };
+
+enum PhysicsFlags : uint8_t {
+    PHYSICS_FLOOR   = 1,
+    PHYSICS_CEILING = 2,
+    PHYSICS_LEFT    = 4,
+    PHYSICS_RIGHT   = 8
 };
 
 enum class EaseType : uint8_t {
@@ -220,6 +250,7 @@ struct CompiledProgram {
     std::vector<std::string>        font_paths; // [0]=default, [1..7]=named font slots
     std::vector<std::array<float, 4>> ease_curves;  // x1, y1, x2, y2; at most 128
     std::vector<std::string>        custom_shaders; // GLSL fragment shaders for post { shader(...) } and shader_rect(...)
+    std::vector<std::shared_ptr<const SceneExtras>> shader_scenes; // by index of custom_shaders; empty for what is not a 3D scene
     AudioTrackDef                   audio;
 
     float total_duration() const noexcept {

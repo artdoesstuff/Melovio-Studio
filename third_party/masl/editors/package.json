@@ -1,8 +1,8 @@
 {
   "name": "masl-language",
   "displayName": "MASL (Melovio Animated Scripting Language)",
-  "description": "Syntax highlighting, diagnostics, and completions for Melovio .masl scripts",
-  "version": "0.7.0",
+  "description": "Syntax highlighting, diagnostics, and completions for Melovio .masl scripts and .msprt particle packs",
+  "version": "1.1.0",
   "engines": { "vscode": "^1.70.0" },
   "categories": ["Programming Languages"],
   "activationEvents": ["onLanguage:masl"],
@@ -12,7 +12,7 @@
       {
         "id": "masl",
         "aliases": ["MASL", "masl"],
-        "extensions": [".masl"],
+        "extensions": [".masl", ".msprt"],
         "configuration": "./language-configuration.json"
       }
     ],

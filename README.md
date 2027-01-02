@@ -65,7 +65,7 @@ Edit > Preferences has a switch that shows in your Discord status which tab you 
 - `src/voice`: `.mvc` voices, and where voices are looked for
 - `docs/manual`: the documentation, which is built into the app. `tests/manual_test.cpp` tries every example in it; with `MELOVIO_UPDATE_MANUAL=1` it also writes the lists of instruments, sounds, effects, genres and nodes anew
 - `tests/`: tests that need no window
-- `third_party/`: Wauvio 2.24.0, Cask and MASL 1.0 (vendored). SDL3, Dear ImGui, `stb` and `miniaudio` are fetched by CMake
+- `third_party/`: Wauvio 2.24.0, Cask and MASL 1.1 (vendored). SDL3, Dear ImGui, `stb` and `miniaudio` are fetched by CMake
 
 ## Building
 

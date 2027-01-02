@@ -15,8 +15,9 @@ namespace melovio::state {
 
 using Vec3 = std::array<float, 3>;
 
-/// Something in a 3D file. `kind` is "scene", "object", "group", "place", "light", "camera3d", "sky", "fog", "material" or
-/// "shape"; a shape's name is what it is, such as "box" or "smooth_union".
+/// Something in a 3D file. `kind` is "scene", "object", "group", "place", "light", "camera3d", "sky", "fog", "material",
+/// "emitter", "physics", "spring", "kick", "post", "effect" or "shape"; the name of a shape or an effect is what it is, such
+/// as "box" or "bloom". A spring between two bodies is named by both: "a b".
 struct SceneItem : SourceBlock {
     std::size_t end = 0u;                           ///< behind its last character
     std::size_t open = std::string::npos;           ///< behind its "{"; npos without one
@@ -68,6 +69,28 @@ std::string emptyScene(const std::string& name);
 int addSceneShape(std::string& text, const SceneShape& shape, const Vec3& at);
 int addSceneObject(std::string& text, const std::string& file, const std::string& object, const Vec3& at);      ///< imports it if needed
 int addSceneLight(std::string& text, bool lamp, const Vec3& at);
+/// Particles, ready to use.
+struct SceneEmitter {
+    const char* id;
+    const char* name;
+    const char* about;
+    const char* settings;                           ///< everything but where it is
+    Vec3 rest{};                                    ///< added to where it is put
+};
+const std::vector<SceneEmitter>& sceneEmitters();
+int addSceneEmitter(std::string& text, const SceneEmitter& emitter, const Vec3& at);
+/// Puts an effect such as "bloom(threshold: 0.7)" at the end of the post { } of the scene, which is written if it isn't there.
+int addSceneEffect(std::string& text, const std::string& effect);
+
+/// Lets a place fall and bounce. It stands still from then on until the physics move it, and the scene gets a floor and gravity
+/// if it has none. `shape` is "ball", "box", or "" for what its object looks like. False if it can't be a body.
+bool makeSceneBody(std::string& text, int place, const std::string& shape, const SceneClock& clock);
+/// Takes this back, with the springs and kicks of the body.
+void freeSceneBody(std::string& text, int place);
+/// Hangs a body up above where it is, or lets it jump with the beat. Returns the new item or -1.
+int addSceneSpring(std::string& text, int place);
+int addSceneKick(std::string& text, int place);
+
 int duplicateSceneItem(std::string& text, int index, const Vec3& by);
 /// Also removes an object that is not placed anywhere any more, if it was written for this place.
 bool removeSceneItem(std::string& text, int index);

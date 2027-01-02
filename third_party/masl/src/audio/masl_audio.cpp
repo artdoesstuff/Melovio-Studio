@@ -1,6 +1,9 @@
 #include "masl_audio.hpp"
 #include "masl_vorbis_backend.hpp"
 #include "miniaudio.h"
+#include <filesystem>
+#include <mutex>
+#include <system_error>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -8,7 +11,8 @@
 
 namespace masl {
 
-bool analyze_audio_file(const std::string& file_path,
+namespace {
+bool analyze_audio_file_now(const std::string& file_path,
                         float offset_sec,
                         float fps,
                         float timeline_duration_sec,
@@ -169,6 +173,53 @@ bool analyze_audio_file(const std::string& file_path,
         out_track.beat_env[f]  = std::clamp(beat_val, 0.0f, 1.0f);
     }
 
+    return true;
+}
+
+} // namespace
+
+bool analyze_audio_file(const std::string& file_path,
+                        float offset_sec,
+                        float fps,
+                        float timeline_duration_sec,
+                        AudioTrackDef& out_track,
+                        std::string& out_error) {
+    // Listening to a whole song takes a second or more, and an editor compiles at every key. So the last songs are remembered,
+    // until their files change.
+    struct Heard {
+        std::string                     path;
+        std::filesystem::file_time_type time{};
+        std::uintmax_t                  size = 0;
+        float                           offset = 0.0f, fps = 0.0f, duration = 0.0f;
+        AudioTrackDef                   track;
+    };
+    static std::mutex         guard;
+    static std::vector<Heard> heard;
+
+    Heard now;
+    now.path = file_path;
+    now.offset = offset_sec;
+    now.fps = fps;
+    now.duration = timeline_duration_sec;
+    std::error_code no_time, no_size;
+    now.time = std::filesystem::last_write_time(file_path, no_time);
+    now.size = std::filesystem::file_size(file_path, no_size);
+    const bool known = !no_time && !no_size;
+    if (known) {
+        const std::lock_guard<std::mutex> lock(guard);
+        for (const Heard& h : heard) {
+            if (h.path != now.path || h.time != now.time || h.size != now.size || h.offset != now.offset || h.fps != now.fps || h.duration != now.duration) continue;
+            out_track = h.track;
+            return true;
+        }
+    }
+    if (!analyze_audio_file_now(file_path, offset_sec, fps, timeline_duration_sec, out_track, out_error)) return false;
+    if (known) {
+        now.track = out_track;
+        const std::lock_guard<std::mutex> lock(guard);
+        if (heard.size() >= 4u) heard.erase(heard.begin());
+        heard.push_back(std::move(now));
+    }
     return true;
 }
 

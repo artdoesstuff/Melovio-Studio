@@ -89,6 +89,8 @@ MaslInsertResult insertMaslStatementInShot(std::string& source,
 
 /// Parses a recognized draw call starting on 1-based `line_1based`.
 ParsedMaslCall parseMaslCallAtLine(const std::string& source, int line_1based);
+/// The same when it is known where the line starts.
+ParsedMaslCall parseMaslCallOnLine(const std::string& source, std::size_t line_start, int line_1based);
 
 /// The same for any call, by where its name begins: `bloom(...)`.
 ParsedMaslCall parseMaslCallAt(const std::string& source, std::size_t name_start);

@@ -29,10 +29,10 @@ bool isHorizSpace(char c) noexcept {
 }
 
 bool isRecognizedDrawFn(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 23> kDrawFns = {
+    static constexpr std::array<std::string_view, 24> kDrawFns = {
         "rect", "rounded_rect", "circle", "line", "text", "gradient_rect", "shader_rect", "scene3d",
         "star", "poly", "arc", "radial_gradient", "blit", "mist", "sunburst", "stripes", "halftone", "grid_pattern", "scanlines",
-        "rings_pattern", "polygon", "bezier", "particles"
+        "rings_pattern", "polygon", "bezier", "particles", "emitter"
     };
     for (std::string_view fn : kDrawFns) {
         if (name == fn) return true;
@@ -75,14 +75,13 @@ std::string leadingIndentAt(const std::string& src, std::size_t pos) {
 
 std::size_t findLineOffset(const std::string& src, int line_1based) {
     if (line_1based <= 1) return 0u;
-    int line = 1;
-    for (std::size_t i = 0u; i < src.size(); ++i) {
-        if (src[i] == '\n') {
-            ++line;
-            if (line == line_1based) return i + 1u;
-        }
+    std::size_t at = 0u;
+    for (int line = 1; line < line_1based; ++line) {
+        at = src.find('\n', at);
+        if (at == std::string::npos) return src.size();
+        ++at;
     }
-    return src.size();
+    return at;
 }
 
 // Advances past a string literal starting at src[i] == '"'. Returns index after closing quote (or src.size()).
@@ -317,7 +316,7 @@ int ParsedMaslCall::positionIndex() const {
 
 bool ParsedMaslCall::hasSize() const {
     const int at = positionIndex();
-    if (at < 0 || fn_name == "circle" || fn_name == "line" || fn_name == "text" || fn_name == "star" || fn_name == "poly" || fn_name == "arc" ||
+    if (at < 0 || fn_name == "emitter" || fn_name == "circle" || fn_name == "line" || fn_name == "text" || fn_name == "star" || fn_name == "poly" || fn_name == "arc" ||
         fn_name == "radial_gradient") return false;
     return positional(static_cast<std::size_t>(at) + 3u) != nullptr;
 }
@@ -360,6 +359,14 @@ const std::vector<MaslPreset>& maslPresetCatalog() {
         {"grid",              "Grid",                   "Background", "Fine lines over the whole picture", true},
         {"sparks",            "Floating Lights",        "Background", "Small lights that rise", true},
         {"confetti",          "Confetti",               "Background", "Paper that falls and turns", true},
+        {"fountain",          "Fountain",               "Particles",  "Drops that shoot up and fall back", false},
+        {"embers",            "Embers",                 "Particles",  "Glowing dots that rise", false},
+        {"snow",              "Snow",                   "Particles",  "Falls over the whole picture", true},
+        {"burst",             "Burst on the Beat",      "Particles",  "Sparks fly out with every beat", false},
+        {"paper_cannon",      "Paper Cannon",           "Particles",  "Confetti shoots up with every bar and falls to the ground", false},
+        {"falling_balls",     "Falling Balls",          "Physics",    "Balls that fall, bounce and push each other", true},
+        {"ball_on_spring",    "Ball on a Spring",       "Physics",    "Swings, and gets a push with every bar", false},
+        {"box_tower",         "Tower That Falls",       "Physics",    "A ball knocks over a stack of boxes", true},
         {"shader_layer",      "Shader Layer (.mssl)",   "Shaders",    "Embedded MSSL custom shader panel", false},
         {"scene3d_layer",     "3D Scene (.msscene)",    "3D",         "Full-canvas procedural SDF 3D scene", true},
     };
@@ -428,6 +435,20 @@ std::string formatMaslPreset(std::size_t preset_index,
     if (id == "grid") return "grid_pattern(0, 0, width, height, cell: 80, color: #FFFFFF18, major_color: #FFFFFF30)";
     if (id == "sparks") return "particles(90, seed: 4, x: 0, y: 0, w: width, h: height, vx: 0, vy: -60, size: 5, t: time, color: #FFD9A0, shape: circle)";
     if (id == "confetti") return "particles(120, seed: 7, x: 0, y: 0, w: width, h: height, vx: 20, vy: 140, size: 9, t: time, color: #FF6B6B, color_b: #4D96FF, shape: confetti)";
+    if (id == "fountain") return "emitter(" + at + ", rate: 120, life: (0.9, 1.5), speed: (500, 760), spread: 9, gravity: 1100, size: (4, 9), size_end: 2, color: #7FE7FF, color_end: #3D7BFF)";
+    if (id == "embers") return "emitter(" + at + ", rate: 60, w: 240, life: (1, 2.4), speed: (60, 240), spread: 20, gravity: -60, sway: 22, size: (8, 22), size_end: 0, shape: glow, color: #FFB347, color_end: #FF4D2E)";
+    if (id == "snow") return "emitter(width / 2, -20, at: -8s, rate: 50, w: width * 1.2, life: (6, 9), angle: 90, speed: (140, 260), spread: 8, sway: 30, size: (3, 8), shape: circle, color: #FFFFFF, color_end: #FFFFFF60)";
+    if (id == "burst") return "emitter(" + at + ", burst: 48, every: 1 beat, life: (0.4, 0.9), speed: (300, 1000), spread: 180, drag: 3, size: (4, 9), shape: spark, color: #FFF1B8, color_end: #FF6B9D)";
+    if (id == "paper_cannon") return "emitter(" + at + ", burst: 90, every: 1 bar, life: (2.2, 3.4), speed: (700, 1250), spread: 16, gravity: 900, drag: 0.8, sway: 20, spin: (-360, 360), size: (7, 13), shape: confetti, floor: height - 20, color: hsl(particle * 47, 0.85, 0.62))";
+    if (id == "falling_balls") return "group { let first = body_count()  physics(gravity: 1400, floor: height, left: 0, right: width, bounce: 0.6) { for i in 0..14 { ball(width * (0.15 + 0.7 * rand(i + 3)), -60 - i * 110, 34) } }  "
+                                      "for i in 0..14 { circle(body_x(first + i), body_y(first + i), r: 34, fill: hsl(i * 26, 0.75, 0.62)) } }";
+    if (id == "ball_on_spring") {
+        const std::string x = formatMaslNumber(cx), y = formatMaslNumber(cy), top = formatMaslNumber(std::max(0.0f, cy - 200.0f));
+        return "group { let first = body_count()  physics(gravity: 900) { let b = ball(" + x + " + 90, " + y + ", 36)  spring(b, x: " + x + ", y: " + top + ", length: 160, freq: 1.4, damping: 0.08)  kick(b, at: 1 bar, every: 1 bar, vx: 700) }  "
+               "line(" + x + ", " + top + ", body_x(first), body_y(first), width: 3, color: #ECEFF5)  circle(body_x(first), body_y(first), r: 36, fill: #9678FF) }";
+    }
+    if (id == "box_tower") return "group { let first = body_count()  physics(gravity: 1400, floor: height - 40, bounce: 0.1, friction: 0.6) { ball(-80, height - 260, 46, vx: 1100, vy: -160, mass: 6)  for i in 0..7 { box(width * 0.6, height - 75 - i * 70, 110, 70) } }  "
+                                  "circle(body_x(first), body_y(first), r: 46, fill: #FF6B9D)  for i in 1..8 { group { translate(body_x(first + i), body_y(first + i)) rotate(body_rot(first + i)) rounded_rect(-55, -35, 110, 70, r: 6, fill: #38D9C8) } } }";
     if (id == "shader_layer") {
         float x = 0.0f, y = 0.0f;
         boxTopLeft(400.0f, 260.0f, x, y);
@@ -671,7 +692,11 @@ ParsedMaslCall parseMaslCallAtLine(const std::string& source, int line_1based) {
     ParsedMaslCall out{};
     if (line_1based <= 0 || source.empty()) return out;
 
-    const std::size_t ls = findLineOffset(source, line_1based);
+    return parseMaslCallOnLine(source, findLineOffset(source, line_1based), line_1based);
+}
+
+ParsedMaslCall parseMaslCallOnLine(const std::string& source, std::size_t ls, int line_1based) {
+    ParsedMaslCall out{};
     if (ls >= source.size()) return out;
     std::size_t le = source.find('\n', ls);
     if (le == std::string::npos) le = source.size();

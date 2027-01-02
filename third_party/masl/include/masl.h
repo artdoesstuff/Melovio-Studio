@@ -138,7 +138,15 @@ bool                masl_get_draw_cmd_geometry(const masl_engine_t* engine, uint
 /* The same transform without the `rotate:` and `scale:` of the drawing call itself: what the numbers in the script count in. */
 bool                masl_get_draw_cmd_page(const masl_engine_t* engine, uint32_t index, float out_xform[6]);
 
-// MASL 1.0: Procedural 3D SDF (.msobj / .msscene) compiler, live preview & orbit camera override
+// Makes a particle pack (.msprt) out of a script that holds only emitters, rigs, fns, colors and pictures: one text with the
+// pictures in it. Null if something in it can't be in a pack; masl_get_error() says what. Valid until the next call.
+const char*         masl_make_pack(masl_engine_t* engine, const char* source, size_t length, const char* file_path);
+
+// Keeps the numbers of 3D scenes out of their shaders, for editors: changing a position, size or color then needs no new shader.
+// It counts for the next masl_compile* call. Leave it off for playing and exporting, where fixed numbers are a little faster.
+void                masl_set_live_values(masl_engine_t* engine, bool on);
+
+// Procedural 3D SDF (.msobj / .msscene) compiler, live preview & orbit camera override
 bool                masl_compile_sdf3d_to_glsl(masl_engine_t* engine,
                                                const char* source,
                                                size_t length,
@@ -167,6 +175,9 @@ void                masl_set_sdf3d_preview_selection(masl_engine_t* engine, int 
 
 /* The size in pixels that the 3D preview is drawn in, 1280 x 720 after compiling. Give the renderer the same. */
 void                masl_set_sdf3d_preview_size(masl_engine_t* engine, uint32_t width, uint32_t height);
+
+/* The tempo for times in beats, 120 unless set. */
+void                masl_set_sdf3d_preview_bpm(masl_engine_t* engine, float bpm);
 
 #ifdef __cplusplus
 }

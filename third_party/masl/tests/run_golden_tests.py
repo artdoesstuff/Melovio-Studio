@@ -22,6 +22,7 @@ TESTS = [
     ("05_cache_layer","tests/scripts/05_cache_layer.masl",[]),
     ("06_camera_fx",  "tests/scripts/06_camera_fx.masl",  []),
     ("09_layer_post_shader", "tests/scripts/09_layer_post_shader.masl", []),
+    ("10_particles_physics", "tests/scripts/10_particles_physics.masl", []),
 ]
 
 W, H, FPS, DUR = 320, 180, 10, 0.5
@@ -112,6 +113,15 @@ def main() -> int:
             assert r > 40 and abs(r - g) < 10, f"09 layer post chain not applied: {(r, g, b)}"
             r, g, b, _ = pixel_at(frames[0], 210, 110)
             assert g > 245 and r < 8 and b < 8, f"09 layer post leaked into another layer: {(r, g, b)}"
+
+        elif name == "10_particles_physics":
+            assert frames[0] != frames[-1], "10 nothing falls"
+            r, g, b, _ = pixel_at(frames[0], 160, 140)
+            assert r > 200 and g > 150 and b < 110, f"10 the crate is not where it starts: {(r, g, b)}"
+            r, g, b, _ = pixel_at(frames[-1], 160, 140)
+            assert r < 120, f"10 the kick did not move the crate: {(r, g, b)}"
+            lit = sum(max(pixel_at(frames[-1], x, y)[:3]) > 60 for x in range(20, 120) for y in range(40, 140))
+            assert lit > 60, f"10 too few particles: {lit}"
 
         if name in golden and not args.update_golden:
             if golden[name] != digest:

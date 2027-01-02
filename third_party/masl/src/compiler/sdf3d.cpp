@@ -1,4 +1,5 @@
 #include "sdf3d.hpp"
+#include "post_ops.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -84,8 +85,41 @@ bool parse_hex_color(std::string_view s, float rgba[4]) {
     return false;
 }
 
+// Numbers that stay changeable stand between these two marks until the shader is complete. Then each gets a place in a
+// uniform, or is written out if there are too many. Shaders of a scene whose numbers alone changed are therefore the same.
+constexpr char kLiveBegin = '\x01', kLiveEnd = '\x02';
+thread_local bool t_live = false;
+
+std::string live_lit(std::string text) { return t_live ? kLiveBegin + std::move(text) + kLiveEnd : text; }
+std::string num_lit(double v) { return live_lit(fmt_f(v)); }
+
+/// The number that a text is, if it is nothing else.
+bool live_value(const std::string& s, double& out) {
+    if (s.size() < 3u || s.front() != kLiveBegin || s.find(kLiveEnd) != s.size() - 1u) return false;
+    out = std::strtod(s.c_str() + 1, nullptr);
+    return true;
+}
+
+std::string place_live_numbers(const std::string& glsl, std::vector<float>& out) {
+    std::string done;
+    done.reserve(glsl.size() + glsl.size() / 4u);
+    for (size_t i = 0; i < glsl.size();) {
+        if (glsl[i] != kLiveBegin) { done.push_back(glsl[i++]); continue; }
+        const size_t end = glsl.find(kLiveEnd, i);
+        const std::string text = glsl.substr(i + 1u, end - i - 1u);
+        if (out.size() < SceneExtras::kMaxLive) {
+            done += "uLive[" + std::to_string(out.size() / 4u) + "]." + "xyzw"[out.size() % 4u];
+            out.push_back(std::strtof(text.c_str(), nullptr));
+        } else {
+            done += text[0] == '-' ? "(" + text + ")" : text;
+        }
+        i = end + 1u;
+    }
+    return done;
+}
+
 std::string vec3_lit(const float v[3]) {
-    return "vec3(" + fmt_f(v[0]) + ", " + fmt_f(v[1]) + ", " + fmt_f(v[2]) + ")";
+    return "vec3(" + num_lit(v[0]) + ", " + num_lit(v[1]) + ", " + num_lit(v[2]) + ")";
 }
 
 enum class Tok {
@@ -239,6 +273,12 @@ struct PlaceDef {
     std::string               object_name;
     std::vector<TransformDef> transforms; // from the outermost group to the place itself
     int                       mat_override = -1;
+    int                       body = -1;    // the physics say where it is
+};
+
+struct BodyName {
+    std::string name;
+    int         body = -1;
 };
 
 struct SceneData {
@@ -260,6 +300,11 @@ struct SceneData {
     std::vector<std::unique_ptr<SdfNode>> inline_nodes;
     std::vector<std::string> imported_files;
     std::unordered_set<std::string> visited_imports;
+    SceneExtras               extras;
+    std::vector<SceneEmitter> patterns;     // emitters outside of a scene, for `like:`
+    std::vector<BodyName>     bodies;
+    bool                      has_physics = false;
+    float                     body_bounce = 0.3f, body_friction = 0.5f;
 };
 
 int parse_mat_style(const std::string& s) {
@@ -270,6 +315,41 @@ int parse_mat_style(const std::string& s) {
     if (l == "matte")    return 4;
     if (l == "metal")    return 5;
     return 0; // pbr
+}
+
+/// invRotEuler() of the shader: into the space of something that is turned by these degrees.
+Vec3f into_turned(Vec3f p, Vec3f deg) {
+    const auto turn = [](float& x, float& y, float d) {
+        const float a = d * 3.14159265f / 180.0f, c = std::cos(a), s = std::sin(a), ox = x;
+        x = c * ox + s * y;
+        y = -s * ox + c * y;
+    };
+    turn(p.x, p.z, deg.y);
+    turn(p.y, p.z, deg.x);
+    turn(p.x, p.y, deg.z);
+    return p;
+}
+
+/// The rotation out of it again.
+Quat euler_quat(Vec3f deg) {
+    // The rows of "into" are the columns of "out of".
+    const Vec3f a = into_turned({1, 0, 0}, deg), b = into_turned({0, 1, 0}, deg), c = into_turned({0, 0, 1}, deg);
+    const float m[3][3] = {{a.x, a.y, a.z}, {b.x, b.y, b.z}, {c.x, c.y, c.z}};
+    Quat q;
+    const float t = m[0][0] + m[1][1] + m[2][2];
+    if (t > 0.0f) {
+        const float s = std::sqrt(t + 1.0f) * 2.0f;
+        q = {(m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, 0.25f * s};
+    } else {
+        const int i = m[0][0] > m[1][1] && m[0][0] > m[2][2] ? 0 : m[1][1] > m[2][2] ? 1 : 2, j = (i + 1) % 3, k = (i + 2) % 3;
+        const float s = std::sqrt(std::max(1.0f + m[i][i] - m[j][j] - m[k][k], 1e-9f)) * 2.0f;
+        float v[3];
+        v[i] = 0.25f * s;
+        v[j] = (m[j][i] + m[i][j]) / s;
+        v[k] = (m[k][i] + m[i][k]) / s;
+        q = {v[0], v[1], v[2], (m[k][j] - m[j][k]) / s};
+    }
+    return q;
 }
 
 class Parser {
@@ -289,6 +369,8 @@ public:
                 } else if (check(Tok::Ident) && peek().text == "material") {
                     const int mid = parse_material(nullptr);
                     if (implicit.default_mat == 0) implicit.default_mat = mid;
+                } else if (check(Tok::Ident) && peek().text == "emitter") {
+                    data_.patterns.push_back(parse_emitter(false));
                 } else if (check(Tok::Ident)) {
                     implicit.roots.push_back(parse_sdf_node(implicit));
                 } else {
@@ -318,8 +400,10 @@ public:
                 parse_object();
             } else if (check(Tok::Ident) && peek().text == "scene") {
                 parse_scene();
+            } else if (check(Tok::Ident) && peek().text == "emitter") {
+                data_.patterns.push_back(parse_emitter(false));
             } else {
-                throw error_at("Expected 'import', 'object', or 'scene'");
+                throw error_at("Expected 'import', 'object', 'emitter' or 'scene'");
             }
         }
         if (data_.places.empty() && data_.inline_nodes.empty() && !data_.objects.empty()) {
@@ -427,12 +511,17 @@ private:
     }
     std::string parse_unary() {
         const DepthGuard guard(*this);
-        if (match(Tok::Minus)) return "(-" + parse_unary() + ")";
+        if (match(Tok::Minus)) {
+            const std::string of = parse_unary();
+            // A number that goes below zero is still only a number.
+            if (double v = 0.0; live_value(of, v)) return live_lit(of[1] == '-' ? of.substr(2u, of.size() - 3u) : "-" + of.substr(1u, of.size() - 2u));
+            return "(-" + of + ")";
+        }
         if (match(Tok::Plus)) return parse_unary();
         return parse_primary();
     }
     std::string parse_primary() {
-        if (check(Tok::Number)) return ensure_float_lit(advance().text);
+        if (check(Tok::Number)) return live_lit(ensure_float_lit(advance().text));
         if (match(Tok::LParen)) {
             std::string e = parse_expr_glsl();
             expect(Tok::RParen, "Expected ')'");
@@ -476,6 +565,122 @@ private:
         throw error_at("Expected numeric expression");
     }
 
+    // The same calculations for the processor, which moves particles and sets the post-processing.
+    static constexpr int kExprDepth = 60;
+    SceneExpr parse_expr_cpu() {
+        SceneExpr e;
+        cpu_add(e, 1);
+        return e;
+    }
+    void cpu_add(SceneExpr& e, int at) {
+        cpu_mul(e, at);
+        while (check(Tok::Plus) || check(Tok::Minus)) {
+            const bool plus = advance().kind == Tok::Plus;
+            cpu_mul(e, at + 1);
+            e.steps.push_back({plus ? SceneExpr::Add : SceneExpr::Sub});
+        }
+    }
+    void cpu_mul(SceneExpr& e, int at) {
+        cpu_unary(e, at);
+        while (check(Tok::Star) || check(Tok::Slash) || check(Tok::Percent)) {
+            const Tok k = advance().kind;
+            cpu_unary(e, at + 1);
+            e.steps.push_back({k == Tok::Star ? SceneExpr::Mul : k == Tok::Slash ? SceneExpr::Div : SceneExpr::Mod});
+        }
+    }
+    void cpu_unary(SceneExpr& e, int at) {
+        const DepthGuard guard(*this);
+        if (at > kExprDepth) throw error_at("Nested too deeply");
+        if (match(Tok::Minus)) { cpu_unary(e, at); e.steps.push_back({SceneExpr::Neg}); return; }
+        if (match(Tok::Plus)) { cpu_unary(e, at); return; }
+        if (check(Tok::Number)) { e.steps.push_back({SceneExpr::Num, std::strtof(advance().text.c_str(), nullptr)}); return; }
+        if (match(Tok::LParen)) { cpu_add(e, at); expect(Tok::RParen, "Expected ')'"); return; }
+        if (!check(Tok::Ident)) throw error_at("Expected numeric expression");
+        const std::string id = advance().text;
+        if (match(Tok::LParen)) {
+            struct Fn { const char* name; int args; SceneExpr::Op op; };
+            static constexpr Fn kFns[] = {
+                {"sin", 1, SceneExpr::Sin}, {"cos", 1, SceneExpr::Cos}, {"tan", 1, SceneExpr::Tan}, {"abs", 1, SceneExpr::Abs},
+                {"sqrt", 1, SceneExpr::Sqrt}, {"pow", 2, SceneExpr::Pow}, {"min", 2, SceneExpr::Min}, {"max", 2, SceneExpr::Max},
+                {"clamp", 3, SceneExpr::Clamp}, {"mix", 3, SceneExpr::Mix}, {"smoothstep", 3, SceneExpr::Smoothstep},
+                {"fract", 1, SceneExpr::Fract}, {"floor", 1, SceneExpr::Floor}, {"ceil", 1, SceneExpr::Ceil}, {"mod", 2, SceneExpr::Mod},
+                {"exp", 1, SceneExpr::Exp}, {"sign", 1, SceneExpr::Sign}, {"hash", 1, SceneExpr::Hash}, {"noise", 1, SceneExpr::Noise}};
+            for (const Fn& fn : kFns) {
+                if (id != fn.name) continue;
+                for (int i = 0; i < fn.args; ++i) {
+                    if (i > 0) expect(Tok::Comma, "Too few numbers in the parentheses");
+                    cpu_add(e, at + i);
+                }
+                expect(Tok::RParen, "Expected ')' closing function call");
+                e.steps.push_back({fn.op});
+                return;
+            }
+            throw error_at("Unsupported function '" + id + "' in 3D SDF expression");
+        }
+        if (id == "time" || id == "global_time") e.steps.push_back({SceneExpr::Time});
+        else if (id == "beat")  e.steps.push_back({SceneExpr::Beat});
+        else if (id == "audio") e.steps.push_back({SceneExpr::Audio});
+        else if (id == "bass")  e.steps.push_back({SceneExpr::Bass});
+        else if (id == "mid")   e.steps.push_back({SceneExpr::Mid});
+        else if (id == "high")  e.steps.push_back({SceneExpr::High});
+        else if (id == "pi")    e.steps.push_back({SceneExpr::Num, 3.14159265f});
+        else throw error_at("Unknown identifier '" + id + "' in 3D SDF expression");
+    }
+    std::array<SceneExpr, 3> parse_expr_vec3_cpu() {
+        std::array<SceneExpr, 3> v;
+        if (vector_ahead()) {
+            advance();
+            for (int i = 0; i < 3; ++i) {
+                if (i > 0) expect(Tok::Comma, "Expected ',' in vec3");
+                v[size_t(i)] = parse_expr_cpu();
+            }
+            expect(Tok::RParen, "Expected ')' closing vec3");
+        } else {
+            v[0] = v[1] = v[2] = parse_expr_cpu();
+        }
+        return v;
+    }
+    /// One number, or (lowest, highest).
+    void parse_range_cpu(SceneExpr& lo, SceneExpr& hi) {
+        if (!vector_ahead()) { lo = hi = parse_expr_cpu(); return; }
+        advance();
+        lo = parse_expr_cpu();
+        expect(Tok::Comma, "Expected ','");
+        hi = parse_expr_cpu();
+        expect(Tok::RParen, "Expected ')' closing (lowest, highest)");
+    }
+    /// 1.5 is in seconds, 2b or 1bar in beats.
+    SceneTime parse_time() {
+        SceneTime t{parse_const_float(), false};
+        if (!check(Tok::Ident) || peek(1).kind == Tok::Colon) return t;
+        const std::string unit = peek().text;
+        if (unit == "b" || unit == "beat" || unit == "beats") t.beats = true;
+        else if (unit == "bar" || unit == "bars") { t.beats = true; t.value *= 4.0f; }
+        else if (unit == "ms") t.value *= 0.001f;
+        else if (unit != "s") return t;
+        advance();
+        return t;
+    }
+    void parse_time_range(SceneTime& lo, SceneTime& hi) {
+        if (!match(Tok::LParen)) { lo = hi = parse_time(); return; }
+        lo = parse_time();
+        expect(Tok::Comma, "Expected ','");
+        hi = parse_time();
+        expect(Tok::RParen, "Expected ')' closing (shortest, longest)");
+    }
+    Vec3f parse_const_vector() {
+        if (!check(Tok::LParen)) { const float v = parse_const_float(); return {v, v, v}; }
+        float v[3];
+        parse_const_vec3(v);
+        return {v[0], v[1], v[2]};
+    }
+    /// The body with this `id:`, or -1 for "floor" and such. Bodies have to stand above what names them.
+    int parse_body_name() {
+        const std::string name = check(Tok::String) ? advance().text : expect(Tok::Ident, "Expected the id of a body").text;
+        for (const BodyName& b : data_.bodies) if (b.name == name) return b.body;
+        throw error_at("There is no body with the id '" + name + "' above this line. Give a place `body:` and `id: " + name + "`");
+    }
+
     float parse_const_float() {
         bool neg = false;
         if (match(Tok::Minus)) neg = true;
@@ -516,6 +721,189 @@ private:
         if (!parse_hex_color(tok.text, rgba)) throw error_at("Invalid hex color '" + tok.text + "'");
         // #hex is sRGB. The shader adds light linearly and encodes at the end, so that the color looks as written.
         for (int c = 0; c < 3; ++c) rgb[c] = std::pow(rgba[c], 2.2f);
+    }
+    void parse_color_rgba(float out[4]) {
+        const Token& tok = expect(Tok::Color, "Expected #hex color");
+        if (!parse_hex_color(tok.text, out)) throw error_at("Invalid hex color '" + tok.text + "'");
+        for (int c = 0; c < 3; ++c) out[c] = std::pow(out[c], 2.2f);
+    }
+    bool parse_switch(const char* off, const char* on) {
+        const std::string word = expect(Tok::Ident, "Expected a word").text;
+        if (word != off && word != on) throw error_at(std::string("Expected ") + off + " or " + on);
+        return word == on;
+    }
+
+    SceneEmitter parse_emitter(bool in_scene) {
+        expect(Tok::Ident, "Expected 'emitter'");
+        SceneEmitter e;
+        e.seed = uint32_t(data_.patterns.size() + data_.extras.emitters.size() * 64u + 1u);
+        std::string name;
+        if (check(Tok::Ident) || check(Tok::String)) name = advance().text;
+        else if (!in_scene) throw error_at("An emitter outside of a scene needs a name");
+        expect(Tok::LBrace, "Expected '{' starting emitter block");
+        while (!check(Tok::RBrace) && !check(Tok::End)) {
+            const std::string k = expect(Tok::Ident, "Expected emitter property").text;
+            expect(Tok::Colon, "Expected ':'");
+            if (k == "like") {
+                const std::string other = check(Tok::String) ? advance().text : expect(Tok::Ident, "Expected the name of an emitter").text;
+                const auto found = std::find_if(data_.patterns.begin(), data_.patterns.end(), [&](const SceneEmitter& p) { return p.name == other; });
+                if (found == data_.patterns.end()) throw error_at("There is no emitter '" + other + "' outside of the scene");
+                const uint32_t seed = e.seed;
+                e = *found;
+                e.seed = seed;
+            }
+            else if (k == "on") {
+                if (!in_scene) throw error_at("Only an emitter in a scene can be on a body");
+                e.body = parse_body_name();
+            }
+            else if (k == "pos")       e.pos = parse_expr_vec3_cpu();
+            else if (k == "dir")       e.dir = parse_expr_vec3_cpu();
+            else if (k == "area")      e.area = parse_expr_vec3_cpu();
+            else if (k == "wind")      e.wind = parse_expr_vec3_cpu();
+            else if (k == "rate")      e.rate = std::clamp(parse_const_float(), 0.0f, 100000.0f);
+            else if (k == "burst")     e.burst = std::clamp(parse_const_float(), 0.0f, 100000.0f);
+            else if (k == "at")        e.at = parse_time();
+            else if (k == "every")     e.every = parse_time();
+            else if (k == "until")     e.until = parse_time();
+            else if (k == "life")      parse_time_range(e.life_min, e.life_max);
+            else if (k == "speed")     parse_range_cpu(e.speed_min, e.speed_max);
+            else if (k == "spread")    e.spread = parse_expr_cpu();
+            else if (k == "gravity")   e.gravity = parse_expr_cpu();
+            else if (k == "drag")      e.drag = std::max(parse_const_float(), 0.0f);
+            else if (k == "floor")     { e.floor = parse_const_float(); e.has_floor = true; }
+            else if (k == "bounce")    e.bounce = std::clamp(parse_const_float(), 0.0f, 1.0f);
+            else if (k == "size")      parse_range_cpu(e.size_min, e.size_max);
+            else if (k == "size_end")  e.size_end = parse_expr_cpu();
+            else if (k == "color")     parse_color_rgba(e.color);
+            else if (k == "color_end") { parse_color_rgba(e.color_end); e.has_end = true; if (e.color_end[3] >= 1.0f) e.color_end[3] = 0.0f; }
+            else if (k == "glow")      e.glow = std::max(parse_const_float(), 0.0f);
+            else if (k == "seed")      e.seed = uint32_t(int64_t(std::clamp(parse_const_float(), -1e9f, 1e9f)));
+            else if (k == "shape")     e.disc = parse_switch("glow", "disc");
+            else if (k == "blend")     e.covers = parse_switch("add", "normal");
+            else throw error_at("Unknown emitter property '" + k + "'");
+            match(Tok::Comma); match(Tok::Semicolon);
+        }
+        expect(Tok::RBrace, "Expected '}' closing emitter block");
+        e.name = name;
+        return e;
+    }
+
+    void parse_physics() {
+        advance();
+        if (!data_.bodies.empty()) throw error_at("physics { } has to stand above the bodies");
+        data_.has_physics = true;
+        expect(Tok::LBrace, "Expected '{' starting physics block");
+        SimDef& sim = data_.extras.physics;
+        sim.gravity = {0.0f, -9.8f, 0.0f};
+        std::vector<PlaneDef> planes;
+        while (!check(Tok::RBrace) && !check(Tok::End)) {
+            const std::string k = expect(Tok::Ident, "Expected physics property").text;
+            expect(Tok::Colon, "Expected ':'");
+            if (k == "gravity") {
+                if (check(Tok::LParen)) sim.gravity = parse_const_vector();
+                else sim.gravity = {0.0f, -parse_const_float(), 0.0f};
+            }
+            else if (k == "floor")   { PlaneDef p; p.normal = {0, 1, 0}; p.offset = parse_const_float(); planes.push_back(p); }
+            else if (k == "ceiling") { PlaneDef p; p.normal = {0, -1, 0}; p.offset = -parse_const_float(); planes.push_back(p); }
+            else if (k == "walls") {        // half the width and half the depth of the room
+                float x = 0.0f, z = 0.0f;
+                if (match(Tok::LParen)) {
+                    x = parse_const_float(); expect(Tok::Comma, "Expected ',' in walls: (x, z)");
+                    z = parse_const_float(); expect(Tok::RParen, "Expected ')' in walls: (x, z)");
+                } else x = z = parse_const_float();
+                for (const Vec3f n : {Vec3f{1, 0, 0}, Vec3f{-1, 0, 0}}) { PlaneDef p; p.normal = n; p.offset = -std::fabs(x); planes.push_back(p); }
+                for (const Vec3f n : {Vec3f{0, 0, 1}, Vec3f{0, 0, -1}}) { PlaneDef p; p.normal = n; p.offset = -std::fabs(z); planes.push_back(p); }
+            }
+            else if (k == "bounce")   data_.body_bounce = std::clamp(parse_const_float(), 0.0f, 1.0f);
+            else if (k == "friction") data_.body_friction = std::max(parse_const_float(), 0.0f);
+            else throw error_at("Unknown physics property '" + k + "'");
+            match(Tok::Comma); match(Tok::Semicolon);
+        }
+        expect(Tok::RBrace, "Expected '}' closing physics block");
+        for (PlaneDef& p : planes) { p.bounce = 0.0f; p.friction = data_.body_friction; }
+        sim.planes = std::move(planes);
+    }
+
+    void parse_spring() {
+        advance();
+        SpringDef s;
+        s.a = parse_body_name();
+        bool to = false;
+        if (check(Tok::Ident) || check(Tok::String)) { s.b = parse_body_name(); to = true; }
+        if (match(Tok::LBrace)) {
+            while (!check(Tok::RBrace) && !check(Tok::End)) {
+                const std::string k = expect(Tok::Ident, "Expected spring property").text;
+                expect(Tok::Colon, "Expected ':'");
+                if (k == "to" && !to)     { s.point = parse_const_vector(); to = true; }
+                else if (k == "length")   s.length = std::max(parse_const_float(), 0.0f);
+                else if (k == "freq")     s.freq = std::max(parse_const_float(), 0.0f);
+                else if (k == "damping")  s.damping = std::max(parse_const_float(), 0.0f);
+                else throw error_at("Unknown spring property '" + k + "'");
+                match(Tok::Comma); match(Tok::Semicolon);
+            }
+            expect(Tok::RBrace, "Expected '}' closing spring block");
+        }
+        if (!to) throw error_at("A spring needs a second body, or a point: spring a { to: (0, 3, 0) }");
+        data_.extras.physics.springs.push_back(s);
+    }
+
+    void parse_kick() {
+        advance();
+        SceneKick k;
+        k.body = parse_body_name();
+        expect(Tok::LBrace, "Expected '{' starting kick block");
+        while (!check(Tok::RBrace) && !check(Tok::End)) {
+            const std::string key = expect(Tok::Ident, "Expected kick property").text;
+            expect(Tok::Colon, "Expected ':'");
+            if (key == "at")         k.at = parse_time();
+            else if (key == "every") k.every = parse_time();
+            else if (key == "vel")   k.vel = parse_const_vector();
+            else if (key == "spin")  k.spin = parse_const_vector() * (3.14159265f / 180.0f);
+            else throw error_at("Unknown kick property '" + key + "'");
+            match(Tok::Comma); match(Tok::Semicolon);
+        }
+        expect(Tok::RBrace, "Expected '}' closing kick block");
+        data_.extras.kicks.push_back(k);
+    }
+
+    void parse_post() {
+        advance();
+        expect(Tok::LBrace, "Expected '{' after post");
+        while (!check(Tok::RBrace) && !check(Tok::End)) {
+            const std::string name = expect(Tok::Ident, "Expected the name of an effect").text;
+            ScenePost p;
+            if (!post_op_named(name, p.op)) throw error_at("Unknown effect '" + name + "'");
+            if (p.op == PostOpType::Trail) throw error_at("trail() works only in the post { } of a shot");
+            if (p.op == PostOpType::DepthOfField) p.params = {SceneExpr(-1.0f), SceneExpr(0.4f), SceneExpr(8.0f), SceneExpr(0.0f)};
+            if (p.op == PostOpType::DepthGlow) { p.params = {SceneExpr(0.8f), SceneExpr(2.0f), SceneExpr(12.0f), SceneExpr(1.0f)}; p.color = 0xFFFFFFFFu; }
+            expect(Tok::LParen, "Expected '('");
+            size_t at = 0;
+            while (!check(Tok::RParen) && !check(Tok::End)) {
+                if (check(Tok::Ident) && peek(1).kind == Tok::Colon) {
+                    const std::string key = advance().text;
+                    advance();
+                    if (key == "color" || key == "fill") {
+                        float c[4];
+                        if (!parse_hex_color(expect(Tok::Color, "Expected #hex color").text, c)) throw error_at("Invalid hex color");
+                        const auto byte = [](float v) { return uint8_t(std::lround(v * 255.0f)); };
+                        p.color = pack_rgba(byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3]));
+                    } else {
+                        const int i = post_param_named(p.op, key);
+                        if (i < 0) throw error_at("Unknown option '" + key + "' of " + name + "()");
+                        p.params[size_t(i)] = parse_expr_cpu();
+                    }
+                } else {
+                    SceneExpr e = parse_expr_cpu();
+                    if (at < 4u) p.params[at++] = std::move(e);
+                }
+                if (!match(Tok::Comma)) break;
+            }
+            expect(Tok::RParen, "Expected ')' closing the effect");
+            match(Tok::Comma); match(Tok::Semicolon);
+            if (data_.extras.post.size() >= 16u) throw error_at("At most 16 effects in a scene");
+            data_.extras.post.push_back(std::move(p));
+        }
+        expect(Tok::RBrace, "Expected '}' closing post");
     }
 
     int parse_material(ObjectDef* obj) {
@@ -712,6 +1100,17 @@ private:
                 parse_group(nullptr);
             } else if (kw == "object") {
                 parse_object();
+            } else if (kw == "emitter") {
+                if (data_.extras.emitters.size() >= 32u) throw error_at("At most 32 emitters in a scene");
+                data_.extras.emitters.push_back(parse_emitter(true));
+            } else if (kw == "physics") {
+                parse_physics();
+            } else if (kw == "spring") {
+                parse_spring();
+            } else if (kw == "kick") {
+                parse_kick();
+            } else if (kw == "post") {
+                parse_post();
             } else {
                 data_.inline_nodes.push_back(parse_sdf_node(inline_owner));
             }
@@ -737,11 +1136,44 @@ private:
         if (!data_.obj_index.count(pl.object_name)) {
             throw error_at("Object '" + pl.object_name + "' is not defined or imported");
         }
+        bool        is_body = false;
+        BodyDef     body;
+        std::string body_id;
+        bool        sized = false;
+        body.bounce   = data_.body_bounce;
+        body.friction = data_.body_friction;
+        Vec3f start, turn;
+        const auto needs_number = [&](size_t from, Vec3f& out) {
+            // What the physics move can't also move by itself: its place has to be a number.
+            const size_t back = idx_;
+            idx_ = from;
+            try { out = parse_const_vector(); } catch (const SdfError&) { out = {}; not_numbers_ = true; }
+            if (idx_ != back) not_numbers_ = true;
+            idx_ = back;
+        };
+        not_numbers_ = false;
         if (match(Tok::LBrace)) {
             while (!check(Tok::RBrace) && !check(Tok::End)) {
                 const std::string k = expect(Tok::Ident, "Expected place property").text;
                 expect(Tok::Colon, "Expected ':'");
-                if (k == "color") {
+                const size_t value_at = idx_;
+                if (k == "body") {
+                    const std::string kind = expect(Tok::Ident, "Expected ball or box").text;
+                    if (kind != "ball" && kind != "box") throw error_at("A body is a ball or a box");
+                    body.shape = kind == "ball" ? BodyDef::Ball : BodyDef::Box;
+                    is_body = true;
+                }
+                else if (k == "id")       body_id = check(Tok::String) ? advance().text : expect(Tok::Ident, "Expected a name").text;
+                else if (k == "r")        { body.half = {std::fabs(parse_const_float()), 0, 0}; sized = true; }
+                else if (k == "size")     { const Vec3f v = parse_const_vector(); body.half = {std::fabs(v.x) * 0.5f, std::fabs(v.y) * 0.5f, std::fabs(v.z) * 0.5f}; sized = true; }
+                else if (k == "fixed")    body.fixed = parse_const_float() != 0.0f ? 1u : 0u;
+                else if (k == "vel")      body.vel = parse_const_vector();
+                else if (k == "spin")     body.spin = parse_const_vector() * (3.14159265f / 180.0f);
+                else if (k == "mass")     body.mass = std::max(parse_const_float(), 0.0f);
+                else if (k == "bounce")   body.bounce = std::clamp(parse_const_float(), 0.0f, 1.0f);
+                else if (k == "friction") body.friction = std::max(parse_const_float(), 0.0f);
+                else if (k == "drag")     body.drag = std::max(parse_const_float(), 0.0f);
+                else if (k == "color") {
                     MaterialDef cm{};
                     cm.name = "_place_col";
                     parse_color_rgb(cm.color);
@@ -749,9 +1181,26 @@ private:
                 } else if (!parse_transform_property(k, own)) {
                     throw error_at("Unknown place property '" + k + "'");
                 }
+                else if (k == "pos") needs_number(value_at, start);
+                else if (k == "rot") needs_number(value_at, turn);
                 match(Tok::Comma); match(Tok::Semicolon);
             }
             expect(Tok::RBrace, "Expected '}' closing place block");
+        }
+        if (is_body) {
+            if (groups) throw error_at("A body can't be in a group");
+            if (not_numbers_) throw error_at("The pos and rot of a body are where it starts: plain numbers, without time or other calculations");
+            if (!data_.has_physics) throw error_at("Bodies need physics { } above them in the scene");
+            if (data_.bodies.size() >= Simulation::kMaxBodies) throw error_at("At most " + std::to_string(Simulation::kMaxBodies) + " bodies in a scene");
+            for (const BodyName& b : data_.bodies) if (!body_id.empty() && b.name == body_id) throw error_at("There are two bodies with the id '" + body_id + "'");
+            if (!sized) body.half = {0.5f, 0.5f, 0.5f};
+            if (body.shape == BodyDef::Ball) body.half = {body.half.x, body.half.x, body.half.x};
+            body.pos = start;
+            body.rot = euler_quat(turn);
+            own.has_pos = own.has_rot = false;      // the scale stays: it is only how large it is drawn
+            pl.body = int(data_.extras.physics.bodies.size());
+            data_.bodies.push_back({body_id, pl.body});
+            data_.extras.physics.bodies.push_back(body);
         }
         pl.transforms.push_back(std::move(own));
         data_.places.push_back(std::move(pl));
@@ -792,9 +1241,27 @@ private:
     std::string              base_dir_;
     const Sdf3DFileResolver& resolver_;
     int                      depth_ = 0;
+    bool                     not_numbers_ = false;
 };
 
 // ==================== GLSL Codegen ====================
+
+/// `var` seen from inside of something that is turned. With numbers that stay changeable the sines are worked out here
+/// and not for every step of every ray.
+std::string turned_glsl(const std::string& var, const std::string& x, const std::string& y, const std::string& z) {
+    double dx = 0.0, dy = 0.0, dz = 0.0;
+    if (!live_value(x, dx) || !live_value(y, dy) || !live_value(z, dz)) return "invRotEuler(" + var + ", radians(vec3(" + x + ", " + y + ", " + z + ")))";
+    std::string m;
+    for (const Vec3f axis : {Vec3f{1, 0, 0}, Vec3f{0, 1, 0}, Vec3f{0, 0, 1}}) {
+        const Vec3f to = into_turned(axis, {float(dx), float(dy), float(dz)});
+        for (const float v : {to.x, to.y, to.z}) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "%.8f", double(v));
+            m += (m.empty() ? "" : ", ") + live_lit(text);
+        }
+    }
+    return "mat3(" + m + ") * " + var;
+}
 
 std::string arg_or(const SdfNode& n, const char* k, const char* pos_k, const std::string& def) {
     if (auto it = n.args.find(k); it != n.args.end()) return it->second;
@@ -942,9 +1409,11 @@ void emit_node_glsl(std::ostringstream& os, const SdfNode& n, const std::string&
         os << "    vec3 " << np << " = " << pvar << " - (" << off << ");\n";
         emit_children_union(np, out_var);
     } else if (k == "rotate") {
-        const std::string rot = vec3_arg(n, "rot", "0.0", "0.0", "0.0", true);
         const std::string np = "p" + std::to_string(id_gen++);
-        os << "    vec3 " << np << " = invRotEuler(" << pvar << ", radians(" << rot << "));\n";
+        if (t_live && n.args.count("rot.x")) os << "    vec3 " << np << " = " << turned_glsl(pvar, n.args.at("rot.x"), n.args.at("rot.y"), n.args.at("rot.z")) << ";\n";
+        else if (t_live && n.args.count("_0") && n.args.count("_1") && n.args.count("_2") && !n.args.count("rot"))
+            os << "    vec3 " << np << " = " << turned_glsl(pvar, n.args.at("_0"), n.args.at("_1"), n.args.at("_2")) << ";\n";
+        else os << "    vec3 " << np << " = invRotEuler(" << pvar << ", radians(" << vec3_arg(n, "rot", "0.0", "0.0", "0.0", true) << "));\n";
         emit_children_union(np, out_var);
     } else if (k == "scale") {
         const std::string sc = vec3_arg(n, "s", "1.0", "1.0", "1.0", true);
@@ -1008,12 +1477,19 @@ void emit_node_glsl(std::ostringstream& os, const SdfNode& n, const std::string&
     }
 }
 
+constexpr const char* kLiveDeclaration = "//live\n";
+
 std::string build_glsl(const SceneData& data) {
     std::ostringstream os;
     os << R"GLSL(#version 330 core
 in vec2 vUV;
-out vec4 oColor;
-
+)GLSL";
+    const SceneExtras& extras = data.extras;
+    const bool depth = !extras.post.empty();
+    os << (depth ? "layout(location = 0) out vec4 oColor;\nlayout(location = 1) out vec4 oDepth;\n" : "out vec4 oColor;\n");
+    os << kLiveDeclaration;
+    if (extras.moves()) os << "layout(std140) uniform MaslMoving { vec4 uMoving[" << SceneExtras::kMaxMoving << "]; };\n";
+    os << R"GLSL(
 uniform float uTime;
 uniform vec2  uResolution;
 uniform vec4  uParams[4];
@@ -1163,6 +1639,17 @@ vec2 opSmoothInt(vec2 a, vec2 b, float k) {
 }
 )GLSL";
 
+    if (!extras.physics.bodies.empty()) {
+        os << R"GLSL(
+vec3 outOfBody(vec3 p, int at) {
+    vec4 q = uMoving[at + 1];
+    p -= uMoving[at].xyz;
+    vec3 t = 2.0 * cross(-q.xyz, p);
+    return p + q.w * t + cross(-q.xyz, t);
+}
+)GLSL";
+    }
+
     // Emit object SDF functions
     int id_gen = 0;
     for (size_t oi = 0; oi < data.objects.size(); ++oi) {
@@ -1189,6 +1676,7 @@ vec2 opSmoothInt(vec2 a, vec2 b, float k) {
         const std::string pv = "q" + std::to_string(pi);
         const std::string dv = "d" + std::to_string(pi);
         os << "    vec3 " << pv << " = p;\n";
+        if (pl.body >= 0) os << "    " << pv << " = outOfBody(" << pv << ", " << pl.body * 2 << ");\n";
         std::string shrink; // distances inside a scaled space have to be scaled back
         for (size_t ti = 0; ti < pl.transforms.size(); ++ti) {
             const auto& t = pl.transforms[ti];
@@ -1196,8 +1684,7 @@ vec2 opSmoothInt(vec2 a, vec2 b, float k) {
                 os << "    " << pv << " -= vec3(" << t.pos[0] << ", " << t.pos[1] << ", " << t.pos[2] << ");\n";
             }
             if (t.has_rot) {
-                os << "    " << pv << " = invRotEuler(" << pv << ", radians(vec3("
-                   << t.rot[0] << ", " << t.rot[1] << ", " << t.rot[2] << ")));\n";
+                os << "    " << pv << " = " << turned_glsl(pv, t.rot[0], t.rot[1], t.rot[2]) << ";\n";
             }
             if (t.has_scale) {
                 const std::string sv = "sc" + std::to_string(pi) + "_" + std::to_string(ti);
@@ -1230,8 +1717,8 @@ vec2 opSmoothInt(vec2 a, vec2 b, float k) {
         const auto& m = data.materials[mi];
         os << "    " << (mi == 0 ? "if" : "else if") << " (id == " << mi << ") { "
            << "col = " << vec3_lit(m.color) << "; style = " << m.style
-           << "; glow = " << fmt_f(m.glow) << "; rough = " << fmt_f(m.roughness)
-           << "; metal = " << fmt_f(m.metallic) << "; }\n";
+           << "; glow = " << num_lit(m.glow) << "; rough = " << num_lit(m.roughness)
+           << "; metal = " << num_lit(m.metallic) << "; }\n";
     }
     os << "}\n";
 
@@ -1280,6 +1767,34 @@ vec3 evalLight(vec3 n, vec3 v, vec3 baseCol, int style, float rough, float metal
     vec3 diff = baseCol * (1.0 - metal * 0.65) * ndl;
     return (diff + lcol * spec) * lcol * lint * sh;
 }
+)GLSL";
+    if (!extras.emitters.empty()) {
+        os << "const int kEmitters = " << extras.emitters.size() << ", kEmitterAt = " << extras.physics.bodies.size() * 2u << ";\n";
+        os << R"GLSL(
+vec3 withParticles(vec3 col, vec3 ro, vec3 rd, float far, float fog) {
+    for (int e = 0; e < kEmitters; ++e) {
+        vec4 head = uMoving[kEmitterAt + e * 2], around = uMoving[kEmitterAt + e * 2 + 1];
+        vec3 o = around.xyz - ro;
+        float along = dot(o, rd);
+        if (head.y < 0.5 || along < -around.w || dot(o, o) - along * along > around.w * around.w) continue;
+        int first = int(head.x), count = int(head.y);
+        for (int i = 0; i < count; ++i) {
+            vec4 p = uMoving[first + i * 2];
+            vec3 d = p.xyz - ro;
+            float t = dot(d, rd), r2 = dot(d, d) - t * t;
+            if (t < 0.02 || r2 >= p.w * p.w) continue;
+            vec4 c = uMoving[first + i * 2 + 1];
+            float q = sqrt(max(r2, 0.0)) / p.w;
+            float a = head.z > 0.5 ? 1.0 - smoothstep(0.85, 1.0, q) : (1.0 - q) * (1.0 - q);
+            a *= c.a * clamp((far - t) / p.w + 0.5, 0.0, 1.0) * exp(-t * fog);
+            col = head.w > 0.5 ? mix(col, c.rgb, a) : col + c.rgb * a;
+        }
+    }
+    return col;
+}
+)GLSL";
+    }
+    os << R"GLSL(
 void main() {
     // MASL draw_shader_rect uses top-left vUV=(0,0); flip Y so +Y is world up.
     vec2 ndc = vec2(vUV.x * 2.0 - 1.0, 1.0 - vUV.y * 2.0);
@@ -1306,7 +1821,7 @@ void main() {
     float skyT = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 skyCol = mix()GLSL" << vec3_lit(data.sky_bottom) << ", " << vec3_lit(data.sky_top) << R"GLSL(, skyT);
     vec3 fogCol = )GLSL" << vec3_lit(data.fog_color) << R"GLSL(;
-    float fogDens = )GLSL" << fmt_f(data.fog_density) << R"GLSL(;
+    float fogDens = )GLSL" << num_lit(data.fog_density) << R"GLSL(;
 
     float t = 0.0;
     float hitMat = 0.0;
@@ -1373,7 +1888,7 @@ void main() {
         }
         const std::string shv = (li == 0) ? "calcShadow(p + n * 0.015, " + ldv + ")" : "1.0";
         os << "                acc += evalLight(n, v, baseCol, style, rough, metal, "
-           << ldv << ", " << vec3_lit(l.color) << ", " << fmt_f(l.intensity) << ", " << shv << ");\n";
+           << ldv << ", " << vec3_lit(l.color) << ", " << num_lit(l.intensity) << ", " << shv << ");\n";
     }
 
     os << R"GLSL(
@@ -1388,6 +1903,7 @@ void main() {
     }
 
 )GLSL";
+    if (!extras.emitters.empty()) os << "    if (shadingMode == 0) col = withParticles(col, ro, rd, hit ? t : 1e4, fogDens);\n";
     if (data.aces) os << "    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);\n";
     os << R"GLSL(
     // Optional XZ reference grid (for interactive 3D viewport)
@@ -1414,8 +1930,9 @@ void main() {
         col = mix(col, uParams[3].xyz, 1.0 - smoothstep(1.6 * pixel, 2.8 * pixel, beside));
     }
     oColor = vec4(col, 1.0);
-}
 )GLSL";
+    if (depth) os << "    oDepth = vec4(hit ? t * dot(rd, fwd) : 1000.0, length(ta - ro), 0.0, 1.0);\n";
+    os << "}\n";
     return os.str();
 }
 
@@ -1432,8 +1949,13 @@ bool is_msscene_path(std::string_view path) noexcept {
 Sdf3DCompileResult compile_sdf3d(std::string_view src,
                                  bool is_scene,
                                  const std::string& base_dir,
-                                 const Sdf3DFileResolver& resolver) {
+                                 const Sdf3DFileResolver& resolver,
+                                 bool live) {
     Sdf3DCompileResult res{};
+    struct Mode {
+        explicit Mode(bool on) { t_live = on; }
+        ~Mode() { t_live = false; }
+    } const mode(live);
     try {
         SceneData data{};
         // Default material slot 0 so unstyled primitives always shade nicely
@@ -1445,11 +1967,15 @@ Sdf3DCompileResult compile_sdf3d(std::string_view src,
         Parser parser(tokenize(src), data, base_dir, resolver);
         parser.parse_file(is_scene);
 
-        if (data.places.empty() && data.inline_nodes.empty()) {
+        if (data.places.empty() && data.inline_nodes.empty() && data.extras.emitters.empty()) {
             throw SdfError("3D SDF scene/object contains nothing to render");
         }
         res.name = data.name.empty() ? (is_scene ? "scene" : "object") : data.name;
-        res.glsl = build_glsl(data);
+        res.extras = data.extras;
+        res.glsl = place_live_numbers(build_glsl(data), res.extras.live);
+        const size_t at = res.glsl.find(kLiveDeclaration);
+        res.glsl.replace(at, std::char_traits<char>::length(kLiveDeclaration), res.extras.live.empty() ? std::string("\n")
+            : "layout(std140) uniform MaslLive { vec4 uLive[" + std::to_string((res.extras.live.size() + 3u) / 4u) + "]; };\n");
         res.imported_files = std::move(data.imported_files);
         res.ok = true;
     } catch (const std::exception& e) {

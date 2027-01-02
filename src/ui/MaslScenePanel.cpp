@@ -37,7 +37,7 @@ std::string capital(std::string s) {
     return s;
 }
 std::string blockTitle(const SourceBlock& b) {
-    const char* kind = b.kind == "param" ? "Values of the shader" : b.kind == "camera3d" ? "Camera" : b.kind == "place" ? "Object" : b.kind == "shape" ? "" : nullptr;
+    const char* kind = b.kind == "param" ? "Values of the shader" : b.kind == "camera3d" ? "Camera" : b.kind == "place" ? "Object" : b.kind == "shape" || b.kind == "effect" ? "" : b.kind == "emitter" ? "Particles" : b.kind == "physics" ? "Gravity and ground" : nullptr;
     const std::string what = kind ? kind : capital(b.kind);
     return what.empty() ? capital(b.name) : b.name.empty() ? what : what + ": " + b.name;
 }
@@ -55,12 +55,25 @@ std::string niceFieldName(const SourceBlock& block, const std::string& name) {
     if (name == "r1") return "Radius below";
     if (name == "r2") return "Radius above";
     if (name == "scale") return "Size";
+    if (name == "size" && block.kind == "place") return "Body size";
+    if (name == "r" && block.kind == "place") return "Body radius";
+    if (name == "body") return "Falls as a";
+    if (name == "vel") return block.kind == "kick" ? "Push" : "First push";
+    if (name == "freq") return "Stiffness";
+    if (name == "rate") return "Per second";
+    if (name == "burst") return "At once";
+    if (name == "area") return "Area";
+    if (name == "size_end") return "Size at the end";
+    if (name == "color_end") return "Color at the end";
     return capital(name);
 }
 std::string niceWord(const std::string& w) {
     if (w == "pbr") return "Natural";
     if (w == "directional") return "Sun";
     if (w == "point") return "Lamp";
+    if (w == "glow") return "Soft";
+    if (w == "add") return "Shines";
+    if (w == "normal") return "Covers";
     return capital(w);
 }
 } // namespace
@@ -307,6 +320,29 @@ void MaslStudioView::renderSceneAddMenu() {
         if (!room) ImGui::TextDisabled("A scene can have 8 lights.");
         ImGui::EndMenu();
     }
+    if (ImGui::BeginMenu("Particles")) {
+        for (const auto& e : melovio::state::sceneEmitters()) {
+            if (ImGui::MenuItem(e.name)) addToScene([&](std::string& t, const Vec3& p) { return melovio::state::addSceneEmitter(t, e, p); }, nullptr);
+            hint(e.about);
+        }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Effects")) {
+        struct Effect { const char* name; const char* code; const char* about; };
+        static constexpr std::array<Effect, 7> kEffects = {{
+            {"Glow", "bloom(threshold: 0.7, intensity: 0.8, radius: 12)", "Bright things glow"},
+            {"Depth of field", "dof(focus: 5.0, range: 0.4, blur: 8)", "Sharp at one distance from the camera, soft before and behind it"},
+            {"Glow in the distance", "depth_glow(strength: 0.6, near: 4, far: 14)", "Light that gets stronger with the distance, like mist"},
+            {"Dark corners", "vignette(strength: 0.5)", "Darker towards the corners"},
+            {"Color", "grade(sat: 1.1, hue: 0, contrast: 1.05, lift: 0)", "Strength, tint and contrast of all colors"},
+            {"Film grain", "grain(amount: 0.05)", "Fine noise that moves"},
+            {"Few colors", "posterize(levels: 6)", "Like a printed poster"}}};
+        for (const auto& e : kEffects) {
+            if (ImGui::MenuItem(e.name)) addToScene([&](std::string& t, const Vec3&) { return melovio::state::addSceneEffect(t, e.code); }, nullptr);
+            hint(e.about);
+        }
+        ImGui::EndMenu();
+    }
     ImGui::Separator();
     if (ImGui::MenuItem("Object from a file (.msobj)...")) {
         studio_.dialogs.open(melovio::app::files::msobj, [this](const std::string& f) {
@@ -342,7 +378,7 @@ void MaslStudioView::duplicateSelectedSceneItem(MaslScriptTab& tab) {
     if (chosen < 0) return;
     if (items[static_cast<std::size_t>(chosen)].kind == "light" && countLights(items) >= kMostLights) { studio_.complain("A scene can have 8 lights."); return; }
     const int copy = melovio::state::duplicateSceneItem(tab.text, chosen, {1.0f, 0.0f, 0.0f});
-    if (copy < 0) { studio_.complain("Only objects and lights can be duplicated here."); return; }
+    if (copy < 0) { studio_.complain("Only objects, lights and particles can be duplicated here."); return; }
     selectSceneItem(tab, copy);
     sourceChanged(tab);
 }
@@ -352,7 +388,8 @@ void MaslStudioView::removeSelectedSceneItem(MaslScriptTab& tab) {
     const int chosen = selectedSceneItem(tab, items.size());
     if (chosen < 0) return;
     const std::string& kind = items[static_cast<std::size_t>(chosen)].kind;
-    if (kind != "place" && kind != "light" && kind != "group" && kind != "shape") return;
+    if (kind == "scene" || kind == "object" || kind == "camera3d" || kind == "sky" || kind == "fog" || kind == "material") return;
+    if (kind == "physics" && std::any_of(items.begin(), items.end(), [](const SceneItem& i) { return i.field("body") != nullptr; })) { studio_.complain("Objects of this scene still fall. Let them stand still first."); return; }
     if (!melovio::state::removeSceneItem(tab.text, chosen)) return;
     selected_block_ = -1;
     sourceChanged(tab);
@@ -400,7 +437,7 @@ bool MaslStudioView::renderSceneControls(MaslScriptTab& tab) {
         ImGui::EndPopup();
         if (tabs_.size() != size || tab.uid != before || items.size() != melovio::state::readScene(tab.text).size()) return true;
     }
-    const auto listed = [](const SceneItem& i) { return i.kind != "scene" && i.kind != "object"; };
+    const auto listed = [](const SceneItem& i) { return i.kind != "scene" && i.kind != "object" && i.kind != "post"; };
     const auto inside = [&](int i, std::string_view kind) { for (; i >= 0; i = items[static_cast<std::size_t>(i)].parent) if (items[static_cast<std::size_t>(i)].kind == kind) return true; return false; };
     const auto shown = [&](std::size_t i) { return listed(items[i]) && !inside(items[i].parent, "object") && !inside(items[i].parent, "shape"); };
     const auto rows = std::count_if(items.begin(), items.end(), [&](const SceneItem& i) { return shown(static_cast<std::size_t>(&i - items.data())); });
@@ -415,15 +452,15 @@ bool MaslStudioView::renderSceneControls(MaslScriptTab& tab) {
         ImGui::PushID(static_cast<int>(i));
         if (depth) ImGui::Indent(static_cast<float>(depth) * 12.0f);
         const ImVec2 at = ImGui::GetCursorScreenPos();
-        const ImVec4 color = it.kind == "light" ? melovio::app::palette::kAccentKeyframe : it.kind == "place" ? melovio::app::palette::kAccentPrimary
+        const ImVec4 color = it.kind == "light" || it.kind == "emitter" ? melovio::app::palette::kAccentKeyframe : it.kind == "place" ? melovio::app::palette::kAccentPrimary
                            : it.kind == "camera3d" ? melovio::app::palette::kAccentAnimate : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
         const float h = ImGui::GetTextLineHeight();
-        const std::string name = it.kind == "place" || it.kind == "light" ? capital(it.name.empty() ? it.kind : it.name) : blockTitle(it);
+        const std::string name = it.kind == "place" || it.kind == "light" || (it.kind == "emitter" && !it.name.empty()) ? capital(it.name.empty() ? it.kind : it.name) : blockTitle(it);
         if (ImGui::Selectable(("    " + name + "##row").c_str(), static_cast<int>(i) == chosen)) { chosen = static_cast<int>(i); selectSceneItem(tab, chosen); }
         ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(at.x + h * 0.4f, at.y + h * 0.5f), h * 0.22f, ImGui::ColorConvertFloat4ToU32(color));
         if (ImGui::BeginPopupContextItem("##rowmenu")) {
             selectSceneItem(tab, static_cast<int>(i));
-            if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, it.kind == "place" || it.kind == "light")) ask = Ask::Copy;
+            if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, it.kind == "place" || it.kind == "light" || it.kind == "emitter")) ask = Ask::Copy;
             if (ImGui::MenuItem("Delete", "Del", false, it.kind != "camera3d" && it.kind != "sky" && it.kind != "fog" && it.kind != "material")) ask = Ask::Remove;
             if (ImGui::MenuItem("Show it in the script")) { tab.editor.goToLine(it.line); ImGui::SetWindowFocus("###MASL Script Editor"); }
             ImGui::EndPopup();
@@ -458,6 +495,35 @@ bool MaslStudioView::renderSceneControls(MaslScriptTab& tab) {
         adds("scale", "+ Size", "(1.0, 1.0, 1.0)");
         if (it.kind == "place" && melovio::state::sceneObjectOf(items, chosen) < 0) { adds("color", "+ Color", "#38D9C8"); hint("One color for all of it, in place of its own."); }
         if (added) ImGui::NewLine();
+        const bool body = it.field("body") != nullptr;
+        if (it.kind == "place" && !inside(it.parent, "group")) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Physics");
+            bool next = !body;      // three buttons go below the word
+            const auto does = [&](const char* label, const char* about, const std::function<bool()>& what) {
+                if (next) ImGui::SameLine();
+                next = true;
+                if (ImGui::SmallButton(label) && !changed && what()) changed = true;
+                hint(about);
+            };
+            if (!body) does("Falls", "Falls, bounces and pushes other things that fall. Where it stands now is where it starts.", [&] {
+                if (melovio::state::makeSceneBody(tab.text, chosen, {}, sceneClock())) {
+                    // The scene may have got gravity and a ground above it.
+                    const auto now = melovio::state::readScene(tab.text).size();
+                    selectSceneItem(tab, chosen + static_cast<int>(now) - static_cast<int>(items.size()));
+                    return true;
+                }
+                studio_.complain("This can't fall: it is a floor without an end, or its place is computed.");
+                return false;
+            });
+            else {
+                does("Stands still", "No physics for this one any more", [&] { melovio::state::freeSceneBody(tab.text, chosen); return true; });
+                does("On a spring", "Hangs from a point above it", [&] { const int made = melovio::state::addSceneSpring(tab.text, chosen); if (made >= 0) selectSceneItem(tab, made); return made >= 0; });
+                does("Jumps", "Gets a push up with every bar", [&] { const int made = melovio::state::addSceneKick(tab.text, chosen); if (made >= 0) selectSceneItem(tab, made); return made >= 0; });
+                ImGui::TextDisabled("Its place is where it starts.");
+            }
+        }
+        if (!body) {
         using melovio::state::SceneMotion;
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Movement");
@@ -470,6 +536,7 @@ bool MaslStudioView::renderSceneControls(MaslScriptTab& tab) {
         moves("Float", SceneMotion::Bob, "Goes up and down");
         moves("Bass", SceneMotion::Pulse, "Grows with the bass of the music");
         moves("Stop", SceneMotion::Still, "Stays the way it is at this moment");
+        }
     }
     if (it.kind == "place" && !changed) {
         const int object = melovio::state::sceneObjectOf(items, chosen);
@@ -651,7 +718,7 @@ bool MaslStudioView::renderSceneHandles(const SceneCamera& cam, ImVec2 image_min
     int lamp_hit = -1;
     float least = 14.0f;
     for (std::size_t i = 0u; i < items.size(); ++i) {
-        if (items[i].kind != "light" || !items[i].field("pos")) continue;
+        if ((items[i].kind != "light" && items[i].kind != "emitter") || !items[i].field("pos")) continue;
         ImVec2 c;
         if (!project(melovio::state::scenePosition(tab->text, items, static_cast<int>(i), clock), c)) continue;
         const ImU32 gold = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentKeyframe);
@@ -664,14 +731,14 @@ bool MaslStudioView::renderSceneHandles(const SceneCamera& cam, ImVec2 image_min
     }
 
     const bool movable = chosen >= 0 && (items[static_cast<std::size_t>(chosen)].kind == "place" || items[static_cast<std::size_t>(chosen)].kind == "group" ||
-                                         (items[static_cast<std::size_t>(chosen)].kind == "light" && items[static_cast<std::size_t>(chosen)].field("pos")));
+                                         ((items[static_cast<std::size_t>(chosen)].kind == "light" || items[static_cast<std::size_t>(chosen)].kind == "emitter") && items[static_cast<std::size_t>(chosen)].field("pos")));
     ImVec2 c;
     if (movable) {
         const auto& it = items[static_cast<std::size_t>(chosen)];
         const Vec3 at = melovio::state::scenePosition(tab->text, items, chosen, clock);
         const Vec3 to{at[0] - cam.pos[0], at[1] - cam.pos[1], at[2] - cam.pos[2]};
         const float reach = std::max(0.1f, dot(to, cam.forward)) * 0.2f;       // the same size on the screen from everywhere
-        const int tool = it.kind == "light" ? 0 : scene_tool_;
+        const int tool = it.kind == "light" || it.kind == "emitter" ? 0 : scene_tool_;
         if (project(at, c)) {
             const auto active = [&](SceneDrag::What what, int axis) { return drag.what == what && drag.axis == axis; };
             if (tool == 1) {

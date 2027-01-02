@@ -386,7 +386,7 @@ int main(int argc, char* argv[]) {
         } else if (ext == ".wvb" || ext == ".mvc" || ext == ".wvc") {
             vocal_view.assignExternalVoicebank(path);
             dockspace.go(Tab::Voice);
-        } else if (ext == ".masl" || ext == ".mssl" || ext == ".msobj" || ext == ".msscene") {
+        } else if (ext == ".masl" || ext == ".mssl" || ext == ".msobj" || ext == ".msscene" || ext == ".msprt") {
             masl_view.openScriptFromFile(path, ext == ".masl");
             dockspace.go(Tab::Animate);
         } else if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga") {

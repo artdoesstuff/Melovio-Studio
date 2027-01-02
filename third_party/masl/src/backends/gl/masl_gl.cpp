@@ -2,6 +2,10 @@
 #include "stb_image.h"
 
 #include "masl_gl.hpp"
+#include "../../compiler/pack.hpp"
+#include "../../sim/scene.hpp"
+#include <filesystem>
+#include <system_error>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -52,6 +56,10 @@
     X(void, glFramebufferTexture2D, (GLenum target, GLenum att, GLenum textarget, GLuint tex, GLint level)) \
     X(void, glBlitFramebuffer, (GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter)) \
     X(void, glActiveTexture, (GLenum texture)) \
+    X(void, glBindBufferBase, (GLenum target, GLuint index, GLuint buffer)) \
+    X(GLuint, glGetUniformBlockIndex, (GLuint program, const GLchar* name)) \
+    X(void, glUniformBlockBinding, (GLuint program, GLuint block, GLuint binding)) \
+    X(void, glDrawBuffers, (GLsizei n, const GLenum* bufs)) \
     X(void, glBlendFuncSeparate, (GLenum sRGB, GLenum dRGB, GLenum sA, GLenum dA)) \
     X(void, glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instancecount)) \
     X(void, glGenerateMipmap, (GLenum target)) \
@@ -131,6 +139,10 @@
   #define glFramebufferTexture2D masl_gl_loader::p_glFramebufferTexture2D
   #define glBlitFramebuffer     masl_gl_loader::p_glBlitFramebuffer
   #define glActiveTexture       masl_gl_loader::p_glActiveTexture
+  #define glBindBufferBase      masl_gl_loader::p_glBindBufferBase
+  #define glGetUniformBlockIndex masl_gl_loader::p_glGetUniformBlockIndex
+  #define glUniformBlockBinding masl_gl_loader::p_glUniformBlockBinding
+  #define glDrawBuffers         masl_gl_loader::p_glDrawBuffers
   #define glBlendFuncSeparate   masl_gl_loader::p_glBlendFuncSeparate
   #define glDrawArraysInstanced masl_gl_loader::p_glDrawArraysInstanced
   #define glGenerateMipmap      masl_gl_loader::p_glGenerateMipmap
@@ -164,6 +176,9 @@
   #define GL_READ_FRAMEBUFFER 0x8CA8
   #define GL_DRAW_FRAMEBUFFER 0x8CA9
   #define GL_COLOR_ATTACHMENT0 0x8CE0
+  #define GL_COLOR_ATTACHMENT1 0x8CE1
+  #define GL_UNIFORM_BUFFER 0x8A11
+  #define GL_INVALID_INDEX 0xFFFFFFFFu
   #define GL_CLAMP_TO_EDGE 0x812F
   #define GL_LINEAR_MIPMAP_LINEAR 0x2703
   #define GL_TEXTURE0 0x84C0
@@ -207,6 +222,10 @@
     X(void, glFramebufferTexture2D, (GLenum target, GLenum att, GLenum textarget, GLuint tex, GLint level)) \
     X(void, glBlitFramebuffer, (GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter)) \
     X(void, glActiveTexture, (GLenum texture)) \
+    X(void, glBindBufferBase, (GLenum target, GLuint index, GLuint buffer)) \
+    X(GLuint, glGetUniformBlockIndex, (GLuint program, const GLchar* name)) \
+    X(void, glUniformBlockBinding, (GLuint program, GLuint block, GLuint binding)) \
+    X(void, glDrawBuffers, (GLsizei n, const GLenum* bufs)) \
     X(void, glBlendFuncSeparate, (GLenum sRGB, GLenum dRGB, GLenum sA, GLenum dA)) \
     X(void, glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instancecount)) \
     X(void, glGenerateMipmap, (GLenum target)) \
@@ -1499,6 +1518,69 @@ void main() {
 }
 )GLSL";
 
+// The effects that need to know how far away things are. uDepth: (distance, or 1000 for the sky; distance of what the camera looks at)
+const char* kDepthFS = R"GLSL(
+#version 330 core
+uniform sampler2D uTex;
+uniform sampler2D uDepth;
+uniform vec2      uResolution;
+uniform int       uOp;
+uniform vec4      uColor;
+uniform vec4      uParams;
+in vec2 vUV;
+out vec4 oColor;
+
+float unsharp(float depth, float focus) {
+    float fade = uParams.w > 0.0 ? uParams.w : max(focus * 0.6, 0.5);
+    return smoothstep(0.0, 1.0, (abs(depth - focus) - uParams.y) / fade) * uParams.z;
+}
+
+void main() {
+    vec4 col = texture(uTex, vUV);
+    vec4 deep = texture(uDepth, vUV);
+    if (uOp == 17) {
+        float focus = uParams.x < 0.0 ? deep.y : uParams.x;
+        float here = unsharp(deep.x, focus), most = max(uParams.z, 0.0);
+        if (most < 0.5) { oColor = col; return; }
+        vec3 sum = col.rgb;
+        float n = 1.0;
+        for (int i = 1; i <= 64; ++i) {
+            float r = sqrt(float(i) / 64.0) * most, turn = float(i) * 2.39996323;
+            vec2 at = vUV + vec2(cos(turn), sin(turn)) * r / uResolution;
+            float d = texture(uDepth, at).x, blur = unsharp(d, focus);
+            if (d > deep.x) blur = min(blur, here * 2.0);   // what lies behind does not run over what is sharp
+            float w = smoothstep(r - 0.5, r + 0.5, blur);
+            sum += mix(sum / n, texture(uTex, at).rgb, w);
+            n += 1.0;
+        }
+        oColor = vec4(sum / n, col.a);
+    } else {
+        float w = deep.x > 500.0 ? 0.0 : smoothstep(min(uParams.y, uParams.z - 1e-3), uParams.z, deep.x);
+        vec3 c = clamp(col.rgb, 0.0, 1.0);
+        oColor = vec4(c * uColor.rgb * (w * max(c.r, max(c.g, c.b))), 1.0);
+    }
+}
+)GLSL";
+
+// A 3D scene with its effects, where the scene's own shader would have drawn.
+const char* kScenePictureFS = R"GLSL(
+#version 330 core
+uniform sampler2D uTex;
+uniform sampler2D uMaslClipTex;
+uniform int       uMaslHasClip;
+uniform vec2      uMaslTarget;
+in vec2 vUV;
+out vec4 oColor;
+void main() {
+    oColor = vec4(texture(uTex, vec2(vUV.x, 1.0 - vUV.y)).rgb, 1.0);
+    if (uMaslHasClip != 0) {
+        float m = texture(uMaslClipTex, gl_FragCoord.xy / max(uMaslTarget, vec2(1.0))).r;
+        oColor.a = (uMaslHasClip == 2) ? (1.0 - m) : m;
+    }
+    if (oColor.a <= 0.001) discard;
+}
+)GLSL";
+
 const char* kTransitionFS = R"GLSL(
 #version 330 core
 uniform sampler2D uShotA;
@@ -1620,6 +1702,9 @@ OpenGLRenderer::OpenGLRenderer(uint32_t width, uint32_t height)
     trans_prog_ = compile_program(kFullScreenVS, kTransitionFS);
     blur_prog_  = compile_program(kFullScreenVS, kBlurFS);
     shade_prog_ = compile_program(kFullScreenVS, kShadeFS);
+    depth_prog_ = compile_program(kFullScreenVS, kDepthFS);
+    picture_prog_ = compile_program(kShaderRectVS, kScenePictureFS);
+    glGenBuffers(2, scene_ubo_);
 
     cache_uniform_locations();
     create_fallback_font_atlas();
@@ -1639,6 +1724,9 @@ OpenGLRenderer::~OpenGLRenderer() {
     glDeleteProgram(blur_prog_);
     for (auto& cs : custom_shaders_) { if (cs.prog) { glDeleteProgram(cs.prog); cs.prog = 0; } }
     glDeleteProgram(shade_prog_);
+    glDeleteProgram(depth_prog_);
+    glDeleteProgram(picture_prog_);
+    glDeleteBuffers(2, scene_ubo_);
     glDeleteTextures(1, &fallback_tex_);
     glDeleteTextures(1, &font_tex_);
     glDeleteTextures(1, &aux_tbo_tex_);
@@ -1710,6 +1798,7 @@ bool OpenGLRenderer::upload_image_rgba(uint32_t asset_id, uint32_t width, uint32
     if (!asset_textures_[asset_id]) {
         glGenTextures(1, &asset_textures_[asset_id]);
     }
+    picture_from_[asset_id] = {};
     glBindTexture(GL_TEXTURE_2D, asset_textures_[asset_id]);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
@@ -1725,15 +1814,30 @@ bool OpenGLRenderer::load_image_file(uint32_t asset_id, const char* file_path) {
     if (!file_path || asset_id >= MAX_ASSETS) return false;
     int w = 0, h = 0, channels = 0;
     stbi_set_flip_vertically_on_load(0);
-    uint8_t* pixels = stbi_load(file_path, &w, &h, &channels, 4);
+    const bool inside = is_picture_data(file_path);
+    PictureFrom from;
+    from.path = file_path;
+    std::error_code no_time, no_size;
+    if (!inside) {
+        from.time = static_cast<int64_t>(std::filesystem::last_write_time(from.path, no_time).time_since_epoch().count());
+        from.size = std::filesystem::file_size(from.path, no_size);
+    }
+    const bool known = !no_time && !no_size;
+    if (const PictureFrom& last = picture_from_[asset_id]; known && !last.path.empty() && last.path == from.path && last.time == from.time && last.size == from.size) return last.ok;
+    std::vector<uint8_t> bytes;
+    uint8_t* pixels = !inside ? stbi_load(file_path, &w, &h, &channels, 4)
+                    : picture_bytes(file_path, bytes) ? stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &channels, 4) : nullptr;
     if (!pixels || w <= 0 || h <= 0) {
         if (pixels) stbi_image_free(pixels);
         std::fprintf(stderr, "[MASL GL] Failed to load image '%s': %s\n",
-                     file_path, stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
+                     inside ? "(in the script)" : file_path, stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
+        if (known) picture_from_[asset_id] = std::move(from);
         return false;
     }
     bool ok = upload_image_rgba(asset_id, static_cast<uint32_t>(w), static_cast<uint32_t>(h), pixels);
     stbi_image_free(pixels);
+    from.ok = ok;
+    if (ok && known) picture_from_[asset_id] = std::move(from);
     return ok;
 }
 
@@ -1874,6 +1978,9 @@ void OpenGLRenderer::destroy_targets() {
     if (bloom_a_fbo_) { glDeleteFramebuffers(1, &bloom_a_fbo_); glDeleteTextures(1, &bloom_a_tex_); }
     if (bloom_b_fbo_) { glDeleteFramebuffers(1, &bloom_b_fbo_); glDeleteTextures(1, &bloom_b_tex_); }
     if (trail_fbo_)   { glDeleteFramebuffers(1, &trail_fbo_);   glDeleteTextures(1, &trail_tex_); }
+    if (space_fbo_)   { glDeleteFramebuffers(1, &space_fbo_);   glDeleteTextures(1, &space_tex_); glDeleteTextures(1, &space_depth_tex_); }
+    if (space_out_fbo_) { glDeleteFramebuffers(1, &space_out_fbo_); glDeleteTextures(1, &space_out_tex_); }
+    space_fbo_ = space_tex_ = space_depth_tex_ = space_out_fbo_ = space_out_tex_ = 0;
     layer_fbo_ = scene_fbo_ = shot_b_fbo_ = ping_fbo_ = temp_fbo_ = clip_fbo_ = bloom_a_fbo_ = bloom_b_fbo_ = trail_fbo_ = 0;
     layer_tex_ = scene_tex_ = shot_b_tex_ = ping_tex_ = temp_tex_ = clip_tex_ = bloom_a_tex_ = bloom_b_tex_ = trail_tex_ = 0;
 }
@@ -1907,22 +2014,58 @@ OpenGLRenderer::CustomShaderSlot* OpenGLRenderer::get_custom_shader(const FrameP
 }
 
 void OpenGLRenderer::draw_shader_rect(const FramePacket& pkt, const DrawCmd& cmd,
-                                      const float cam[6], int has_clip, bool is_clip_pass) {
+                                      const float cam[6], int has_clip, bool is_clip_pass, uint32_t target_fbo) {
     if (!pkt.aux_vec4 || cmd.stroke_color + 6u > pkt.aux_count) return;
     CustomShaderSlot* slot = get_custom_shader(pkt, cmd.asset_id, true);
     if (!slot) return;
     const uint32_t prog = slot->prog;
     auto loc = [prog](const char* name) { return glGetUniformLocation(prog, name); };
 
+    const AuxVec4* aux = pkt.aux_vec4 + cmd.stroke_color;
+
+    // What a 3D scene has beyond its parameters: effects, and where its bodies and particles are.
+    std::vector<PostPass> effects;
+    const AuxVec4* moving = nullptr;
+    uint32_t       moving_count = 0;
+    if (cmd.fill_color > 0u && cmd.stroke_color + 6u + cmd.fill_color <= pkt.aux_count) {
+        const uint32_t effect_vecs = uint32_t(aux[6].x);
+        moving_count = uint32_t(aux[6].y);
+        if (effect_vecs + moving_count + 1u > cmd.fill_color) return;
+        moving = aux + 7 + effect_vecs;
+        const bool as_drawn = aux[2].y < 0.5f;      // the other shadings are for looking at shapes, without effects
+        for (uint32_t i = 0; as_drawn && !is_clip_pass && i + 1u < effect_vecs; i += 2u) {
+            const AuxVec4& head = aux[7 + i];
+            const AuxVec4& with = aux[8 + i];
+            PostPass P{};
+            std::memcpy(&P.op, &head.x, sizeof(P.op));
+            std::memcpy(&P.color, &head.y, sizeof(P.color));
+            std::memcpy(P.params, &with, sizeof(P.params));
+            effects.push_back(P);
+        }
+    }
+    const bool apart = !effects.empty();
+    static constexpr float kUnmoved[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    const float at_zero[6] = {1.0f, 0.0f, 0.0f, 1.0f, -cmd.geom[0], -cmd.geom[1]};
+    const auto place = [&](const auto& loc, const float* xform, const float* camera, float target_w, float target_h) {
+        glUniform4f(loc("uMaslXform0"), xform[0], xform[2], xform[4], 0.0f);
+        glUniform4f(loc("uMaslXform1"), xform[1], xform[3], xform[5], 0.0f);
+        glUniform4f(loc("uMaslCam0"), camera[0], camera[2], camera[4], 0.0f);
+        glUniform4f(loc("uMaslCam1"), camera[1], camera[3], camera[5], 0.0f);
+        glUniform4f(loc("uMaslRect"), cmd.geom[0], cmd.geom[1], cmd.geom[2], cmd.geom[3]);
+        glUniform2f(loc("uMaslTarget"), target_w, target_h);
+    };
+
     glUseProgram(prog);
-    glUniform4f(loc("uMaslXform0"), cmd.xform[0], cmd.xform[2], cmd.xform[4], 0.0f);
-    glUniform4f(loc("uMaslXform1"), cmd.xform[1], cmd.xform[3], cmd.xform[5], 0.0f);
-    glUniform4f(loc("uMaslCam0"), cam[0], cam[2], cam[4], 0.0f);
-    glUniform4f(loc("uMaslCam1"), cam[1], cam[3], cam[5], 0.0f);
-    glUniform4f(loc("uMaslRect"), cmd.geom[0], cmd.geom[1], cmd.geom[2], cmd.geom[3]);
-    glUniform2f(loc("uMaslTarget"), float(width_), float(height_));
+    if (apart) {
+        need_space_targets();
+        glBindFramebuffer(GL_FRAMEBUFFER, space_fbo_);
+        glDisable(GL_BLEND);
+        place(loc, at_zero, kUnmoved, cmd.geom[2], cmd.geom[3]);
+    } else {
+        place(loc, cmd.xform, cam, float(width_), float(height_));
+    }
     glUniform1i(loc("uMaslClipTex"), 4);
-    glUniform1i(loc("uMaslHasClip"), has_clip);
+    glUniform1i(loc("uMaslHasClip"), apart ? 0 : has_clip);
     glUniform1i(loc("uMaslIsClipPass"), is_clip_pass ? 1 : 0);
 
     glUniform4f(loc("uRect"), cmd.geom[0], cmd.geom[1], cmd.geom[2], cmd.geom[3]);
@@ -1931,7 +2074,6 @@ void OpenGLRenderer::draw_shader_rect(const FramePacket& pkt, const DrawCmd& cmd
     glUniform4f(loc("uAudio"), pkt.audio_level, pkt.audio_bass, pkt.audio_mid, pkt.audio_high);
     glUniform1f(loc("uBeat"), pkt.audio_beat);
 
-    const AuxVec4* aux = pkt.aux_vec4 + cmd.stroke_color;
     glUniform4fv(loc("uParams"), 4, &aux[0].x);
     uint32_t packed[8];
     std::memcpy(packed, aux + 4, sizeof(packed));
@@ -1951,8 +2093,135 @@ void OpenGLRenderer::draw_shader_rect(const FramePacket& pkt, const DrawCmd& cmd
         glBindTexture(GL_TEXTURE_2D, asset_textures_[aid] ? asset_textures_[aid] : fallback_tex_);
         glUniform1i(loc(kTexNames[i]), 6 + i);
     }
+
+    const float* live       = pkt.shader_live && cmd.asset_id < pkt.custom_shader_count ? pkt.shader_live[cmd.asset_id] : nullptr;
+    const auto   give_block = [&](const char* name, uint32_t at, const void* data, size_t bytes, size_t whole) {
+        const GLuint block = glGetUniformBlockIndex(prog, name);
+        if (block == GL_INVALID_INDEX) return;
+        // The buffer has to be as large as the block, even where the shader does not look.
+        std::vector<uint8_t> padded(std::max(whole, (bytes + 15u) / 16u * 16u), 0u);
+        if (data) std::memcpy(padded.data(), data, bytes);
+        glBindBuffer(GL_UNIFORM_BUFFER, scene_ubo_[at]);
+        glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(padded.size()), padded.data(), GL_STREAM_DRAW);
+        glBindBuffer(GL_UNIFORM_BUFFER, 0);
+        glBindBufferBase(GL_UNIFORM_BUFFER, at, scene_ubo_[at]);
+        glUniformBlockBinding(prog, block, at);
+    };
+    give_block("MaslLive", 0u, live, live ? pkt.shader_live_count[cmd.asset_id] * sizeof(float) : 0u, 16u);
+    give_block("MaslMoving", 1u, moving, std::min(moving_count, SceneExtras::kMaxMoving) * sizeof(AuxVec4), SceneExtras::kMaxMoving * sizeof(AuxVec4));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    if (apart) {
+        // The distances must not be read while something is drawn where they are kept, so the picture goes elsewhere first.
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, space_fbo_);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, space_out_fbo_);
+        glBlitFramebuffer(0, 0, GLint(width_), GLint(height_), 0, 0, GLint(width_), GLint(height_), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        for (PostPass& P : effects) {
+            // A scene looks the same in every size: its pixels are those of a picture that is 1080 high.
+            const float px = float(height_) / 1080.0f;
+            switch (P.op) {
+                case PostOpType::ChromaticShift: P.params[1] *= px; [[fallthrough]];
+                case PostOpType::BoxBlur: case PostOpType::Glitch: P.params[0] *= px; break;
+                case PostOpType::HalftonePost: P.params[0] = (P.params[0] > 0.0f ? P.params[0] : 8.0f) * px; break;
+                case PostOpType::Refract: if (P.params[3] <= 0.5f) P.params[0] *= px; break;
+                case PostOpType::DepthOfField: P.params[2] *= px; break;
+                default: break;
+            }
+            if (P.op == PostOpType::DepthOfField || P.op == PostOpType::DepthGlow) apply_depth_pass(P, space_out_fbo_, space_out_tex_);
+            else apply_post_pass(pkt, P, space_out_fbo_, space_out_tex_);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
+        glEnable(GL_BLEND);
+        glUseProgram(picture_prog_);
+        place([this](const char* name) { return glGetUniformLocation(picture_prog_, name); }, cmd.xform, cam, float(width_), float(height_));
+        glUniform1i(glGetUniformLocation(picture_prog_, "uTex"), 6);
+        glUniform1i(glGetUniformLocation(picture_prog_, "uMaslClipTex"), 4);
+        glUniform1i(glGetUniformLocation(picture_prog_, "uMaslHasClip"), has_clip);
+        glActiveTexture(GL_TEXTURE0 + 6);
+        glBindTexture(GL_TEXTURE_2D, space_out_tex_);
+        const bool smaller = cmd.geom[2] < float(width_) * 0.7f;
+        if (smaller) {
+            glGenerateMipmap(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        }
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (smaller) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        // The passes used the first two.
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindTexture(GL_TEXTURE_BUFFER, cmd_tbo_tex_);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, font_tex_);
+    }
     glUseProgram(sdf_prog_);
+}
+
+void OpenGLRenderer::need_space_targets() {
+    if (space_fbo_) return;
+    make_fbo(width_, height_, space_out_fbo_, space_out_tex_);
+    make_fbo(width_, height_, space_fbo_, space_tex_);
+    glGenTextures(1, &space_depth_tex_);
+    glBindTexture(GL_TEXTURE_2D, space_depth_tex_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, GLsizei(width_), GLsizei(height_), 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, space_depth_tex_, 0);
+    const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glDrawBuffers(2, both);
+}
+
+void OpenGLRenderer::apply_depth_pass(const PostPass& P, uint32_t& dst_fbo, uint32_t& dst_tex) {
+    const auto loc = [this](const char* name) { return glGetUniformLocation(depth_prog_, name); };
+    const bool glow = P.op == PostOpType::DepthGlow;
+    const uint32_t w = glow ? bloom_w_ : width_, h = glow ? bloom_h_ : height_;
+    glViewport(0, 0, GLsizei(w), GLsizei(h));
+    glBindFramebuffer(GL_FRAMEBUFFER, glow ? bloom_a_fbo_ : ping_fbo_);
+    glUseProgram(depth_prog_);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, space_depth_tex_);
+    glUniform1i(loc("uTex"), 0);
+    glUniform1i(loc("uDepth"), 1);
+    glUniform2f(loc("uResolution"), float(w), float(h));
+    glUniform1i(loc("uOp"), static_cast<int>(P.op));
+    glUniform4f(loc("uColor"), float(P.color & 0xFFu) / 255.0f, float((P.color >> 8) & 0xFFu) / 255.0f, float((P.color >> 16) & 0xFFu) / 255.0f, 1.0f);
+    glUniform4fv(loc("uParams"), 1, P.params);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (!glow) {
+        std::swap(dst_fbo, ping_fbo_);
+        std::swap(dst_tex, ping_tex_);
+        return;
+    }
+    // Twice the same blur: wide, and still even.
+    const float sigma = std::clamp(4.0f * float(height_) / 1080.0f * (P.params[3] > 0.0f ? P.params[3] : 1.0f), 0.8f, 8.0f);
+    glUseProgram(blur_prog_);
+    glUniform1i(blur_u_.uTex, 0);
+    glUniform1f(blur_u_.uSigma, sigma);
+    glActiveTexture(GL_TEXTURE0);
+    for (int i = 0; i < 4; ++i) {
+        const bool across = (i & 1) == 0;
+        glBindFramebuffer(GL_FRAMEBUFFER, across ? bloom_b_fbo_ : bloom_a_fbo_);
+        glBindTexture(GL_TEXTURE_2D, across ? bloom_a_tex_ : bloom_b_tex_);
+        glUniform2f(blur_u_.uDir, across ? 1.0f / float(w) : 0.0f, across ? 0.0f : 1.0f / float(h));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    glViewport(0, 0, GLsizei(width_), GLsizei(height_));
+    glBindFramebuffer(GL_FRAMEBUFFER, ping_fbo_);
+    glUseProgram(post_prog_);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dst_tex);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, bloom_a_tex_);
+    glUniform1i(post_u_.uTex, 0);
+    glUniform1i(post_u_.uBloomTex, 1);
+    glUniform2f(post_u_.uResolution, float(width_), float(height_));
+    glUniform1i(post_u_.uOp, static_cast<int>(PostOpType::Bloom));
+    glUniform1i(post_u_.uFlipY, 0);
+    if (P.params[0] > 0.0f) {
+        glUniform4f(post_u_.uParams, 0.0f, P.params[0] * 1.5f, 1.0f, 0.0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        std::swap(dst_fbo, ping_fbo_);
+        std::swap(dst_tex, ping_tex_);
+    }
 }
 
 void OpenGLRenderer::draw_layer_cmds(const FramePacket& pkt,
@@ -2042,7 +2311,7 @@ void OpenGLRenderer::draw_layer_cmds(const FramePacket& pkt,
             continue;
         }
         if (first.type == static_cast<uint32_t>(PrimType::ShaderRect)) {
-            draw_shader_rect(pkt, first, cam_xform, has_clip, is_clip_pass);
+            draw_shader_rect(pkt, first, cam_xform, has_clip, is_clip_pass, target_fbo);
             ++cursor;
             continue;
         }

@@ -1,0 +1,15 @@
+canvas 320x180 @ 10fps
+bpm 120
+import "10_pack.msprt"
+shot "s" (4s) {
+    background(#101522)
+    physics(gravity: 600, floor: 170, left: 0, right: 320) {
+        let crate = box(160, 140, 30, 30)
+        let coin = ball(230, 60, 12, bounce: 0.6)
+        kick(crate, at: 0.1s, vx: -200, vy: -250)
+    }
+    group { translate(body_x(crate), body_y(crate)) rotate(body_rot(crate)) rect(-15, -15, 30, 30, fill: #F2B84B) }
+    circle(body_x(coin), body_y(coin), r: 12, fill: #38D9C8)
+    emitter(70, 90, like: embers)
+    emitter(70, 90, burst: 30, every: 1 beat, life: 1, speed: (20, 90), spread: 180, size: 3, color: hsl(particle * 40, 0.8, 0.6))
+}

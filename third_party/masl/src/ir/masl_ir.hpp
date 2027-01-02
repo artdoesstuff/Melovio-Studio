@@ -181,7 +181,9 @@ enum class PostOpType : uint32_t {
     HalftonePost   = 13,
     Trail          = 14,
     Refract        = 15,
-    CustomShader   = 16
+    CustomShader   = 16,
+    DepthOfField   = 17,    // these two only in the post { } of a 3D scene
+    DepthGlow      = 18
 };
 
 struct alignas(16) PostPass {
@@ -271,6 +273,8 @@ struct FramePacket {
     uint32_t          path_seg_capacity;
     const char* const* custom_shaders;
     uint32_t           custom_shader_count;
+    const float* const* shader_live;            // per custom shader: numbers for its uLive, or null
+    const uint32_t*    shader_live_count;
 
     // MASL 1.0: live audio envelopes & optional per-DrawCmd 1-based source line map
     float             audio_level;

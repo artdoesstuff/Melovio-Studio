@@ -49,7 +49,7 @@ private:
 
 /// The file kinds of Studio.
 namespace files {
-inline const FileFilters anything{{"Everything Studio opens", "mvp;mid;midi;wav;mp3;flac;ogg;m4a;aiff;opus;wscore;wcp;txt;lrc;wvb;mvc;wvc;sf2;winst;wsfx;wscene;masl;mssl;msobj;msscene;msvsm;mtheme;mstyle"},
+inline const FileFilters anything{{"Everything Studio opens", "mvp;mid;midi;wav;mp3;flac;ogg;m4a;aiff;opus;wscore;wcp;txt;lrc;wvb;mvc;wvc;sf2;winst;wsfx;wscene;masl;mssl;msobj;msscene;msprt;msvsm;mtheme;mstyle"},
                                   {"Melovio Project", "mvp"}};
 inline const FileFilters audio{{"Audio", "wav;mp3;flac;ogg;m4a;aiff;opus"}};
 inline const FileFilters pictures{{"Pictures", "png;jpg;jpeg;bmp;tga"}};
@@ -69,7 +69,8 @@ inline const FileFilters scene{{"Wauvio Scene", "wscene"}};
 inline const FileFilters score{{"Wauvio Score", "wscore"}};
 inline const FileFilters chords{{"Wauvio Chords and Motifs", "wcp"}};
 inline const FileFilters masl{{"MASL Animation", "masl"}};
-inline const FileFilters masl_all{{"MASL Suite", "masl;mssl;msobj;msscene;msvsm"}, {"MASL Animation", "masl"}, {"MSSL Shader", "mssl"}, {"3D SDF Object", "msobj"}, {"3D SDF Scene", "msscene"}, {"Visual Node Graph", "msvsm"}};
+inline const FileFilters masl_all{{"MASL Suite", "masl;mssl;msobj;msscene;msprt;msvsm"}, {"MASL Animation", "masl"}, {"MSSL Shader", "mssl"}, {"3D SDF Object", "msobj"}, {"3D SDF Scene", "msscene"}, {"Particle Pack", "msprt"}, {"Visual Node Graph", "msvsm"}};
+inline const FileFilters msprt{{"Particle Pack", "msprt"}};
 inline const FileFilters mssl{{"MSSL Shader", "mssl"}};
 inline const FileFilters msobj{{"3D SDF Object", "msobj"}};
 inline const FileFilters msscene{{"3D SDF Scene", "msscene"}};

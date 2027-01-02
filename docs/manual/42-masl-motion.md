@@ -166,3 +166,6 @@ post {
 | `refract` | `strength` `scale` `seed` `mode`. 0 is broken glass, 1 an old screen |
 | `letterbox` | `aspect` `color`. Black bars, such as `aspect: 2.39` |
 | `shader` | An `.mssl` effect of your own: `shader("warp.mssl", amount: 0.3)` |
+
+## Particles and physics
+Sparks, snow and confetti, and things that fall and bounce, have [a page of their own](48-particles.md).

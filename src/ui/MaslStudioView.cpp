@@ -71,7 +71,7 @@ shot "01_intro" (4.0s) {
 
     text("MELOVIO STUDIO", width * 0.5, height * 0.42,
          size: 72 * U, align: center, valign: middle, color: ink)
-    text("Audio + MASL v1.0.0 Motion Sync", width * 0.5, height * 0.71,
+    text("Audio + MASL Motion Sync", width * 0.5, height * 0.71,
          size: 26 * U, align: center, color: with_alpha(ink, 0.78))
   }
 }
@@ -145,6 +145,28 @@ scene "stage_01" {
 }
 )MSSCENE";
 
+constexpr const char* kStarterPackTemplate = R"MSPRT(// A particle pack (.msprt): emitters that any script can use.
+//   import "this_file.msprt"
+//   emitter(width / 2, height / 2, like: embers)
+// Pictures that it uses are put into the file when it is saved, so it can be shared as it is.
+
+palette { warm: #FFB347, hot: #FF4D2E, star: #FFF1B8 }
+
+emitter embers(rate: 40, life: (0.8, 1.6), speed: (60, 160), spread: 25, gravity: -40,
+               size: (3, 8), size_end: 0, sway: 18, shape: glow, color: warm, color_end: hot)
+
+emitter pop(burst: 60, every: 1 beat, life: (0.4, 0.9), speed: (200, 480), spread: 180, drag: 3,
+            gravity: 260, size: (4, 10), size_end: 0, shape: circle, color: star, color_end: warm)
+)MSPRT";
+
+/// Particle packs are written in MASL, and know of themselves that they are packs by their ending.
+bool isPack(const MaslScriptTab& tab) {
+    const std::string& name = tab.path.empty() ? tab.title : tab.path;
+    std::string end = std::filesystem::path(name).extension().string();
+    std::transform(end.begin(), end.end(), end.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return end == ".msprt";
+}
+
 const char* languageEnding(CodeLanguage lang) noexcept {
     switch (lang) {
         case CodeLanguage::Mssl:      return ".mssl";
@@ -210,6 +232,8 @@ void MaslStudioView::shutdownGl() {
 void MaslStudioView::ensureEngineReady() {
     if (!masl_engine_) {
         masl_engine_ = masl_create(8u * 1024u * 1024u);
+        // Objects of a 3D scene are moved by hand here. Videos are made without this.
+        masl_set_live_values(masl_engine_, true);
     }
     if (!mssl_preview_engine_) {
         mssl_preview_engine_ = masl_create(2u * 1024u * 1024u);
@@ -372,6 +396,44 @@ CodeLanguage MaslStudioView::tabLanguage(const MaslScriptTab& tab) const {
     return detectCodeLanguageFromPath(!tab.path.empty() ? tab.path : tab.title);
 }
 
+void MaslStudioView::newPackTab() {
+    MaslScriptTab t;
+    t.uid = next_tab_uid_++;
+    t.text = kStarterPackTemplate;
+    t.title = "particles_" + std::to_string(untitled_counter_++) + ".msprt";
+    t.dirty = true;
+    tabs_.push_back(std::move(t));
+    active_tab_ = pending_select_tab_ = static_cast<int>(tabs_.size()) - 1;
+    status_msg_ = "Created a new particle pack (.msprt)";
+}
+
+bool MaslStudioView::packText(const MaslScriptTab& tab, std::string& out) {
+    ensureEngineReady();
+    const char* text = masl_make_pack(mssl_preview_engine_, tab.text.data(), tab.text.size(), tab.path.empty() ? nullptr : tab.path.c_str());
+    if (!text) {
+        const char* why = masl_get_error(mssl_preview_engine_);
+        studio_.complain(std::string("This can't be a particle pack yet: ") + (why ? why : "unknown mistake"));
+        return false;
+    }
+    out = text;
+    return true;
+}
+
+void MaslStudioView::savePackOf(std::uint64_t uid) {
+    studio_.dialogs.save(melovio::app::files::msprt, [this, uid](const std::string& chosen) {
+        const auto tab = std::find_if(tabs_.begin(), tabs_.end(), [&](const MaslScriptTab& t) { return t.uid == uid; });
+        std::string text;
+        if (tab == tabs_.end() || !packText(*tab, text)) return;
+        std::string path = chosen;
+        if (std::filesystem::path(path).extension() != ".msprt") path += ".msprt";
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.close();
+        if (!out) { studio_.complain("Could not write " + path); return; }
+        studio_.say("Saved the particle pack " + std::filesystem::path(path).filename().string() + ". Scripts use it with import.");
+    });
+}
+
 void MaslStudioView::compileActiveMssl(const MaslScriptTab& tab) {
     ensureEngineReady();
     if (!mssl_preview_engine_) {
@@ -381,18 +443,21 @@ void MaslStudioView::compileActiveMssl(const MaslScriptTab& tab) {
     }
     mssl_last_uid_ = tab.uid;
     mssl_last_src_ = tab.text;
-    const bool ok = masl_compile_mssl_preview(mssl_preview_engine_, tab.text.data(), tab.text.size());
+    const bool pack = isPack(tab);
+    synced_engine_ = nullptr;
+    const bool ok = pack ? masl_compile_with_path(mssl_preview_engine_, tab.text.data(), tab.text.size(), (tab.path.empty() ? tab.title : tab.path).c_str())
+                         : masl_compile_mssl_preview(mssl_preview_engine_, tab.text.data(), tab.text.size());
     mssl_ok_ = ok;
     if (ok) {
         mssl_error_.clear();
-        const char* g = masl_get_transpiled_glsl(mssl_preview_engine_);
+        const char* g = pack ? nullptr : masl_get_transpiled_glsl(mssl_preview_engine_);
         mssl_glsl_ = g ? g : "";
-        status_msg_ = "MSSL compiled OK -> GLSL 330 preview active";
+        status_msg_ = pack ? "The particle pack is seen on the stage" : "MSSL compiled OK -> GLSL 330 preview active";
     } else {
         const char* err = masl_get_error(mssl_preview_engine_);
         mssl_error_ = err ? err : "Unknown MSSL compilation error";
         mssl_glsl_.clear();
-        status_msg_ = "MSSL compile failed";
+        status_msg_ = pack ? "The particle pack has a mistake" : "MSSL compile failed";
     }
 }
 
@@ -481,7 +546,7 @@ void MaslStudioView::goToDefinition(const std::string& what) {
     if (what.size() > 2u && what.front() == '"') {
         const std::string file = what.substr(1u, what.size() - 2u);
         const auto lang = std::filesystem::path(file).extension();
-        if (lang != ".masl" && lang != ".mssl" && lang != ".msobj" && lang != ".msscene") return;
+        if (lang != ".masl" && lang != ".mssl" && lang != ".msobj" && lang != ".msscene" && lang != ".msprt") return;
         const auto wanted = std::filesystem::path(file).filename();
         for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
             const auto& t = tabs_[static_cast<std::size_t>(i)];
@@ -546,6 +611,7 @@ void MaslStudioView::rebuildFramePickItems() {
     const int et = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
     const std::string& entry_src = tabs_[static_cast<std::size_t>(et)].text;
 
+    auto& index = index_.of(entry_src);
     const std::uint32_t count = masl_get_draw_cmd_count(masl_engine_);
     std::unordered_map<int, std::size_t> glyph_line_to_idx;
 
@@ -573,7 +639,9 @@ void MaslStudioView::rebuildFramePickItems() {
         if (sline == 0u || ptype == 9u || ptype == 10u || ptype == 11u) continue; // skip clip ops
 
         const int line = static_cast<int>(sline);
-        if (ptype == 5u) {
+        const auto& parsed = index.call(line);
+        // Letters of a text, and particles, belong together.
+        if (ptype == 5u || (parsed.valid && (parsed.fn_name == "emitter" || parsed.fn_name == "particles"))) {
             auto it = glyph_line_to_idx.find(line);
             if (it != glyph_line_to_idx.end()) {
                 auto& item = frame_pick_items_[it->second];
@@ -595,7 +663,6 @@ void MaslStudioView::rebuildFramePickItems() {
         item.bbox[3] = bbox[3];
         (void)masl_get_draw_cmd_transform(masl_engine_, i, item.xform);
         (void)masl_get_draw_cmd_page(masl_engine_, i, item.page);
-        const auto parsed = melovio::state::parseMaslCallAtLine(entry_src, line);
         item.label = parsed.valid ? melovio::state::elementName(parsed.fn_name) : primLabel(ptype);
         frame_pick_items_.push_back(std::move(item));
     }
@@ -657,7 +724,7 @@ std::string MaslStudioView::stageFiles(std::vector<std::pair<std::string, std::s
     const bool scenes = script.find(".msscene") != std::string::npos;
     for (const auto& t : tabs_) {
         const auto lang = tabLanguage(t);
-        if (t.too_large || (lang != CodeLanguage::Mssl && lang != CodeLanguage::MsObj3D && lang != CodeLanguage::MsScene3D)) continue;
+        if (t.too_large || (lang != CodeLanguage::Mssl && lang != CodeLanguage::MsObj3D && lang != CodeLanguage::MsScene3D && !isPack(t))) continue;
         if (out) out->emplace_back(t.path.empty() ? t.title : t.path, t.text);
         // Only what the stage shows is worth another compilation.
         const std::string name = std::filesystem::path(t.path.empty() ? t.title : t.path).filename().string();
@@ -873,6 +940,7 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
     editColorArg("fill", "Fill", "#38D9C8");
     editColorArg("stroke", "Stroke", "#9678FF");
     editColorArg("color", "Color", "#ECEFF5");
+    editColorArg("color_end", "Color at the end", "#FF6B9D");
 
     if (!changed && (call.fn_name == "rect" || call.fn_name == "rounded_rect" || call.fn_name == "circle")) {
         bool need_nl = false;
@@ -890,6 +958,13 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
     const auto more = [&](const char* label, const char* key, const ValueRange& range) { return call.named(key) && valueField(call, {label, key, 0u, 0.0f}, range); };
     if (more("Soft edge", "feather", {canvas_h, 0.1f, 0.0f, 64.0f, 1.0f})) return;
     if (call.fn_name == "gradient_rect" && more("Angle", "angle", {360.0f, 0.5f, -360.0f, 360.0f, 135.0f})) return;
+    if (call.fn_name == "emitter") {
+        const auto number = [&](const char* label, const char* key, const ValueRange& range) { const auto* a = call.named(key); return a && a->is_numeric && valueField(call, {label, key, 0u, 0.0f}, range); };
+        if (number("Per second", "rate", {1.0f, 0.5f, 0.0f, 2000.0f}) || number("At once", "burst", {1.0f, 0.5f, 0.0f, 2000.0f}) || number("Direction", "angle", {1.0f, 0.5f, -360.0f, 360.0f}) ||
+            number("Spread", "spread", {1.0f, 0.5f, 0.0f, 180.0f}) || number("Speed", "speed", {1.0f, 2.0f, 0.0f, 4000.0f}) || number("Gravity", "gravity", {1.0f, 4.0f, -4000.0f, 4000.0f}) ||
+            number("Dot size", "size", {1.0f, 0.2f, 0.0f, 500.0f}) || number("Size at the end", "size_end", {1.0f, 0.2f, 0.0f, 500.0f}) || number("Sway", "sway", {1.0f, 0.5f, 0.0f, 500.0f}) || number("Air", "drag", {1.0f, 0.02f, 0.0f, 20.0f})) return;
+        ImGui::TextDisabled("Pairs such as (1, 2) are changed in the script.");
+    }
     if (call.fn_name == "shader_rect") for (const char* name : {"p0", "p1", "p2", "p3"}) if (more(name, name, {1.0f, 0.05f, -1000.0f, 1000.0f})) return;
 }
 
@@ -973,14 +1048,18 @@ void MaslStudioView::compileSdf3DPreview() {
     } else {
         sig = "STARTER" + sig;
     }
+    // The text that one copies has the numbers in it. While it is not shown they stay out, so that changing one needs no new shader.
+    const bool live = !show_sdf3d_glsl_;
+    sig += live ? "|L" : "|G";
 
     sdf3d_tab_ = src_tab;
     if (sig == sdf3d_last_sig_) return;
-    // While something is dragged, a few pictures a second are enough.
-    if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::GetTime() - sdf3d_compiled_at_ < 0.12) return;
+    // A new shader takes a while. If dragging something needs one each time, a few pictures a second have to be enough.
+    if (sdf3d_new_shader_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::GetTime() - sdf3d_compiled_at_ < 0.12) return;
     sdf3d_compiled_at_ = ImGui::GetTime();
     sdf3d_last_sig_ = std::move(sig);
 
+    masl_set_live_values(sdf3d_preview_engine_, live);
     sdf3d_ok_ = masl_compile_sdf3d_preview(
         sdf3d_preview_engine_, src_ptr, src_len, is_scene,
         base_dir.empty() ? nullptr : base_dir.c_str(),
@@ -990,6 +1069,7 @@ void MaslStudioView::compileSdf3DPreview() {
     if (sdf3d_ok_) {
         sdf3d_error_.clear();
         const char* g = masl_get_transpiled_glsl(sdf3d_preview_engine_);
+        sdf3d_new_shader_ = sdf3d_glsl_ != (g ? g : "");
         sdf3d_glsl_ = g ? g : "";
     } else {
         const char* e = masl_get_error(sdf3d_preview_engine_);
@@ -1132,6 +1212,7 @@ void MaslStudioView::render3DViewport(float eval_t) {
         masl_set_sdf3d_preview_camera(sdf3d_preview_engine_, cam_pos, cam3d_target_,
                                       cam3d_fov_, cam3d_show_grid_, cam3d_shading_);
         masl_set_sdf3d_preview_size(sdf3d_preview_engine_, sdf3d_gl_w_, sdf3d_gl_h_);
+        masl_set_sdf3d_preview_bpm(sdf3d_preview_engine_, static_cast<float>(std::max(20.0, project_.bpm)));
         const float t_eval = cam3d_animate_ ? eval_t : 0.0f;
         int outlined = -1;
         if (const auto* scene = shownScene()) {
@@ -1298,6 +1379,7 @@ bool MaslStudioView::compileCurrentScript() {
             gl_h_ = target_h;
         }
         masl_gl_sync_assets(masl_gl_, masl_engine_);
+        synced_engine_ = masl_engine_;
         restoreGlStateAfterMasl();
     }
 
@@ -1392,7 +1474,12 @@ bool MaslStudioView::saveScriptToFile(const std::string& path) {
     }
     const CodeLanguage lang = tabLanguage(tab);
     std::string out_path = path;
-    if (detectCodeLanguageFromPath(path) != lang || std::filesystem::path(path).extension().empty()) out_path += languageEnding(lang);
+    const bool pack = isPack(tab), ends_as_pack = std::filesystem::path(path).extension() == ".msprt";
+    if (pack) { if (!ends_as_pack) out_path += ".msprt"; }
+    else if (detectCodeLanguageFromPath(path) != lang || ends_as_pack || std::filesystem::path(path).extension().empty()) out_path += languageEnding(lang);
+    // A pack is one file: its pictures go into it.
+    if (std::string whole; pack && packText(tab, whole)) { if (whole != tab.text) { tab.text = std::move(whole); tab.editor.reload(); } }
+    else if (pack) status_msg_ = "Saved with a mistake in it";
 
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
@@ -1455,6 +1542,7 @@ bool MaslStudioView::saveAllScripts() {
             all_saved = false;
             continue;
         }
+        if (std::string whole; isPack(tab) && packText(tab, whole) && whole != tab.text) { tab.text = std::move(whole); tab.editor.reload(); }
         std::ofstream ofs(tab.path, std::ios::binary | std::ios::trunc);
         if (!ofs) {
             status_msg_ = "Could not save: " + tab.path;
@@ -1482,7 +1570,7 @@ melovio::app::FileFilters MaslStudioView::scriptFilters() const {
         case CodeLanguage::Mssl:      return files::mssl;
         case CodeLanguage::MsObj3D:   return files::msobj;
         case CodeLanguage::MsScene3D: return files::msscene;
-        default:                      return files::masl;
+        default:                      return isPack(tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))]) ? files::msprt : files::masl;
     }
 }
 
@@ -1659,6 +1747,7 @@ MaslStudioActions MaslStudioView::render() {
         if (ImGui::BeginPopup("##NewMaslPopup")) {
             if (ImGui::MenuItem("Starter entry script (.masl)")) newStarterTab();
             if (ImGui::MenuItem("Module (.masl)")) newModuleTab();
+            if (ImGui::MenuItem("Particle pack (.msprt)")) newPackTab();
             ImGui::Separator();
             if (ImGui::MenuItem("Shader (.mssl)")) newTemplateTab(CodeLanguage::Mssl);
             if (ImGui::MenuItem("3D SDF Object (.msobj)")) newTemplateTab(CodeLanguage::MsObj3D);
@@ -1667,7 +1756,7 @@ MaslStudioActions MaslStudioView::render() {
         }
         flow("Open...");
         if (ImGui::Button("Open...")) actions.request_open_masl = true;
-        hint("Open .masl, .mssl, .msobj, or .msscene files side by side in tabs.");
+        hint("Open .masl, .mssl, .msobj, .msscene or .msprt files side by side in tabs.");
         flow("Save");
         if (ImGui::Button("Save")) {
             if (!saveCurrentScript()) actions.request_save_masl_as = true;
@@ -1676,7 +1765,7 @@ MaslStudioActions MaslStudioView::render() {
         if (ImGui::Button("Save All")) saveAllThen({});
         flow("Save As...");
         if (ImGui::Button("Save As...")) actions.request_save_masl_as = true;
-        if (active_tab_ != entry_tab_ && tabLanguage(tabs_[static_cast<std::size_t>(active_tab_)]) == CodeLanguage::Masl) {
+        if (active_tab_ != entry_tab_ && tabLanguage(tabs_[static_cast<std::size_t>(active_tab_)]) == CodeLanguage::Masl && !isPack(tabs_[static_cast<std::size_t>(active_tab_)])) {
             flow("Set as Entry");
             if (ImGui::Button("Set as Entry")) {
                 entry_tab_ = active_tab_;
@@ -1694,7 +1783,7 @@ MaslStudioActions MaslStudioView::render() {
             compileCurrentScript();
             if (!tabs_.empty()) {
                 const auto& act = tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))];
-                if (tabLanguage(act) == CodeLanguage::Mssl) compileActiveMssl(act);
+                if (tabLanguage(act) == CodeLanguage::Mssl || isPack(act)) compileActiveMssl(act);
             }
         }
         ImGui::PopStyleColor(2);
@@ -1721,7 +1810,7 @@ MaslStudioActions MaslStudioView::render() {
                     ImGui::EndTabItem();
                 }
                 if (ImGui::BeginPopupContextItem()) {
-                    if (tabLanguage(tab) == CodeLanguage::Masl && ImGui::MenuItem("Set as Entry Script", nullptr, i == entry_tab_)) {
+                    if (tabLanguage(tab) == CodeLanguage::Masl && !isPack(tab) && ImGui::MenuItem("Set as Entry Script", nullptr, i == entry_tab_)) {
                         entry_tab_ = i;
                         syncProjectPaths();
                         project_.markDirty();
@@ -1734,6 +1823,10 @@ MaslStudioActions MaslStudioView::render() {
                     if (ImGui::MenuItem("Save As...")) {
                         active_tab_ = i;
                         actions.request_save_masl_as = true;
+                    }
+                    if (tabLanguage(tab) == CodeLanguage::Masl && !isPack(tab)) {
+                        if (ImGui::MenuItem("Save as a particle pack (.msprt)...")) savePackOf(tab.uid);
+                        hint("For scripts that hold emitters and rigs and no shots. The pictures that they use go into the file.");
                     }
                     if (tabs_.size() > 1u && ImGui::MenuItem("Close Tab")) tab_to_close = i;
                     ImGui::EndPopup();
@@ -1778,16 +1871,17 @@ MaslStudioActions MaslStudioView::render() {
         const CodeLanguage cur_lang = tabLanguage(cur);
         const auto other_syms = collectOtherTabSymbols(active_tab_);
 
-        if (cur_lang == CodeLanguage::Mssl && !node_graph_.previewEnabled() &&
+        const bool cur_pack = isPack(cur);
+        if ((cur_lang == CodeLanguage::Mssl || cur_pack) && !node_graph_.previewEnabled() &&
             (mssl_last_uid_ != cur.uid || (auto_compile_ && mssl_last_src_ != cur.text))) {
             compileActiveMssl(cur);
         }
 
         if (!cur.path.empty()) {
-            ImGui::TextDisabled("[%s] %s%s", languageBadge(cur_lang), cur.path.c_str(), cur.dirty ? "*" : "");
+            ImGui::TextDisabled("[%s] %s%s", isPack(cur) ? "Particle pack" : languageBadge(cur_lang), cur.path.c_str(), cur.dirty ? "*" : "");
         } else {
             ImGui::TextDisabled("[%s] (Unsaved — save to link with .mvp & resolve relative imports)%s",
-                                languageBadge(cur_lang), cur.dirty ? "*" : "");
+                                isPack(cur) ? "Particle pack" : languageBadge(cur_lang), cur.dirty ? "*" : "");
         }
 
         const bool is_sdf3d_tab = (cur_lang == CodeLanguage::MsObj3D || cur_lang == CodeLanguage::MsScene3D);
@@ -1796,7 +1890,7 @@ MaslStudioActions MaslStudioView::render() {
                               (is_sdf3d_tab && show_sdf3d_glsl_)) ? 196.0f : 98.0f;
         const float ed_h = std::max(120.0f, room.y - diag_h - ImGui::GetStyle().ItemSpacing.y);
 
-        const int highlight_err = errorLineFor(cur, active_tab_ == entry_tab_);
+        const int highlight_err = cur_pack && !mssl_ok_ ? melovio::state::parseMaslErrorPlace(mssl_error_).line : errorLineFor(cur, active_tab_ == entry_tab_);
         cur.editor.undoOutside();
         if (const int undo = cur.editor.takeUndoRequest(); undo != 0) undoRedo(undo > 0);
         const std::string editor_id = "##MaslCodeEditor_" + std::to_string(cur.uid);
@@ -1807,7 +1901,7 @@ MaslStudioActions MaslStudioView::render() {
             cur.dirty = true;
             typed_uid_ = cur.uid;
             typed_at_ = ImGui::GetTime();
-            if (cur_lang == CodeLanguage::Mssl) {
+            if (cur_lang == CodeLanguage::Mssl || cur_pack) {
                 if (auto_compile_) compileActiveMssl(cur);
             } else if (is_sdf3d_tab) {
                 if (auto_compile_) compileSdf3DPreview();
@@ -1845,6 +1939,29 @@ MaslStudioActions MaslStudioView::render() {
                     ImGui::TextDisabled("The shader runs on the Stage tab (toggle \"Preview .mssl\").");
                 }
             }
+        } else if (cur_pack) {
+            if (!mssl_ok_) {
+                ImGui::TextColored(melovio::app::palette::kAccentRose, "The particle pack has a mistake:");
+                ImGui::TextWrapped("%s", mssl_error_.c_str());
+            } else {
+                ImGui::TextColored(melovio::app::palette::kAccentEmerald, "The particle pack works");
+                ImGui::SameLine(0.0f, 12.0f);
+                const bool entry_is_script = tabLanguage(entryTab()) == CodeLanguage::Masl && !isPack(entryTab());
+                ImGui::BeginDisabled(!entry_is_script);
+                if (ImGui::SmallButton("Use it in the script")) {
+                    auto& entry = entryTab();
+                    const std::string line = "import " + melovio::state::formatMaslStringLiteral(cur.path.empty() ? cur.title : scriptReference(cur.path, entry.path));
+                    if (entry.text.find(line) == std::string::npos) {
+                        entry.text.insert(0u, line + "\n");
+                        entry.dirty = true;
+                        entry.editor.reload();
+                        compileCurrentScript();
+                        studio_.say("The entry script imports this pack. Use an emitter of it with like: and its name.");
+                    } else studio_.say("The entry script imports this pack already");
+                }
+                ImGui::EndDisabled();
+                ImGui::TextDisabled("It is seen on the Stage tab.");
+            }
         } else if (is_sdf3d_tab) {
             if (!sdf3d_ok_) {
                 ImGui::TextColored(melovio::app::palette::kAccentRose, "3D SDF Diagnostic:");
@@ -1853,7 +1970,7 @@ MaslStudioActions MaslStudioView::render() {
                 ImGui::TextColored(melovio::app::palette::kAccentEmerald, "SDF3D compiled OK -> GLSL 330 raymarcher");
                 ImGui::SameLine(0.0f, 12.0f);
                 if (ImGui::SmallButton(show_sdf3d_glsl_ ? "Hide GLSL" : "View GLSL")) show_sdf3d_glsl_ = !show_sdf3d_glsl_;
-                if (!sdf3d_glsl_.empty()) {
+                if (show_sdf3d_glsl_ && !sdf3d_glsl_.empty()) {
                     ImGui::SameLine(0.0f, 6.0f);
                     if (ImGui::SmallButton("Copy GLSL")) ImGui::SetClipboardText(sdf3d_glsl_.c_str());
                 }
@@ -1921,7 +2038,8 @@ MaslStudioActions MaslStudioView::render() {
     if (stage_shown_) {
         // Shaders and 3D files that are open are seen as they are there, saved or not.
         if (auto_compile_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::GetTime() - typed_at_ > 0.4 && stageFiles(nullptr) != stage_files_) compileCurrentScript();
-        const bool is_mssl_tab = (!tabs_.empty() &&
+        const bool is_pack_tab = !tabs_.empty() && isPack(tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))]);
+        const bool is_mssl_tab = is_pack_tab || (!tabs_.empty() &&
             tabLanguage(tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))]) == CodeLanguage::Mssl);
         const bool use_graph_preview = node_graph_.previewEnabled() && !node_graph_.is3D() && mssl_preview_engine_;
         const bool use_mssl_preview = !use_graph_preview && is_mssl_tab && preview_active_mssl_ && mssl_preview_engine_;
@@ -1948,7 +2066,7 @@ MaslStudioActions MaslStudioView::render() {
         ImGui::Checkbox("Sync Audio", &sync_to_audio_);
         if (is_mssl_tab) {
             ImGui::SameLine(0.0f, 10.0f);
-            ImGui::Checkbox("Preview .mssl", &preview_active_mssl_);
+            ImGui::Checkbox(is_pack_tab ? "Preview pack###Preview .mssl" : "Preview .mssl", &preview_active_mssl_);
         }
         if (is_masl_stage) {
             ImGui::SameLine(0.0f, 10.0f);
@@ -1997,7 +2115,13 @@ MaslStudioActions MaslStudioView::render() {
         }
 
         if (active_eng && masl_gl_ && can_render) {
-            const void* pkt = masl_eval_frame(active_eng, eval_t);
+            if (synced_engine_ != active_eng) {         // the preview has pictures of its own
+                masl_gl_sync_assets(masl_gl_, active_eng);
+                synced_engine_ = active_eng;
+            }
+            // A pack shows itself for a few seconds, over and over.
+            const float pack_len = is_pack_tab && use_mssl_preview ? masl_get_info(active_eng).total_duration_sec : 0.0f;
+            const void* pkt = masl_eval_frame(active_eng, pack_len > 0.0f ? std::fmod(eval_t, pack_len) : eval_t);
             if (pkt) {
                 masl_gl_render(masl_gl_, pkt);
                 restoreGlStateAfterMasl();
@@ -2114,7 +2238,7 @@ MaslStudioActions MaslStudioView::render() {
         } else if (use_graph_preview) {
             stageError("The graph has a mistake", graph_mssl_error_, {});
         } else if (use_mssl_preview) {
-            stageError("The shader has a mistake", mssl_error_, {});
+            stageError(is_pack_tab ? "The particle pack has a mistake" : "The shader has a mistake", mssl_error_, {});
         } else {
             stageError("The script has a mistake", compile_error_, [&] { goToError(); ImGui::SetWindowFocus("###MASL Script Editor"); });
         }
@@ -2298,7 +2422,7 @@ MaslStudioActions MaslStudioView::render() {
                 const auto& cur = tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))];
                 ImGui::Separator();
                 ImGui::Text("File: %s", cur.title.c_str());
-                ImGui::Text("Format: %s", languageBadge(tabLanguage(cur)));
+                ImGui::Text("Format: %s", isPack(cur) ? "Particle pack" : languageBadge(tabLanguage(cur)));
                 ImGui::Text("Size: %zu bytes", cur.text.size());
             }
         }

@@ -3,6 +3,7 @@
 #include "backends/gl/masl_gl.hpp"
 #include "compiler/compiler.hpp"
 #include "compiler/mssl.hpp"
+#include "compiler/pack.hpp"
 #include "compiler/sdf3d.hpp"
 #include "font/masl_font.hpp"
 #include "ir/masl_ir.hpp"
@@ -11,12 +12,17 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct masl_engine {
     float live_audio = -1.0f;   // below 0: the levels of the audio file
+    bool  live_values = false;
+    float preview_bpm = 120.0f;
     std::vector<uint8_t>                         arena_storage;
     masl::FrameArena                             arena;
     masl::FontAtlas                              font_atlas;
@@ -25,9 +31,11 @@ struct masl_engine {
     masl::FramePacket                            packet{};
     std::string                                  last_error;
     std::string                                  last_glsl;
+    std::string                                  last_pack;
     std::unordered_map<std::string, std::string> cli_vars;
     masl::AudioOverride                          audio_override;
-    std::string                                  loaded_font_path;
+    std::vector<std::string>                     baked_fonts{std::string{}};    // what the letters were made from
+    std::unordered_set<uint32_t>                 baked_letters;
     bool                                         hud_active = false;
     masl::OpenFiles                              open_files;
     size_t                                       sdf3d_p0_pool_base = SIZE_MAX;
@@ -95,6 +103,16 @@ void masl_set_audio_levels(masl_engine_t* engine, float level) {
     if (engine) engine->live_audio = std::clamp(level, 0.0f, 1.0f);
 }
 
+void masl_set_live_values(masl_engine_t* engine, bool on) {
+    if (engine) engine->live_values = on;
+}
+
+void masl_set_sdf3d_preview_bpm(masl_engine_t* engine, float bpm) {
+    if (!engine || !(bpm > 0.0f)) return;
+    engine->preview_bpm = bpm;
+    if (engine->sdf3d_p0_pool_base != SIZE_MAX) engine->program.bpm = bpm;
+}
+
 bool masl_set_audio_offset(masl_engine_t* engine, float offset_sec) {
     if (!engine) return false;
     engine->audio_override.has_offset = true;
@@ -113,9 +131,9 @@ bool masl_compile_with_path(masl_engine_t* engine,
     if (!engine || !source) return false;
     engine->last_error.clear();
     struct Scope {
-        explicit Scope(const masl::OpenFiles& files) { masl::set_open_files(&files); }
-        ~Scope() { masl::set_open_files(nullptr); }
-    } const open_files(engine->open_files);
+        Scope(const masl::OpenFiles& files, bool live) { masl::set_open_files(&files); masl::set_live_values(live); }
+        ~Scope() { masl::set_open_files(nullptr); masl::set_live_values(false); }
+    } const open_files(engine->open_files, engine->live_values);
     if (!masl::compile_masl(std::string_view(source, length),
                             engine->program,
                             engine->last_error,
@@ -124,31 +142,30 @@ bool masl_compile_with_path(masl_engine_t* engine,
                             &engine->audio_override)) {
         return false;
     }
+    engine->sdf3d_p0_pool_base = SIZE_MAX;
     engine->layer_cache.clear();
-    bool need_font_rebake = (engine->program.font_path != engine->loaded_font_path);
-    if (!need_font_rebake) {
-        for (const std::string& s : engine->program.str_pool) {
-            size_t i = 0;
-            while (i < s.size()) {
-                uint32_t cp = masl::next_utf8_cp(s, i);
-                if (cp >= 127u && !engine->font_atlas.has_glyph(cp)) {
-                    need_font_rebake = true;
-                    break;
-                }
-            }
-            if (need_font_rebake) break;
+    // Making the letters takes far longer than all the rest. So it happens only for fonts and letters that are new, and not
+    // again and again for letters that the font simply does not have.
+    std::vector<std::string> fonts = engine->program.font_paths;
+    if (fonts.empty()) fonts.push_back(engine->program.font_path);
+    const bool other_fonts = fonts != engine->baked_fonts;
+    std::unordered_set<uint32_t> letters;
+    bool new_letters = false;
+    for (const std::string& s : engine->program.str_pool) {
+        for (size_t i = 0; i < s.size();) {
+            const uint32_t cp = masl::next_utf8_cp(s, i);
+            if (cp < 127u || !letters.insert(cp).second || engine->baked_letters.count(cp) != 0u) continue;
+            new_letters = new_letters || fonts.size() > 1u || !engine->font_atlas.has_glyph(cp);
         }
     }
-    if (need_font_rebake || engine->program.font_paths.size() > 1) {
-        std::vector<std::string> fpaths = engine->program.font_paths;
-        if (fpaths.empty()) fpaths.push_back(engine->program.font_path);
-        if (!masl::build_font_atlas_for_fonts(fpaths,
-                                              engine->program.str_pool,
-                                              engine->font_atlas)) {
+    if (other_fonts || new_letters) {
+        if (!masl::build_font_atlas_for_fonts(fonts, engine->program.str_pool, engine->font_atlas)) {
             engine->last_error = "Failed to load font file(s)";
+            engine->baked_fonts.assign(1u, "?");
             return false;
         }
-        engine->loaded_font_path = engine->program.font_path;
+        engine->baked_fonts   = std::move(fonts);
+        engine->baked_letters = std::move(letters);
     }
     return true;
 }
@@ -241,6 +258,7 @@ const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
     if (!engine) return nullptr;
     engine->hud_active = false;
     engine->last_error.clear();
+    engine->layer_cache.live_audio = engine->live_audio;
     if (!masl::VirtualMachine::eval(engine->program,
                                     engine->font_atlas,
                                     time_sec,
@@ -523,28 +541,7 @@ bool masl_compile_mssl_preview(masl_engine_t* engine,
     };
 
     if (!res.is_post) {
-        // Wrap draw shader with clip compatibility matching compiler.cpp::wrap_draw_shader
-        std::string wrapped = "#version 330 core\n#define main masl_user_main\n";
-        size_t pos = res.glsl.find('\n');
-        wrapped += (pos != std::string::npos) ? res.glsl.substr(pos + 1) : res.glsl;
-        wrapped += R"GLSL(
-#undef main
-uniform sampler2D uMaslClipTex;
-uniform int       uMaslHasClip;
-uniform int       uMaslIsClipPass;
-uniform vec2      uMaslTarget;
-void main() {
-    masl_user_main();
-    if (uMaslIsClipPass != 0) {
-        oColor = vec4(1.0, 1.0, 1.0, oColor.a);
-    } else if (uMaslHasClip != 0) {
-        float m = texture(uMaslClipTex, gl_FragCoord.xy / max(uMaslTarget, vec2(1.0))).r;
-        oColor.a *= (uMaslHasClip == 2) ? (1.0 - m) : m;
-    }
-    if (oColor.a <= 0.001) discard;
-}
-)GLSL";
-        prog.custom_shaders.push_back(std::move(wrapped));
+        prog.custom_shaders.push_back(masl::wrap_draw_shader(res.glsl));
 
         float p[16]{};
         for (const auto& mp : res.params) {
@@ -599,6 +596,7 @@ void main() {
     shot.local_count  = 0u;
     prog.shots.push_back(std::move(shot));
 
+    engine->sdf3d_p0_pool_base = SIZE_MAX;
     engine->program = std::move(prog);
     engine->layer_cache.clear();
     return true;
@@ -700,6 +698,25 @@ bool masl_get_draw_cmd_page(const masl_engine_t* engine, uint32_t index, float o
     return true;
 }
 
+const char* masl_make_pack(masl_engine_t* engine, const char* source, size_t length, const char* file_path) {
+    if (!engine || !source) return nullptr;
+    engine->last_error.clear();
+    namespace fs = std::filesystem;
+    const fs::path folder = file_path ? fs::path(file_path).parent_path() : fs::path();
+    const auto read = [&](const std::string& name, std::vector<uint8_t>& out) {
+        std::ifstream f(folder / name, std::ios::binary);
+        if (!f) return false;
+        out.assign(std::istreambuf_iterator<char>(f), {});
+        return out.size() <= masl::PackLimits::kFile;
+    };
+    if (!masl::embed_pictures(std::string_view(source, length), read, engine->last_pack, engine->last_error)) return nullptr;
+    if (engine->last_pack.size() > masl::PackLimits::kFile) { engine->last_error = "This particle pack would be too large"; return nullptr; }
+    // Others will read it as a pack, so it has to hold up as one.
+    masl::CompiledProgram as_pack;
+    if (!masl::compile_masl(engine->last_pack, as_pack, engine->last_error, (folder / "pack.msprt").string())) return nullptr;
+    return engine->last_pack.c_str();
+}
+
 bool masl_compile_sdf3d_to_glsl(masl_engine_t* engine,
                                 const char* source,
                                 size_t length,
@@ -729,7 +746,6 @@ bool masl_compile_sdf3d_preview(masl_engine_t* engine,
     if (!engine || !source) return false;
     engine->last_error.clear();
     engine->last_glsl.clear();
-    engine->sdf3d_p0_pool_base = SIZE_MAX;
 
     masl::Sdf3DFileResolver resolver;
     if (mem_names && mem_sources && mem_count > 0u) {
@@ -751,7 +767,7 @@ bool masl_compile_sdf3d_preview(masl_engine_t* engine,
     }
 
     masl::Sdf3DCompileResult res = masl::compile_sdf3d(
-        std::string_view(source, length), is_scene, base_dir ? base_dir : "", resolver);
+        std::string_view(source, length), is_scene, base_dir ? base_dir : "", resolver, engine->live_values);
     if (!res.ok) {
         engine->last_error = res.error;
         return false;
@@ -782,31 +798,13 @@ bool masl_compile_sdf3d_preview(masl_engine_t* engine,
         emit_u16(idx);
     };
 
-    std::string wrapped = "#version 330 core\n#define main masl_user_main\n";
-    const size_t nl = res.glsl.find('\n');
-    wrapped += (nl != std::string::npos) ? res.glsl.substr(nl + 1) : res.glsl;
-    wrapped += R"GLSL(
-#undef main
-uniform sampler2D uMaslClipTex;
-uniform int       uMaslHasClip;
-uniform int       uMaslIsClipPass;
-uniform vec2      uMaslTarget;
-void main() {
-    masl_user_main();
-    if (uMaslIsClipPass != 0) {
-        oColor = vec4(1.0, 1.0, 1.0, oColor.a);
-    } else if (uMaslHasClip != 0) {
-        float m = texture(uMaslClipTex, gl_FragCoord.xy / max(uMaslTarget, vec2(1.0))).r;
-        oColor.a *= (uMaslHasClip == 2) ? (1.0 - m) : m;
-    }
-    if (oColor.a <= 0.001) discard;
-}
-)GLSL";
-    prog.custom_shaders.push_back(std::move(wrapped));
+    prog.bpm = engine->preview_bpm;
+    const std::string scene_name = res.name;
+    masl::add_scene_shader(prog, std::move(res));
 
     emit_f32(0.0f); emit_f32(0.0f); emit_f32(float(prog.width)); emit_f32(float(prog.height));
     for (int i = 0; i < 4; ++i) emit_f32(0.0f); // tex0..3
-    engine->sdf3d_p0_pool_base = prog.f32_pool.size();
+    const size_t p0_pool_base = prog.f32_pool.size();
     for (int i = 0; i < 16; ++i) emit_f32(0.0f); // p0..15 stored consecutively
     for (int i = 0; i < 8; ++i) emit_u32(0u);    // c0..7
     emit_op(masl::OpCode::DRAW_SHADER_RECT);
@@ -814,13 +812,14 @@ void main() {
     emit_op(masl::OpCode::HALT);
 
     masl::ShotDef shot{};
-    shot.name         = res.name.empty() ? "sdf3d_preview" : res.name;
+    shot.name         = scene_name.empty() ? "sdf3d_preview" : scene_name;
     shot.start_sec    = 0.0f;
     shot.duration_sec = 60.0f;
     shot.code_offset  = 0u;
     shot.local_count  = 0u;
     prog.shots.push_back(std::move(shot));
 
+    engine->sdf3d_p0_pool_base = p0_pool_base;
     engine->program = std::move(prog);
     engine->layer_cache.clear();
     return true;

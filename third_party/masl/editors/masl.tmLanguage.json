@@ -46,13 +46,13 @@
     },
     "numbers": {
       "name": "constant.numeric.masl",
-      "match": "\\b[0-9]+(\\.[0-9]+)?(ms|fps|s)?\\b"
+      "match": "\\b[0-9]+(\\.[0-9]+)?( ?(beats?|bars?)|ms|fps|s|b)?\\b"
     },
     "keywords": {
       "patterns": [
         {
           "name": "keyword.declaration.masl",
-          "match": "\\b(canvas|palette|assets|import|audio|font|var|rig|fn|shot|transition|camera|layer|clip|post|caption|path|group|let)\\b"
+          "match": "\\b(canvas|palette|assets|import|audio|font|var|rig|fn|shot|transition|camera|layer|clip|post|caption|path|group|let|emitter|physics)\\b"
         },
         {
           "name": "keyword.control.masl",
@@ -60,23 +60,23 @@
         },
         {
           "name": "constant.language.masl",
-          "match": "\\b(true|false|transparent|nonzero|evenodd|round|butt|square|normal|multiply|screen|overlay|mask|cutout|add|additive|none|tree_rim|hill_rim|left|center|right|linear|sine_in|sine_out|sine_inout|quad_in|quad_out|quad_inout|cubic_in|cubic_out|cubic_inout|quint_in|quint_out|quint_inout|back_out|back_inout|elastic_out|bounce_out|crossfade|dip_to_black|dip|wipe|slide)\\b"
+          "match": "\\b(true|false|transparent|nonzero|evenodd|round|butt|square|normal|multiply|screen|overlay|mask|cutout|add|additive|none|tree_rim|hill_rim|left|center|right|confetti|spark|glow|linear|sine_in|sine_out|sine_inout|quad_in|quad_out|quad_inout|cubic_in|cubic_out|cubic_inout|quint_in|quint_out|quint_inout|back_out|back_inout|elastic_out|bounce_out|crossfade|dip_to_black|dip|wipe|slide)\\b"
         }
       ]
     },
     "builtins": {
       "name": "variable.language.masl",
-      "match": "\\b(time|global_time|duration|frame|width|height|audio_level|bass|audio_mid|audio_high|beat|pi)\\b"
+      "match": "\\b(time|global_time|duration|frame|width|height|audio_level|bass|audio_mid|audio_high|beat|song_beat|song_bar|particle|pi)\\b"
     },
     "functions": {
       "patterns": [
         {
           "name": "support.function.drawing.masl",
-          "match": "\\b(fill|translate|rotate|scale|rect|rounded_rect|gradient_rect|radial_gradient|circle|line|polygon|bezier|text|blit|shader_rect|mist|move_to|line_to|quad_to|cubic_to|close|trace|grain|posterize|threshold|chromatic_shift|blur|letterbox|bloom|vignette|contrast)\\b"
+          "match": "\\b(fill|translate|rotate|scale|rect|rounded_rect|gradient_rect|radial_gradient|circle|line|polygon|bezier|text|blit|shader_rect|mist|move_to|line_to|quad_to|cubic_to|close|trace|grain|posterize|threshold|chromatic_shift|blur|letterbox|bloom|vignette|contrast|scene3d|ball|box|spring|kick)\\b"
         },
         {
           "name": "support.function.math.masl",
-          "match": "\\b(abs|sin|cos|tan|atan|atan2|deg|rad|lerp|pingpong|spring|ease|sqrt|pow|exp|floor|min|max|clamp|smoothstep|hash|noise|rand|rgb|rgba|hsl|hsla|with_alpha|mix_color|load_csv|load_json|len|asset_width|asset_height)\\b"
+          "match": "\\b(abs|sin|cos|tan|atan|atan2|deg|rad|lerp|pingpong|spring|ease|sqrt|pow|exp|floor|min|max|clamp|smoothstep|hash|noise|rand|rgb|rgba|hsl|hsla|with_alpha|mix_color|load_csv|load_json|len|asset_width|asset_height|body_x|body_y|body_rot|body_count)\\b"
         }
       ]
     },

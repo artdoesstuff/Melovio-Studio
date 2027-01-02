@@ -3,7 +3,11 @@
 // Arranging what a .masl script draws: several elements at once, groups, and the order in which they are drawn.
 // A "unit" is a draw call or a group { } with everything in it, named by the line (from 1) on which it starts.
 
+#include "MaslSourcePatcher.hpp"
+#include "MaslTimelineModel.hpp"
+
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -59,6 +63,27 @@ bool shiftMaslUnitsAt(std::string& source, const std::vector<MaslShift>& shifts,
 
 /// Sets "fill", "stroke" or "color" of every unit that has it, also inside of groups. Returns how many.
 int recolorMaslUnits(std::string& source, const std::vector<int>& lines, const std::string& key, const std::string& value);
+
+/// What the screens ask about a script at every frame. Scripts have thousands of lines, so it is worked out once per text and
+/// kept: `of` only compares while nothing changes. What it returns is good until `of` is called with another text.
+class MaslIndex {
+public:
+    MaslIndex();
+    ~MaslIndex();
+    MaslIndex& of(const std::string& source);
+
+    const std::string& source() const;
+    const MaslUnit& unit(int line);
+    const ParsedMaslCall& call(int line);
+    const std::vector<MaslGroup>& groups();
+    const std::vector<MaslShotBlock>& shots();
+    const std::vector<MaslKeyframeTrack>& tracks();     ///< with names that say what moves
+    const std::vector<MaslBezierCall>& beziers();
+
+private:
+    struct Found;
+    std::unique_ptr<Found> found_;
+};
 
 /// Where a line of `before` is in `now`, when one place in the text was changed.
 int followLine(const std::string& before, const std::string& now, int line);

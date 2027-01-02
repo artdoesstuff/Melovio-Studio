@@ -1,0 +1,25 @@
+// Physics, particles and effects in 3D.
+object crate { box(size: (0.6, 0.6, 0.6), round: 0.03, color: #F2B84B) }
+object ball  { sphere(r: 0.4, color: #FF6B9D) }
+
+scene "stage" {
+    sky { top: #10131F, bottom: #3B2A4A, tonemap: aces }
+    camera3d main { pos: (4, 2.2, 6), target: (0, 1.0, 0), fov: 45 }
+    light sun { kind: directional, dir: (-0.5, 0.8, 0.4), color: #FFE9CF, intensity: 1.2 }
+    physics { gravity: 9.8, floor: 0, bounce: 0.25 }
+    plane(y: 0, color: #2C3144)
+
+    place crate { pos: (0, 0.3, 0), body: box, size: (0.6, 0.6, 0.6) }
+    place crate { pos: (0, 0.9, 0), body: box, size: (0.6, 0.6, 0.6) }
+    place crate { pos: (0, 1.5, 0), body: box, size: (0.6, 0.6, 0.6) }
+    place crate { pos: (0, 2.1, 0), body: box, size: (0.6, 0.6, 0.6), id: top }
+    place ball  { pos: (-6, 0.9, 0), body: ball, r: 0.4, vel: (6, 3, 0), mass: 2, id: shot }
+
+    emitter tail { on: shot, rate: 120, until: 3s, life: (0.3, 0.8), speed: (0.1, 0.5), spread: 180, size: (0.05, 0.12), color: #FFC46B, color_end: #FF3B1F }
+    emitter dust { rate: 20, area: (6, 3, 6), pos: (0, 1.5, 0), life: (2, 4), speed: 0.1, spread: 180, size: 0.02, color: #7FE7FF }
+    post {
+        dof(range: 0.6, blur: 6)
+        bloom(threshold: 0.7, intensity: 0.7, radius: 10)
+        vignette(strength: 0.4)
+    }
+}

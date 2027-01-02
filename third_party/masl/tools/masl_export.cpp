@@ -203,6 +203,7 @@ struct ExportOptions {
     uint32_t    width            = 0;
     uint32_t    height           = 0;
     float       fps              = 0.0f;
+    std::filesystem::path pack_path;
     float       start_sec        = 0.0f;
     float       duration_sec     = -1.0f;
     std::vector<std::pair<std::string, std::string>> vars;
@@ -217,6 +218,7 @@ void print_usage(const char* argv0) {
         "  --contact-sheet <file>  Render a grid contact sheet PNG of sampled frames\n"
         "  --grid <CxR>            Contact sheet grid dimensions (default: 4x4)\n"
         "  --raw-stdout            Write raw top-down RGBA8 frames to stdout\n"
+        "  --pack <file.msprt>     Write a particle pack: the script in one file, with its pictures in it\n"
         "  --check                 Compile and validate script without rendering\n"
         "  --safe-margin <px>      With --check, lint text glyph bounds against edge margin\n"
         "  --check-step <sec>      Sampling step for --safe-margin (default: 0.20s)\n"
@@ -251,6 +253,9 @@ bool parse_args(int argc, char** argv, ExportOptions& opts) {
         } else if (arg == "--mp4" && i + 1 < argc) {
             opts.mode = ExportMode::FfmpegMp4;
             opts.mp4_path = argv[++i];
+        } else if (arg == "--pack" && i + 1 < argc) {
+            opts.pack_path = argv[++i];
+            opts.mode = ExportMode::ContactSheet;
         } else if (arg == "--raw-stdout") {
             opts.mode = ExportMode::RawStdout;
         } else if (arg == "--contact-sheet" && i + 1 < argc) {
@@ -377,6 +382,14 @@ int main(int argc, char** argv) {
     };
 
     std::string script_path_str = opts.script_path.string();
+    if (!opts.pack_path.empty()) {
+        const char* pack = masl_make_pack(engine, src.data(), src.size(), script_path_str.c_str());
+        const bool  written = pack && (std::ofstream(opts.pack_path, std::ios::binary) << pack).good();
+        if (!written) std::fprintf(stderr, "[masl_export] No pack was made: %s\n", pack ? "the file can't be written" : masl_get_error(engine));
+        else std::fprintf(stderr, "[masl_export] Particle pack -> %s\n", opts.pack_path.string().c_str());
+        masl_destroy(engine);
+        return written ? 0 : 1;
+    }
     if (!masl_compile_with_path(engine, src.data(), src.size(), script_path_str.c_str())) {
         std::string err = masl_get_error(engine) ? masl_get_error(engine) : "Compile error";
         if (opts.check_only && opts.json_out) {

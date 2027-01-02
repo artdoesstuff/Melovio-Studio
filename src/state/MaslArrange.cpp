@@ -9,7 +9,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace melovio::state {
@@ -140,11 +142,28 @@ std::vector<ParsedMaslCall> callsBetween(const std::string& source, int first, i
 }
 } // namespace
 
-MaslUnit maslUnitAt(const std::string& source, int line) {
+namespace {
+/// A script, and what is needed to find something in it quickly.
+struct Text {
+    const std::string& source;
+    std::string code = onlyCode(source);
+    std::vector<std::size_t> lines = startsOf(source);
+
+    static std::vector<std::size_t> startsOf(const std::string& s) {
+        std::vector<std::size_t> out{0u};
+        for (std::size_t k = s.find('\n'); k != npos; k = s.find('\n', k + 1u)) out.push_back(k + 1u);
+        return out;
+    }
+    std::size_t start(int line) const { return line > 0 && static_cast<std::size_t>(line) <= lines.size() ? lines[static_cast<std::size_t>(line) - 1u] : npos; }
+    int line(std::size_t k) const { return static_cast<int>(std::upper_bound(lines.begin(), lines.end(), k) - lines.begin()); }
+};
+
+MaslUnit unitAt(const Text& text, int line) {
+    const std::string& source = text.source;
+    const std::string& code = text.code;
     MaslUnit u;
-    const std::size_t from = line > 0 ? offsetOfLine(source, line) : npos;
+    const std::size_t from = text.start(line);
     if (from == npos || from >= source.size()) return u;
-    const std::string code = onlyCode(source);
     const std::size_t stop = std::min(code.find('\n', from), code.size());
     std::size_t first = npos, last = npos;
     for (std::size_t k = from; k < stop && first == npos;) {
@@ -165,7 +184,7 @@ MaslUnit maslUnitAt(const std::string& source, int line) {
             u.name = word;
             if (code[next] == '(') { next = closing(code, next); if (next != npos) next = skip(code, next + 1u); }
             last = next != npos && next < code.size() && code[next] == '{' ? closing(code, next) : npos;
-        } else if (const auto call = parseMaslCallAtLine(source, line); call.valid && call.call_start == begin) {
+        } else if (const auto call = parseMaslCallOnLine(source, from, line); call.valid && call.call_start == begin) {
             first = begin;
             last = call.rparen_pos;
             u.name = call.fn_name;
@@ -174,7 +193,7 @@ MaslUnit maslUnitAt(const std::string& source, int line) {
     if (first == npos || last == npos) return MaslUnit{};
     u.valid = true;
     u.line = line;
-    u.last_line = lineOf(source, last);
+    u.last_line = text.line(last);
     u.begin = from;
     u.end = lineEnd(source, last);
     const auto empty = [&](std::size_t a, std::size_t b) { return std::all_of(code.begin() + static_cast<std::ptrdiff_t>(a), code.begin() + static_cast<std::ptrdiff_t>(b), [](char c) { return blank(c) || c == ';'; }); };
@@ -182,9 +201,10 @@ MaslUnit maslUnitAt(const std::string& source, int line) {
     return u;
 }
 
-std::vector<MaslGroup> findMaslGroups(const std::string& source) {
+std::vector<MaslGroup> groupsIn(const Text& text) {
     std::vector<MaslGroup> out;
-    const std::string code = onlyCode(source);
+    const std::string& source = text.source;
+    const std::string& code = text.code;
     for (std::size_t k = code.find("group"); k != npos; k = code.find("group", k + 5u)) {
         if ((k > 0u && inWord(code[k - 1u])) || (k + 5u < code.size() && inWord(code[k + 5u]))) continue;
         const std::size_t brace = skip(code, k + 5u);
@@ -192,7 +212,7 @@ std::vector<MaslGroup> findMaslGroups(const std::string& source) {
         MaslGroup g;
         g.close = closing(code, brace);
         if (g.close == npos) continue;
-        g.unit = maslUnitAt(source, lineOf(source, k));
+        g.unit = unitAt(text, text.line(k));
         if (!g.unit.valid || !g.unit.group) continue;
         g.open = brace + 1u;
         for (const auto& other : out) if (other.open <= k && g.close < other.close) g.parent = other.unit.line;
@@ -209,6 +229,51 @@ std::vector<MaslGroup> findMaslGroups(const std::string& source) {
         out.push_back(std::move(g));
     }
     return out;
+}
+} // namespace
+
+MaslUnit maslUnitAt(const std::string& source, int line) { return line > 0 ? unitAt(Text{source}, line) : MaslUnit{}; }
+std::vector<MaslGroup> findMaslGroups(const std::string& source) { return groupsIn(Text{source}); }
+
+struct MaslIndex::Found {
+    std::string source;
+    Text text{source};
+    std::unordered_map<int, MaslUnit> units;
+    std::unordered_map<int, ParsedMaslCall> calls;
+    std::optional<std::vector<MaslGroup>> groups;
+    std::optional<std::vector<MaslShotBlock>> shots;
+    std::optional<std::vector<MaslKeyframeTrack>> tracks;
+    std::optional<std::vector<MaslBezierCall>> beziers;
+    explicit Found(std::string s) : source(std::move(s)) {}
+};
+
+MaslIndex::MaslIndex() : found_(std::make_unique<Found>(std::string())) {}
+MaslIndex::~MaslIndex() = default;
+
+MaslIndex& MaslIndex::of(const std::string& source) {
+    if (found_->source != source) found_ = std::make_unique<Found>(source);
+    return *this;
+}
+const std::string& MaslIndex::source() const { return found_->source; }
+const MaslUnit& MaslIndex::unit(int line) {
+    const auto [at, is_new] = found_->units.try_emplace(line);
+    if (is_new) at->second = unitAt(found_->text, line);
+    return at->second;
+}
+const ParsedMaslCall& MaslIndex::call(int line) {
+    const auto [at, is_new] = found_->calls.try_emplace(line);
+    if (const auto from = found_->text.start(line); is_new && from != npos) at->second = parseMaslCallOnLine(found_->source, from, line);
+    return at->second;
+}
+const std::vector<MaslGroup>& MaslIndex::groups() { if (!found_->groups) found_->groups = groupsIn(found_->text); return *found_->groups; }
+const std::vector<MaslShotBlock>& MaslIndex::shots() { if (!found_->shots) found_->shots = parseMaslShots(found_->source); return *found_->shots; }
+const std::vector<MaslBezierCall>& MaslIndex::beziers() { if (!found_->beziers) found_->beziers = parseMaslBezierCalls(found_->source); return *found_->beziers; }
+const std::vector<MaslKeyframeTrack>& MaslIndex::tracks() {
+    if (!found_->tracks) {
+        found_->tracks = parseMaslKeyframeTracks(found_->source);
+        for (auto& t : *found_->tracks) t.label = trackName(found_->source, t);
+    }
+    return *found_->tracks;
 }
 
 int maslGroupAround(const std::vector<MaslGroup>& groups, int line, bool outermost) {

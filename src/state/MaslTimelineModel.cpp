@@ -215,7 +215,7 @@ MaslErrorPlace parseMaslErrorPlace(const std::string& message) {
     const auto number = [&](std::size_t from) { return std::atoi(message.c_str() + from); };
     const auto digit = [&](std::size_t i) { return i < message.size() && std::isdigit(static_cast<unsigned char>(message[i])); };
     // "stage.masl:12: ..." - the last one is the file furthest in, where the mistake is.
-    for (const std::string_view ending : {".masl:", ".mssl:", ".msobj:", ".msscene:"}) {
+    for (const std::string_view ending : {".masl:", ".mssl:", ".msobj:", ".msscene:", ".msprt:"}) {
         for (std::size_t p = message.find(ending); p != std::string::npos; p = message.find(ending, p + 1u)) {
             const std::size_t after = p + ending.size();
             if (!digit(after)) continue;

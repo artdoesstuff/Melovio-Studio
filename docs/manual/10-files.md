@@ -46,6 +46,7 @@ Everything but WAV needs FFmpeg for export.
 | `.msvsm` | A node graph |
 | `.msobj` | A 3D object |
 | `.msscene` | A 3D scene |
+| `.msprt` | A particle pack, with its pictures inside, to share |
 | `.mp4` `.webm` | Videos that you export. They need FFmpeg |
 
 ## Looks

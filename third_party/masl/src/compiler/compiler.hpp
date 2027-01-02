@@ -26,4 +26,14 @@ bool compile_masl(std::string_view source,
 using OpenFiles = std::unordered_map<std::string, std::string>;
 void set_open_files(const OpenFiles* files) noexcept;
 
+/// While this is on, compile_masl() on this thread keeps the numbers of 3D scenes out of their shaders. See compile_sdf3d().
+void set_live_values(bool on) noexcept;
+
+/// Renames main() of a shader for shader_rect(), so that clip { } can run after it.
+std::string wrap_draw_shader(const std::string& src);
+
+struct Sdf3DCompileResult;
+/// Puts a compiled 3D scene among the shaders of a program, and tells its index there.
+uint16_t add_scene_shader(CompiledProgram& prog, Sdf3DCompileResult&& scene);
+
 } // namespace masl
