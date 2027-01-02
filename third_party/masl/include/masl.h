@@ -30,6 +30,8 @@ bool           masl_set_var(masl_engine_t* engine, const char* name, const char*
 void           masl_clear_audio(masl_engine_t* engine);
 bool           masl_set_audio(masl_engine_t* engine, const char* file_path, float offset_sec);
 bool           masl_set_audio_offset(masl_engine_t* engine, float offset_sec);
+/* Loudness from 0 to 1 that shaders see from the next frame on, for sound that is playing rather than in a file. */
+void           masl_set_audio_levels(masl_engine_t* engine, float level);
 
 bool           masl_compile(masl_engine_t* engine, const char* source, size_t length);
 bool           masl_compile_with_path(masl_engine_t* engine,
@@ -145,6 +147,9 @@ void                masl_set_sdf3d_preview_camera(masl_engine_t* engine,
                                                   float fov_deg,
                                                   bool show_grid,
                                                   int shading_mode);
+
+/* The size in pixels that the 3D preview is drawn in, 1280 x 720 after compiling. Give the renderer the same. */
+void                masl_set_sdf3d_preview_size(masl_engine_t* engine, uint32_t width, uint32_t height);
 
 #ifdef __cplusplus
 }

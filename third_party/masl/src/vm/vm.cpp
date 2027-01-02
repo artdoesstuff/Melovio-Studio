@@ -168,6 +168,7 @@ inline float eval_ease(EaseType type, float t) noexcept {
                 return n1 * u * u + 0.984375f;
             }
         }
+        case EaseType::FirstCurve: break;
     }
     return t;
 }
@@ -202,6 +203,13 @@ inline float u32_bits_to_f32(uint32_t u) noexcept {
     float v = 0.0f;
     std::memcpy(&v, &u, sizeof(v));
     return v;
+}
+
+inline float eval_ease(const CompiledProgram& prog, EaseType type, float t) noexcept {
+    const size_t curve = static_cast<size_t>(type) - static_cast<size_t>(EaseType::FirstCurve);     // huge for the named ones
+    if (curve >= prog.ease_curves.size()) return eval_ease(type, t);
+    const auto& c = prog.ease_curves[curve];
+    return eval_cubic_bezier(std::clamp(t, 0.0f, 1.0f), c[0], c[1], c[2], c[3]);
 }
 
 static std::string_view resolve_str_handle(const CompiledProgram& prog, uint32_t h, char utf8_buf[8]) noexcept {
@@ -902,7 +910,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
 
             case OpCode::EVAL_EASE: {
                 auto ease = static_cast<EaseType>(read_u8());
-                push(eval_ease(ease, pop()));
+                push(eval_ease(prog, ease, pop()));
                 break;
             }
 
@@ -913,7 +921,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                 float end_v = pop();
                 float beg_v = pop();
                 float raw_t = (t1 > t0) ? (shot_time - t0) / (t1 - t0) : (shot_time >= t0 ? 1.0f : 0.0f);
-                float k     = eval_ease(ease, raw_t);
+                float k     = eval_ease(prog, ease, raw_t);
                 push(beg_v + (end_v - beg_v) * k);
                 break;
             }
@@ -941,7 +949,7 @@ bool eval_shot_slice(const CompiledProgram& prog,
                         if (shot_time >= kf_t[i] && shot_time <= kf_t[i + 1]) {
                             float span  = kf_t[i + 1] - kf_t[i];
                             float raw_t = (span > 1e-6f) ? (shot_time - kf_t[i]) / span : 1.0f;
-                            float k     = eval_ease(seg_eases[i], raw_t);
+                            float k     = eval_ease(prog, seg_eases[i], raw_t);
                             result      = kf_v[i] + (kf_v[i + 1] - kf_v[i]) * k;
                             break;
                         }
@@ -2528,7 +2536,7 @@ bool VirtualMachine::eval(const CompiledProgram& prog,
             }
 
             float raw_p   = std::clamp((out_packet.time_sec - trans_start) / trans_dur, 0.0f, 1.0f);
-            float eased_p = eval_ease(shot_a.transition.ease, raw_p);
+            float eased_p = eval_ease(prog, shot_a.transition.ease, raw_p);
 
             out_packet.shot_count           = 2;
             out_packet.transition.type      = static_cast<TransitionType>(shot_a.transition.mode);

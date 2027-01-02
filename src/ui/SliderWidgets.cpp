@@ -203,10 +203,19 @@ bool sliderImpl(const char* label,
     }
 
     if ((vertical && grab_bb.Max.y > grab_bb.Min.y) || (!vertical && grab_bb.Max.x > grab_bb.Min.x)) {
-        window->DrawList->AddRectFilled(
-            grab_bb.Min, grab_bb.Max,
-            GetColorU32(g.ActiveId == id ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab),
-            style.GrabRounding);
+        const ImGuiCol grab_col = g.ActiveId == id ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab;
+        if (vertical) {
+            window->DrawList->AddRectFilled(grab_bb.Min, grab_bb.Max, GetColorU32(grab_col), style.GrabRounding);
+        } else {
+            // The bar is filled up to the value, and the number on it stays readable.
+            const float x = ImLerp(frame_bb.Min.x, frame_bb.Max.x, (grab_bb.Min.x - frame_bb.Min.x - 2.0f) / std::max(1.0f, frame_bb.GetWidth() - grab_bb.GetWidth() - 4.0f));
+            const float line = std::max(2.0f, std::floor(GetFontSize() / 7.0f));
+            const float at = ImClamp(x, frame_bb.Min.x + line, frame_bb.Max.x);
+            window->DrawList->PushClipRect(frame_bb.Min, ImVec2(at, frame_bb.Max.y), true);
+            window->DrawList->AddRectFilled(frame_bb.Min, frame_bb.Max, GetColorU32(grab_col, hovered || g.ActiveId == id ? 0.34f : 0.24f), style.FrameRounding);
+            window->DrawList->PopClipRect();
+            window->DrawList->AddRectFilled(ImVec2(at - line, frame_bb.Min.y + 2.0f), ImVec2(at, frame_bb.Max.y - 2.0f), GetColorU32(grab_col), 1.0f);
+        }
     }
 
     const bool is_mixed = (g.LastItemData.ItemFlags & ImGuiItemFlags_MixedValue) != 0;

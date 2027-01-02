@@ -1,4 +1,5 @@
 #include "VocalEditorView.hpp"
+#include "../app/Skin.hpp"
 #include "VoicebankEulaModal.hpp"
 #include "Widgets.hpp"
 
@@ -149,7 +150,7 @@ VocalEditorActions VocalEditorView::render() {
     auto* tr = resolveActiveVocalTrack();
 
     if (!tr) {
-        if (ImGui::Begin("Vocal Synth Editor (Yune)")) {
+        if (ImGui::Begin("Lyrics & Melody###Vocal Synth Editor (Yune)")) {
             ImGui::TextDisabled("No Vocal Synth track in project.");
             if (ImGui::Button("+ Create Vocal Synth Track")) {
                 auto cmd = std::make_unique<melovio::state::AddTrackCommand>(
@@ -207,7 +208,7 @@ void VocalEditorView::renderBulkLyricModal(melovio::state::Track& track,
         const auto tokens = melovio::engine::tokenizeLyrics(bulk_lyrics_buf_, mode);
 
         ImGui::Spacing();
-        ImGui::TextColored(ImVec4(0.45f, 0.86f, 0.78f, 1.0f),
+        ImGui::TextColored(skin4(0.45f, 0.86f, 0.78f, 1.0f),
                            "Parsed %zu tokens  |  Track has %zu notes",
                            tokens.size(), track.vocal.notes.size());
 
@@ -227,7 +228,7 @@ void VocalEditorView::renderBulkLyricModal(melovio::state::Track& track,
 
         const bool can_apply = !tokens.empty() && !track.vocal.notes.empty();
         ImGui::BeginDisabled(!can_apply);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.56f, 0.44f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.20f, 0.56f, 0.44f, 1.0f));
         if (ImGui::Button("Apply Lyrics", ImVec2(128.0f, 0.0f))) {
             auto before = track.vocal;
             auto after = track.vocal;
@@ -272,7 +273,7 @@ void VocalEditorView::renderBulkLyricModal(melovio::state::Track& track,
 
 void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
                                            VocalEditorActions& actions) {
-    if (!ImGui::Begin("Vocal Synth Editor (Yune)")) {
+    if (!ImGui::Begin("Lyrics & Melody###Vocal Synth Editor (Yune)")) {
         ImGui::End();
         return;
     }
@@ -325,7 +326,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
 
     // Lyrics & MIDI Import Action Group
     ImGui::SameLine(0.0f, 12.0f);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.46f, 0.22f, 0.40f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.46f, 0.22f, 0.40f, 1.0f));
     if (ImGui::Button("Lyrics...")) {
         open_bulk_lyric_modal_ = true;
     }
@@ -396,13 +397,13 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     ImGui::SameLine(0.0f, 10.0f);
     const bool busy = vocal_worker_.isTrackRendering(track.id);
     if (busy) {
-        ImGui::TextColored(ImVec4(0.95f, 0.76f, 0.28f, 1.0f), "Synthesizing...");
+        ImGui::TextColored(skin4(0.95f, 0.76f, 0.28f, 1.0f), "Synthesizing...");
     } else {
         if (ImGui::Button("Re-Synth")) {
             vocal_worker_.requestTrackRender(track.id, track.vocal, bpm, sr);
         }
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.62f, 1.0f), "V%d | %zu notes",
+        ImGui::TextColored(skin4(0.35f, 0.85f, 0.62f, 1.0f), "V%d | %zu notes",
                            std::clamp(track.vocal.vocal_generation, 1, 4), track.vocal.notes.size());
     }
 
@@ -512,7 +513,7 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     const int hover_midi = (hovered && mouse.y >= origin.y + kRulerH) ? yToMidi(mouse.y) : -1;
 
     dl->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
-    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), IM_COL32(18, 20, 26, 255));
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), skin32(18, 20, 26, 255));
 
     // Piano rows & keyboard strip
     for (int m = top_midi_; m >= bottom_midi_; --m) {
@@ -522,16 +523,16 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         const bool bk = isBlackKey(m);
         const bool is_hov_row = (m == hover_midi);
         dl->AddRectFilled(ImVec2(origin.x + kKeyW, y0), ImVec2(origin.x + size.x, y1),
-                          is_hov_row ? IM_COL32(44, 46, 62, 255)
-                                     : (bk ? IM_COL32(20, 22, 29, 255) : IM_COL32(28, 31, 40, 255)));
+                          is_hov_row ? skin32(44, 46, 62, 255)
+                                     : (bk ? skin32(20, 22, 29, 255) : skin32(28, 31, 40, 255)));
         dl->AddLine(ImVec2(origin.x + kKeyW, y1), ImVec2(origin.x + size.x, y1),
-                    (m % 12 == 0) ? IM_COL32(66, 74, 96, 255) : IM_COL32(36, 40, 52, 255), 1.0f);
+                    (m % 12 == 0) ? skin32(66, 74, 96, 255) : skin32(36, 40, 52, 255), 1.0f);
 
         const ImU32 key_col = is_hov_row
             ? (bk ? IM_COL32(84, 62, 92, 255) : IM_COL32(240, 190, 214, 255))
             : (bk ? IM_COL32(26, 28, 36, 255) : IM_COL32(222, 226, 236, 255));
         dl->AddRectFilled(ImVec2(origin.x, y0), ImVec2(origin.x + kKeyW - 1.0f, y1), key_col);
-        dl->AddLine(ImVec2(origin.x, y1), ImVec2(origin.x + kKeyW, y1), IM_COL32(70, 76, 90, 255), 1.0f);
+        dl->AddLine(ImVec2(origin.x, y1), ImVec2(origin.x + kKeyW, y1), skin32(70, 76, 90, 255), 1.0f);
         if (m % 12 == 0 || is_hov_row) {
             const std::string lbl = midiName(m);
             dl->AddText(ImVec2(origin.x + 6.0f, y0 + 2.0f),
@@ -552,15 +553,15 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
             const float bx1 = std::min(origin.x + size.x, secToX(static_cast<double>(bar + 1) * bar_sec));
             if (bx1 > bx0) {
                 dl->AddRectFilled(ImVec2(bx0, origin.y + kRulerH), ImVec2(bx1, origin.y + size.y),
-                                  IM_COL32(255, 255, 255, 7));
+                                  skin32(255, 255, 255, 7));
             }
         }
     }
 
-    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + kRulerH), IM_COL32(26, 30, 40, 255));
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + kRulerH), skin32(26, 30, 40, 255));
     if (hover_midi >= 0) {
         const std::string hl = midiName(hover_midi);
-        dl->AddText(ImVec2(origin.x + 8.0f, origin.y + 5.0f), IM_COL32(240, 148, 196, 240), hl.c_str());
+        dl->AddText(ImVec2(origin.x + 8.0f, origin.y + 5.0f), skin32(240, 148, 196, 240), hl.c_str());
     }
 
     const int subdivs = (snap_idx_ == 2) ? 4 : (snap_idx_ == 1 || snap_idx_ == 3) ? 2 : 1;
@@ -577,19 +578,19 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         if (x >= origin.x + kKeyW - 1.0f) {
             if (is_bar) {
                 dl->AddLine(ImVec2(x, origin.y), ImVec2(x, origin.y + size.y),
-                            IM_COL32(106, 120, 152, 255), 1.6f);
+                            skin32(106, 120, 152, 255), 1.6f);
                 char lbl[32];
                 std::snprintf(lbl, sizeof(lbl), "%lld", static_cast<long long>(b / sig_num + 1));
-                dl->AddText(ImVec2(x + 5.0f, origin.y + 4.0f), IM_COL32(226, 234, 248, 255), lbl);
+                dl->AddText(ImVec2(x + 5.0f, origin.y + 4.0f), skin32(226, 234, 248, 255), lbl);
             } else {
                 dl->AddLine(ImVec2(x, origin.y + kRulerH * 0.55f), ImVec2(x, origin.y + size.y),
-                            IM_COL32(60, 68, 86, 255), 1.0f);
+                            skin32(60, 68, 86, 255), 1.0f);
                 if (beat_px >= 38.0f) {
                     char blbl[32];
                     std::snprintf(blbl, sizeof(blbl), "%lld.%lld",
                                   static_cast<long long>(b / sig_num + 1),
                                   static_cast<long long>(b % sig_num + 1));
-                    dl->AddText(ImVec2(x + 3.0f, origin.y + 6.0f), IM_COL32(138, 148, 170, 210), blbl);
+                    dl->AddText(ImVec2(x + 3.0f, origin.y + 6.0f), skin32(138, 148, 170, 210), blbl);
                 }
             }
         }
@@ -600,13 +601,13 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
                 if (sx >= origin.x + kKeyW && sx <= origin.x + size.x) {
                     const bool is_half = (subdivs == 4 && s == 2);
                     dl->AddLine(ImVec2(sx, origin.y + kRulerH), ImVec2(sx, origin.y + size.y),
-                                is_half ? IM_COL32(46, 52, 66, 255) : IM_COL32(34, 38, 50, 255), 1.0f);
+                                is_half ? skin32(46, 52, 66, 255) : skin32(34, 38, 50, 255), 1.0f);
                 }
             }
         }
     }
     dl->AddLine(ImVec2(origin.x, origin.y + kRulerH),
-                ImVec2(origin.x + size.x, origin.y + kRulerH), IM_COL32(84, 92, 114, 255), 1.0f);
+                ImVec2(origin.x + size.x, origin.y + kRulerH), skin32(84, 92, 114, 255), 1.0f);
 
     // Ruler scrub
     if (hovered && mouse.x >= origin.x + kKeyW && mouse.y >= origin.y && mouse.y <= origin.y + kRulerH &&
@@ -636,29 +637,29 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         const bool on_resize_edge = is_mouse_over && (mouse.x >= resize_x0);
 
         const bool sel = (n.id == selected_note_id_);
-        const ImU32 fill = sel ? IM_COL32(228, 92, 150, 240)
-                         : is_mouse_over ? IM_COL32(204, 84, 138, 232)
-                                         : IM_COL32(178, 70, 122, 220);
+        const ImU32 fill = sel ? skin32(228, 92, 150, 240)
+                         : is_mouse_over ? skin32(204, 84, 138, 232)
+                                         : skin32(178, 70, 122, 220);
         // Subtle drop shadow
-        dl->AddRectFilled(ImVec2(x0 + 1.0f, y0 + 2.0f), ImVec2(x1 + 1.0f, y1 + 2.0f), IM_COL32(6, 7, 10, 90), 4.0f);
+        dl->AddRectFilled(ImVec2(x0 + 1.0f, y0 + 2.0f), ImVec2(x1 + 1.0f, y1 + 2.0f), skin32(6, 7, 10, 90), 4.0f);
         dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), fill, 4.0f);
         // Left accent stripe
         dl->AddRectFilled(ImVec2(x0, y0 + 1.0f), ImVec2(std::min(x1, x0 + 3.5f), y1 - 1.0f),
-                          IM_COL32(255, 198, 224, 220), 2.0f);
+                          skin32(255, 198, 224, 220), 2.0f);
         // Top highlight bevel
         dl->AddLine(ImVec2(x0 + 3.0f, y0 + 1.0f), ImVec2(std::max(x0 + 3.0f, x1 - 3.0f), y0 + 1.0f),
-                    IM_COL32(255, 220, 238, 95), 1.0f);
+                    skin32(255, 220, 238, 95), 1.0f);
         dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1),
-                    sel ? IM_COL32(255, 244, 250, 255) : IM_COL32(235, 130, 178, 200), 4.0f, 0,
+                    sel ? skin32(255, 244, 250, 255) : skin32(235, 130, 178, 200), 4.0f, 0,
                     sel ? 1.8f : 1.0f);
 
         const bool show_handle = on_resize_edge || (note_drag_ == NoteDrag::Resize && drag_note_id_ == n.id);
         if (show_handle) {
             dl->AddRectFilled(ImVec2(std::max(x0, x1 - 4.0f), y0 + 1.0f),
-                              ImVec2(x1, y1 - 1.0f), IM_COL32(255, 244, 250, 245), 2.0f);
+                              ImVec2(x1, y1 - 1.0f), skin32(255, 244, 250, 245), 2.0f);
         }
 
-        dl->AddText(ImVec2(x0 + 6.0f, y0 + 1.0f), IM_COL32(255, 255, 255, 255), n.lyric.c_str());
+        dl->AddText(ImVec2(x0 + 6.0f, y0 + 1.0f), skin32(255, 255, 255, 255), n.lyric.c_str());
 
         if (is_mouse_over) {
             if (on_resize_edge) hovered_resize_edge = true;
@@ -714,9 +715,13 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
         for (std::size_t i = 1u; i < pc.size(); ++i) {
             const ImVec2 p0(secToX(pc[i - 1u].first), midiToY(base_midi + pc[i - 1u].second) + row_height_ * 0.5f);
             const ImVec2 p1(secToX(pc[i].first), midiToY(base_midi + pc[i].second) + row_height_ * 0.5f);
-            dl->AddLine(p0, p1, IM_COL32(255, 214, 72, 235), 2.2f);
+            dl->AddLine(p0, p1, skin32(255, 214, 72, 235), 2.2f);
         }
     }
+
+    if (track.vocal.notes.empty())
+        emptyState(ImVec2(origin.x + kKeyW, origin.y + kRulerH), ImVec2(origin.x + size.x, origin.y + size.y), "Nothing to sing yet",
+                   "Click to add notes, then write the words with \"Lyrics...\". \"Demo\" shows how a finished line looks.");
 
     dl->PopClipRect(); // end grid notes & pitch curve clip rect
 
@@ -805,11 +810,11 @@ void VocalEditorView::renderPianoRollPanel(melovio::state::Track& track,
     const float ph_x = secToX(playhead_sec);
     if (ph_x >= origin.x + kKeyW && ph_x <= origin.x + size.x) {
         dl->AddLine(ImVec2(ph_x, origin.y), ImVec2(ph_x, origin.y + size.y),
-                    IM_COL32(72, 232, 210, 240), 2.0f);
+                    skin32(72, 232, 210, 240), 2.0f);
         dl->AddTriangleFilled(ImVec2(ph_x - 5.5f, origin.y),
                               ImVec2(ph_x + 5.5f, origin.y),
                               ImVec2(ph_x, origin.y + 9.0f),
-                              IM_COL32(72, 232, 210, 255));
+                              skin32(72, 232, 210, 255));
     }
 
     dl->PopClipRect();
@@ -854,7 +859,7 @@ void VocalEditorView::finishDrawing(melovio::state::Track& t, const char* what) 
 }
 
 void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
-    if (!ImGui::Begin("Vocal Expression Lanes")) {
+    if (!ImGui::Begin("Expression###Vocal Expression Lanes")) {
         ImGui::End();
         return;
     }
@@ -893,8 +898,8 @@ void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
     };
 
     dl->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
-    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), IM_COL32(16, 18, 24, 255));
-    dl->AddLine(ImVec2(origin.x, mid_y), ImVec2(origin.x + size.x, mid_y), IM_COL32(55, 62, 78, 255), 1.0f);
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), skin32(16, 18, 24, 255));
+    dl->AddLine(ImVec2(origin.x, mid_y), ImVec2(origin.x + size.x, mid_y), skin32(55, 62, 78, 255), 1.0f);
 
     auto& lane = track.vocal.expr_lanes[static_cast<std::size_t>(active_expr_channel_)];
     if (hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left) && mouse.x >= origin.x + 54.0f) {
@@ -917,7 +922,7 @@ void VocalEditorView::renderExpressionLanesPanel(melovio::state::Track& track) {
         const float y0 = origin.y + static_cast<float>((1.0 - lane[i - 1u].second) * 0.5) * size.y;
         const float x1 = secToX(lane[i].first);
         const float y1 = origin.y + static_cast<float>((1.0 - lane[i].second) * 0.5) * size.y;
-        dl->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(78, 210, 232, 245), 2.0f);
+        dl->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), skin32(78, 210, 232, 245), 2.0f);
     }
 
     dl->PopClipRect();
@@ -977,6 +982,7 @@ void VocalEditorView::renderInspectorPanel(melovio::state::Track& track, VocalEd
         if (open("Voice", true)) voiceChoice(track, actions);
         if (open("Note", true)) noteSettings(track);
         if (newer && open("Expression", true)) personaSettings(track);
+        if (v3 && open("Retune", true)) retuneSettings(track);
         if (v3 && open("Fine controls")) voiceControls(track);
         if (newer && open("Microphone and effects")) soundSettings(track);
         if (track.vocal.vocal_generation >= 3 && open("Doubles and harmonies")) ensembleSettings(track);
@@ -1090,6 +1096,29 @@ void VocalEditorView::voiceControls(melovio::state::Track& t) {
     }
     if (ImGui::Button("Yune's values")) studio_.editVocal(t, "Reset Fine Controls", [](VocalData& d) { d.controls = VocalData::defaultControls(); });
     ImGui::EndDisabled();
+}
+
+void VocalEditorView::retuneSettings(melovio::state::Track& t) {
+    ImGui::PushID("retune");
+    bool on = t.vocal.retune.enabled;
+    if (ImGui::Checkbox("Fit the singing to the melody", &on)) studio_.editVocal(t, on ? "Turn On Retune" : "Turn Off Retune", [&](VocalData& d) { d.retune.enabled = on; });
+    hint("Wauvio Retune looks at the speed, range and phrases of the melody and sets the voice to suit them. Your notes stay as they are.");
+    ImGui::BeginDisabled(!on);
+    int style = t.vocal.retune.style;
+    if (combo("Style", style, melovio::state::kRetuneStyles)) studio_.editVocal(t, "Change Retune Style", [&](VocalData& d) { d.retune.style = style; });
+    slider(t, "Amount", t.vocal.retune.intensity);
+    ImGui::BeginDisabled(t.vocal.realism_on);
+    slider(t, "Breath and realism", t.vocal.retune.realism);
+    ImGui::EndDisabled();
+    hint(t.vocal.realism_on ? "The track's own realism, under Fine controls, is on and is used instead." : "0 leaves it out");
+    bool lanes = t.vocal.retune.lanes;
+    if (ImGui::Checkbox("Shape the phrases", &lanes)) studio_.editVocal(t, "Change Retune", [&](VocalData& d) { d.retune.lanes = lanes; });
+    hint("Adds tension and vibrato to the peaks of phrases. Lanes that you drew yourself win.");
+    bool fit = t.vocal.retune.fit_range;
+    if (ImGui::Checkbox("Move the melody into the voice's range", &fit)) studio_.editVocal(t, "Change Retune", [&](VocalData& d) { d.retune.fit_range = fit; });
+    hint("Sings in another octave when the melody is too high or too low. What it did is under Remarks.");
+    ImGui::EndDisabled();
+    ImGui::PopID();
 }
 
 void VocalEditorView::soundSettings(melovio::state::Track& t) {

@@ -2,6 +2,7 @@
 
 #include "../voice/VoicebankTools.hpp"
 
+#include <wauvio/retune.hpp>
 #include <wauvio/vocal/v1.hpp>
 #include <wauvio/vocal/v2.hpp>
 #include <wauvio/vocal/v3_fx.hpp>
@@ -464,6 +465,20 @@ VocalRenderResult VocalRenderWorker::renderTrackSync(std::uint64_t track_id,
                     }
                     if (!bend.empty()) ref.bend(bend);
                 }
+            }
+
+            // Before the track's lanes: a lane that was drawn by hand replaces the one Retune makes.
+            if (vocal.retune.enabled) {
+                wauvio::retune::PerformanceOptions opt;
+                opt.style = static_cast<wauvio::retune::PerformanceStyle>(std::clamp(vocal.retune.style, 0, static_cast<int>(melovio::state::kRetuneStyles.size()) - 1));
+                opt.intensity = vocal.retune.intensity;
+                opt.realism_strength = vocal.retune.realism;
+                opt.enable_realism = !vocal.realism_on && vocal.retune.realism > 0.0f;
+                opt.auto_transpose = vocal.retune.fit_range;
+                opt.generate_lanes = vocal.retune.lanes;
+                opt.take_seed = static_cast<std::uint32_t>(std::max(1, vocal.take));
+                const auto report = wauvio::retune::retune_singer(singer, opt);
+                for (const auto& n : report.notes) res.diagnostics.push_back("Retune: " + n);
             }
 
             if (!vocal.phrase_pitch_curve.empty()) singer.phrase_pitch_curve(vocal.phrase_pitch_curve);

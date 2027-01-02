@@ -213,6 +213,41 @@ doc_ns::Document fromStudioV6(const doc_ns::studio_v6::Document& in) {
     return d;
 }
 
+doc_ns::Document fromStudioV7(const doc_ns::studio_v7::Document& in) {
+    doc_ns::Document d;
+    d.name = in.name;
+    d.bpm = in.bpm;
+    d.time_sig_num = in.time_sig_num;
+    d.time_sig_den = in.time_sig_den;
+    d.sample_rate = in.sample_rate;
+    d.master_gain = in.master_gain;
+    d.smart_duck = in.smart_duck;
+    d.assets = in.assets;
+    d.tracks = in.tracks;
+    d.master_fx_chain = in.master_fx_chain;
+    d.mastering = in.mastering;
+    d.score_text = in.score_text;
+    d.score_dir = in.score_dir;
+    d.masl = in.masl;
+    d.export_metadata = in.export_metadata;
+    return d;
+}
+
+/// The settings that are kept by name. `set` also holds them against their limits.
+template <typename Visit>
+void eachRetuneSetting(RetuneData& r, Visit&& visit) {
+    const auto flag = [&](const char* name, bool& v) { double x = v ? 1.0 : 0.0; visit(name, x); v = x != 0.0; };
+    const auto share = [&](const char* name, float& v) { double x = v; visit(name, x); v = finite(static_cast<float>(x), 0.0f, 1.0f, 0.75f); };
+    flag("retune.on", r.enabled);
+    double style = r.style;
+    visit("retune.style", style);
+    r.style = std::clamp(static_cast<int>(finite(style, 0.0, 100.0, 0.0)), 0, static_cast<int>(kRetuneStyles.size()) - 1);
+    share("retune.intensity", r.intensity);
+    share("retune.realism", r.realism);
+    flag("retune.fit_range", r.fit_range);
+    flag("retune.lanes", r.lanes);
+}
+
 doc_ns::Document fromWauvio(const format::MvpDocument& in) {
     doc_ns::Document d = documentFromFile(in);
     for (const auto& a : in.embedded_assets) {
@@ -247,6 +282,8 @@ cask::Result<doc_ns::Document> loadDocument(const std::string& path, bool& conve
     auto now = cask::try_load<doc_ns::Document>(path);
     if (now.ok()) return now;
     converted = true;
+    if (auto v7 = cask::try_load<doc_ns::studio_v7::Document>(path); v7.ok())
+        return cask::Result<doc_ns::Document>::success(fromStudioV7(v7.value()));
     if (auto v6 = cask::try_load<doc_ns::studio_v6::Document>(path); v6.ok())
         return cask::Result<doc_ns::Document>::success(fromStudioV6(v6.value()));
     if (auto old = cask::try_load<doc_ns::studio_v3::Document>(path); old.ok())
@@ -329,6 +366,8 @@ doc_ns::Document projectToDocument(const Project& project) {
             }
             o.clips.push_back(std::move(mc));
         }
+        if (RetuneData r = t.vocal.retune; r != RetuneData{})
+            eachRetuneSetting(r, [&](const char* name, double& x) { d.extras.push_back({static_cast<std::int32_t>(d.tracks.size()), name, x, {}}); });
         d.tracks.push_back(std::move(o));
     }
     return d;
@@ -459,6 +498,11 @@ bool loadProjectMvp(Project& project, const std::string& path, std::uint32_t sam
         loaded.tracks.push_back(std::move(t));
     }
 
+    for (std::size_t i = 0u; i < loaded.tracks.size(); ++i)
+        eachRetuneSetting(loaded.tracks[i].vocal.retune, [&](const char* name, double& x) {
+            for (const auto& e : d.extras) if (e.track == static_cast<std::int32_t>(i) && e.name == name) x = e.number;
+        });
+
     const auto trackId = [&](std::int32_t i) {
         return (i >= 0 && static_cast<std::size_t>(i) < loaded.tracks.size()) ? loaded.tracks[static_cast<std::size_t>(i)].id : 0u;
     };
@@ -561,6 +605,7 @@ format::MvpDocument projectToWauvio(const Project& project, std::vector<std::str
                                                      &w.source_realism, &w.coart_bursts, &w.head_bloom, &w.micro_prosody};
             if (v.controls_custom) for (std::size_t i = 0u; i < kVoiceControls; ++i) *controls[i] = v.controls[i];
             if (v.realism_on) lost(t.name + ": realism");
+            if (v.retune.enabled) lost(t.name + ": Retune");
             if (v.noise_blend > 0.0f) lost(t.name + ": noise blend");
             if (!v.persona_b.empty()) lost(t.name + ": persona blend");
             if (!v.expr_lanes[13].empty() || !v.expr_lanes[14].empty()) lost(t.name + ": vibrato lanes");

@@ -1,4 +1,5 @@
 #include "ComposeViews.hpp"
+#include "../app/Skin.hpp"
 
 #include "Widgets.hpp"
 
@@ -412,7 +413,7 @@ void HumView::use(Into into) {
 void HumView::source() {
     if (mic_.recording()) {
         mic_.poll();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.20f, 0.22f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.72f, 0.20f, 0.22f, 1.0f));
         const bool stop = ImGui::Button("Stop recording");
         ImGui::PopStyleColor();
         ImGui::SameLine();
@@ -459,9 +460,9 @@ void HumView::tune(float height) {
     ImGui::Dummy(size);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 end(at.x + size.x, at.y + size.y);
-    dl->AddRectFilled(at, end, IM_COL32(16, 18, 24, 255), 5.0f);
+    dl->AddRectFilled(at, end, skin32(16, 18, 24, 255), 5.0f);
     if (!hum_ || hum_->notes.empty()) {
-        dl->AddText(ImVec2(at.x + 12.0f, at.y + 10.0f), IM_COL32(128, 140, 163, 255), "Record a tune or open one. Its notes appear here.");
+        dl->AddText(ImVec2(at.x + 12.0f, at.y + 10.0f), skin32(128, 140, 163, 255), "Record a tune or open one. Its notes appear here.");
         return;
     }
     int lo = 127, hi = 0;
@@ -473,7 +474,7 @@ void HumView::tune(float height) {
     const auto y = [&](double m) { return end.y - static_cast<float>((m - lo) / (hi - lo)) * size.y; };
     dl->PushClipRect(at, end, true);
     for (const auto& n : hum_->notes)
-        dl->AddRectFilled(ImVec2(x(n.start_sec), y(n.midi + 0.5)), ImVec2(x(n.end_sec()) - 1.0f, y(n.midi - 0.5)), IM_COL32(168, 74, 120, 230), 3.0f);
+        dl->AddRectFilled(ImVec2(x(n.start_sec), y(n.midi + 0.5)), ImVec2(x(n.end_sec()) - 1.0f, y(n.midi - 0.5)), skin32(168, 74, 120, 230), 3.0f);
     ImVec2 last{};
     bool joined = false;
     for (float px = 0.0f; px < size.x; px += 2.0f) {
@@ -481,7 +482,7 @@ void HumView::tune(float height) {
         const bool voiced = std::any_of(hum_->notes.begin(), hum_->notes.end(), [&](const auto& n) { return t >= n.start_sec && t <= n.end_sec(); });
         if (!voiced) { joined = false; continue; }
         const ImVec2 p(at.x + px, y(hum_->pitch_at(t) - hum_->tuning));
-        if (joined) dl->AddLine(last, p, IM_COL32(255, 214, 72, 235), 2.0f);
+        if (joined) dl->AddLine(last, p, skin32(255, 214, 72, 235), 2.0f);
         last = p;
         joined = true;
     }

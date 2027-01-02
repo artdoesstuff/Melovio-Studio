@@ -1,4 +1,5 @@
 #include "SpectralEditorView.hpp"
+#include "../app/Skin.hpp"
 
 #include "Widgets.hpp"
 
@@ -48,7 +49,7 @@ void SpectralEditorView::render() {
 }
 
 void SpectralEditorView::renderSpectrogramAndWaveform() {
-    if (!ImGui::Begin("Spectrogram & Waveform Editor")) {
+    if (!ImGui::Begin("Audio Editor###Spectrogram & Waveform Editor")) {
         ImGui::End();
         return;
     }
@@ -56,7 +57,8 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     std::uint64_t clip_id = 0u;
     const auto asset = clipOnShow(project_, &clip_id);
     if (!asset) {
-        ImGui::TextDisabled("Select a clip on the Arrange tab to see and edit its audio here.");
+        const ImVec2 at = ImGui::GetCursorScreenPos(), room = ImGui::GetContentRegionAvail();
+        emptyState(at, ImVec2(at.x + room.x, at.y + room.y), "No clip selected", "Select a clip on the Arrange tab to see and edit its audio here.");
         ImGui::End();
         return;
     }
@@ -341,7 +343,7 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
 
     // Draw spectrogram with instant UV projection relative to last rendered STFT texture
     spec_dl->PushClipRect(sp0, ImVec2(sp0.x + ssz.x, sp0.y + ssz.y), true);
-    spec_dl->AddRectFilled(sp0, ImVec2(sp0.x + ssz.x, sp0.y + ssz.y), IM_COL32(10, 10, 14, 255));
+    spec_dl->AddRectFilled(sp0, ImVec2(sp0.x + ssz.x, sp0.y + ssz.y), skin32(10, 10, 14, 255));
     if (spec_tex_.valid() && rendered_spec_end_ > rendered_spec_start_) {
         const double rspan = static_cast<double>(rendered_spec_end_ - rendered_spec_start_);
         const float u0 = static_cast<float>((active_spec_start - static_cast<double>(rendered_spec_start_)) / rspan);
@@ -373,9 +375,9 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     if (sel_end_ > sel_start_) {
         const float sx0 = sp0.x + static_cast<float>((static_cast<double>(sel_start_) - active_spec_start) / active_spec_spp);
         const float sx1 = sp0.x + static_cast<float>((static_cast<double>(sel_end_) - active_spec_start) / active_spec_spp);
-        spec_dl->AddRectFilled(ImVec2(sx0, sp0.y), ImVec2(sx1, sp0.y + ssz.y), IM_COL32(66, 150, 210, 56));
-        spec_dl->AddLine(ImVec2(sx0, sp0.y), ImVec2(sx0, sp0.y + ssz.y), IM_COL32(120, 210, 255, 160), 1.0f);
-        spec_dl->AddLine(ImVec2(sx1, sp0.y), ImVec2(sx1, sp0.y + ssz.y), IM_COL32(120, 210, 255, 160), 1.0f);
+        spec_dl->AddRectFilled(ImVec2(sx0, sp0.y), ImVec2(sx1, sp0.y + ssz.y), skin32(66, 150, 210, 56));
+        spec_dl->AddLine(ImVec2(sx0, sp0.y), ImVec2(sx0, sp0.y + ssz.y), skin32(120, 210, 255, 160), 1.0f);
+        spec_dl->AddLine(ImVec2(sx1, sp0.y), ImVec2(sx1, sp0.y + ssz.y), skin32(120, 210, 255, 160), 1.0f);
     }
 
     // Frequency axis labels on left edge
@@ -387,9 +389,9 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
         if (hz >= 1000.0) std::snprintf(lbl, sizeof(lbl), "%.1fkHz", hz / 1000.0);
         else std::snprintf(lbl, sizeof(lbl), "%.0fHz", hz);
         const float ly = std::clamp(y - 7.0f, sp0.y + 2.0f, sp0.y + ssz.y - 16.0f);
-        spec_dl->AddLine(ImVec2(sp0.x, y), ImVec2(sp0.x + 6.0f, y), IM_COL32(220, 232, 248, 160), 1.0f);
-        spec_dl->AddText(ImVec2(sp0.x + 9.0f, ly), IM_COL32(12, 14, 18, 220), lbl);
-        spec_dl->AddText(ImVec2(sp0.x + 8.0f, ly - 1.0f), IM_COL32(225, 235, 248, 220), lbl);
+        spec_dl->AddLine(ImVec2(sp0.x, y), ImVec2(sp0.x + 6.0f, y), skin32(220, 232, 248, 160), 1.0f);
+        spec_dl->AddText(ImVec2(sp0.x + 9.0f, ly), skin32(12, 14, 18, 220), lbl);
+        spec_dl->AddText(ImVec2(sp0.x + 8.0f, ly - 1.0f), skin32(225, 235, 248, 220), lbl);
     }
 
     // HUD readout (time/freq range + zoom hint)
@@ -397,8 +399,8 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     const double shown_end_sec = std::min<double>(static_cast<double>(n), active_spec_start + canvas_vis_samples) / sr;
     std::snprintf(spec_hud, sizeof(spec_hud), "%.2f–%.2fs | %.0f–%.0f Hz | Ctrl+Wheel: zoom | Ctrl+Shift+Wheel: freq | Wheel: pan",
                   active_spec_start / sr, shown_end_sec, want_fmin, want_fmax);
-    spec_dl->AddText(ImVec2(sp0.x + 77.0f, sp0.y + 5.0f), IM_COL32(10, 12, 16, 210), spec_hud);
-    spec_dl->AddText(ImVec2(sp0.x + 76.0f, sp0.y + 4.0f), IM_COL32(215, 226, 240, 225), spec_hud);
+    spec_dl->AddText(ImVec2(sp0.x + 77.0f, sp0.y + 5.0f), skin32(10, 12, 16, 210), spec_hud);
+    spec_dl->AddText(ImVec2(sp0.x + 76.0f, sp0.y + 4.0f), skin32(215, 226, 240, 225), spec_hud);
 
     spec_dl->PopClipRect();
     ImGui::EndChild();
@@ -454,16 +456,16 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
     }
 
     dl->PushClipRect(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), true);
-    dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(15, 17, 22, 255));
+    dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), skin32(15, 17, 22, 255));
     const float mid_y = p0.y + sz.y * 0.5f;
     const float half_h = sz.y * 0.45f;
-    dl->AddLine(ImVec2(p0.x, mid_y), ImVec2(p0.x + sz.x, mid_y), IM_COL32(55, 62, 78, 255), 1.0f);
+    dl->AddLine(ImVec2(p0.x, mid_y), ImVec2(p0.x + sz.x, mid_y), skin32(55, 62, 78, 255), 1.0f);
 
     // Selection highlight
     if (sel_end_ > sel_start_) {
         const float sx0 = p0.x + static_cast<float>((static_cast<double>(sel_start_) - view_start_sample_) / samples_per_pixel_);
         const float sx1 = p0.x + static_cast<float>((static_cast<double>(sel_end_) - view_start_sample_) / samples_per_pixel_);
-        dl->AddRectFilled(ImVec2(sx0, p0.y), ImVec2(sx1, p0.y + sz.y), IM_COL32(66, 150, 210, 64));
+        dl->AddRectFilled(ImVec2(sx0, p0.y), ImVec2(sx1, p0.y + sz.y), skin32(66, 150, 210, 64));
     }
 
     // Draw individual sample dots when zoomed in (< 0.5 samples/px), else min/max columns
@@ -475,8 +477,8 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
         for (std::size_t i = i0; i < i1; ++i) {
             const float x = p0.x + static_cast<float>((static_cast<double>(i) - view_start_sample_) / samples_per_pixel_);
             const float y = mid_y - std::clamp(asset->left[i], -1.0f, 1.0f) * half_h;
-            if (has_prev) dl->AddLine(prev, ImVec2(x, y), IM_COL32(84, 214, 206, 230), 1.5f);
-            dl->AddCircleFilled(ImVec2(x, y), 2.5f, IM_COL32(238, 248, 255, 255));
+            if (has_prev) dl->AddLine(prev, ImVec2(x, y), skin32(84, 214, 206, 230), 1.5f);
+            dl->AddCircleFilled(ImVec2(x, y), 2.5f, skin32(238, 248, 255, 255));
             prev = ImVec2(x, y);
             has_prev = true;
         }
@@ -495,14 +497,14 @@ void SpectralEditorView::renderSpectrogramAndWaveform() {
             const float y1 = mid_y - std::clamp(mn, -1.0f, 1.0f) * half_h;
             dl->AddLine(ImVec2(p0.x + static_cast<float>(px), y0),
                         ImVec2(p0.x + static_cast<float>(px), std::max(y0 + 1.0f, y1)),
-                        IM_COL32(84, 214, 206, 220), 1.0f);
+                        skin32(84, 214, 206, 220), 1.0f);
         }
     }
 
     char info[128];
     std::snprintf(info, sizeof(info), "%s | %zu samples | Sel: %zu..%zu | %.2f smp/px",
                   asset->display_name.c_str(), n, sel_start_, sel_end_, samples_per_pixel_);
-    dl->AddText(ImVec2(p0.x + 8.0f, p0.y + 6.0f), IM_COL32(210, 222, 238, 220), info);
+    dl->AddText(ImVec2(p0.x + 8.0f, p0.y + 6.0f), skin32(210, 222, 238, 220), info);
 
     dl->PopClipRect();
     ImGui::EndChild();
@@ -573,7 +575,7 @@ void SpectralEditorView::renderEditTools(const melovio::state::AudioAsset& asset
 }
 
 void SpectralEditorView::renderLiveAnalyzers() {
-    if (!ImGui::Begin("Real-Time Analyzers")) {
+    if (!ImGui::Begin("Meters###Real-Time Analyzers")) {
         ImGui::End();
         return;
     }

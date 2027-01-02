@@ -1,10 +1,11 @@
 #include "MaslStudioView.hpp"
+#include "../app/Skin.hpp"
 
 #include "../app/Theme.hpp"
-#include "../engine/OfflineExporter.hpp"
 #include "../state/MaslSourcePatcher.hpp"
 #include "../state/MaslTimelineModel.hpp"
 #include "DslDocs.hpp"
+#include "MaslGlState.hpp"
 #include "SliderWidgets.hpp"
 #include "Widgets.hpp"
 
@@ -29,19 +30,6 @@ namespace melovio::ui {
 namespace {
 constexpr std::size_t kMaxScriptBytes = 2u * 1024u * 1024u; // 2 MB safety guard
 
-void restoreGlStateAfterMasl() noexcept {
-    using ActiveTexFn = void (APIENTRY*)(GLenum);
-    using BindVaoFn = void (APIENTRY*)(GLuint);
-    using UseProgFn = void (APIENTRY*)(GLuint);
-    static auto fn_active_tex = reinterpret_cast<ActiveTexFn>(SDL_GL_GetProcAddress("glActiveTexture"));
-    static auto fn_bind_vao = reinterpret_cast<BindVaoFn>(SDL_GL_GetProcAddress("glBindVertexArray"));
-    static auto fn_use_prog = reinterpret_cast<UseProgFn>(SDL_GL_GetProcAddress("glUseProgram"));
-    if (fn_active_tex) fn_active_tex(0x84C0u /* GL_TEXTURE0 */);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    if (fn_bind_vao) fn_bind_vao(0);
-    if (fn_use_prog) fn_use_prog(0);
-}
-
 std::string normalizePath(const std::string& p) {
     if (p.empty()) return {};
     std::error_code ec;
@@ -50,7 +38,7 @@ std::string normalizePath(const std::string& p) {
     return abs.string();
 }
 
-constexpr const char* kStarterMaslTemplate = R"MASL(// Melovio Studio 1.3 — MASL v1.0.0 Animation Script
+constexpr const char* kStarterMaslTemplate = R"MASL(// Melovio Studio, MASL v1.0.0 animation script
 canvas 1280x720 @ 60fps
 
 palette {
@@ -147,6 +135,15 @@ scene "stage_01" {
 }
 )MSSCENE";
 
+const char* languageEnding(CodeLanguage lang) noexcept {
+    switch (lang) {
+        case CodeLanguage::Mssl:      return ".mssl";
+        case CodeLanguage::MsObj3D:   return ".msobj";
+        case CodeLanguage::MsScene3D: return ".msscene";
+        default:                      return ".masl";
+    }
+}
+
 const char* languageBadge(CodeLanguage lang) noexcept {
     switch (lang) {
         case CodeLanguage::Mssl:      return ".mssl Shader";
@@ -160,10 +157,11 @@ const char* languageBadge(CodeLanguage lang) noexcept {
 
 } // namespace
 
-MaslStudioView::MaslStudioView(melovio::state::Project& project,
-                               melovio::engine::EngineBridge& engine)
-    : project_(project)
-    , engine_(engine) {
+MaslStudioView::MaslStudioView(melovio::app::Studio& studio)
+    : studio_(studio)
+    , project_(studio.project)
+    , engine_(studio.engine)
+    , export_(studio) {
     loadStarterTemplate();
 }
 
@@ -184,7 +182,7 @@ MaslStudioView::~MaslStudioView() {
 }
 
 void MaslStudioView::shutdownGl() {
-    cancelMp4Export();
+    export_.shutdownGl();
     if (sdf3d_gl_) {
         masl_gl_destroy(sdf3d_gl_);
         sdf3d_gl_ = nullptr;
@@ -223,7 +221,8 @@ void MaslStudioView::ensureEngineReady() {
     }
 }
 
-bool MaslStudioView::hasUnsavedScript() const noexcept {
+bool MaslStudioView::hasUnsavedWork() const noexcept {
+    if (node_graph_.isDirty()) return true;
     for (const auto& t : tabs_) {
         if (t.dirty) return true;
     }
@@ -272,9 +271,22 @@ void MaslStudioView::loadStarterTemplate() {
     imported_paths_.clear();
     loaded_entry_path_.clear();
     initial_compile_attempted_ = false;
-    status_msg_ = "Loaded starter MASL v1.0.0 template";
+    status_msg_ = "Loaded starter MASL template";
     syncProjectPaths();
     if (masl_engine_) compileCurrentScript();
+}
+
+void MaslStudioView::newStarterTab() {
+    MaslScriptTab t;
+    t.uid = next_tab_uid_++;
+    t.text = kStarterMaslTemplate;
+    t.title = "main_" + std::to_string(untitled_counter_++) + ".masl";
+    t.dirty = true;
+    tabs_.push_back(std::move(t));
+    entry_tab_ = active_tab_ = pending_select_tab_ = static_cast<int>(tabs_.size()) - 1;
+    syncProjectPaths();
+    project_.markDirty();
+    compileCurrentScript();
 }
 
 void MaslStudioView::newModuleTab() {
@@ -396,31 +408,27 @@ void MaslStudioView::ejectMsslToTab(const std::string& name, const std::string& 
     t.uid = next_tab_uid_++;
     t.text = mssl_src;
     t.text.reserve(std::max<std::size_t>(4096u, mssl_src.size() + 1024u));
-    t.title = (name.empty() ? "visual_shader" : name) + ".mssl";
+    t.title = (name.empty() ? "visual_shader" : name) + (node_graph_.is3D() ? ".msobj" : ".mssl");
     t.dirty = true;
     tabs_.push_back(std::move(t));
     active_tab_ = static_cast<int>(tabs_.size()) - 1;
     pending_select_tab_ = active_tab_;
-    docs_lang_ = DslDocLang::Mssl;
+    if (!node_graph_.is3D()) docs_lang_ = DslDocLang::Mssl;
     mssl_last_uid_ = 0u; // force fresh preview compile
-    status_msg_ = "Ejected visual graph to .mssl tab";
+    status_msg_ = "Made " + tabs_.back().title + " from the graph";
 }
 
 void MaslStudioView::parseErrorLine() {
-    error_line_ = 0;
-    error_file_.clear();
-    if (compile_error_.empty()) return;
-    if (const auto at = compile_error_.find("line "); at != std::string::npos) {
-        error_line_ = std::atoi(compile_error_.c_str() + at + 5u);
-    } else {
-        // Fallback: look for ":<number>" pattern
-        for (std::size_t i = 0u; i + 1u < compile_error_.size(); ++i) {
-            if (compile_error_[i] == ':' && std::isdigit(static_cast<unsigned char>(compile_error_[i + 1u]))) {
-                error_line_ = std::atoi(compile_error_.c_str() + i + 1u);
-                break;
-            }
-        }
-    }
+    const auto at = melovio::state::parseMaslErrorPlace(compile_error_);
+    error_line_ = at.line;
+    error_file_ = at.file;
+}
+
+int MaslStudioView::errorLineFor(const MaslScriptTab& tab, bool is_entry) const {
+    if (compile_error_.empty()) return 0;
+    if (error_file_.empty()) return is_entry ? error_line_ : 0;
+    const auto name = [](const std::string& p) { return std::filesystem::path(p).filename().string(); };
+    return name(error_file_) == name(tab.path.empty() ? tab.title : tab.path) ? error_line_ : 0;
 }
 
 std::vector<std::string> MaslStudioView::collectOtherTabSymbols(int exclude_tab) const {
@@ -434,6 +442,66 @@ std::vector<std::string> MaslStudioView::collectOtherTabSymbols(int exclude_tab)
         }
     }
     return syms;
+}
+
+void MaslStudioView::goToDefinition(const std::string& what) {
+    if (what.size() > 2u && what.front() == '"') {
+        const std::string file = what.substr(1u, what.size() - 2u);
+        const auto lang = std::filesystem::path(file).extension();
+        if (lang != ".masl" && lang != ".mssl" && lang != ".msobj" && lang != ".msscene") return;
+        const auto wanted = std::filesystem::path(file).filename();
+        for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+            const auto& t = tabs_[static_cast<std::size_t>(i)];
+            if (std::filesystem::path(t.path.empty() ? t.title : t.path).filename() == wanted) { active_tab_ = pending_select_tab_ = i; return; }
+        }
+        const auto& from = tabs_[static_cast<std::size_t>(active_tab_)];
+        const auto path = from.path.empty() ? std::filesystem::path(file) : std::filesystem::path(from.path).parent_path() / file;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec) || !loadFileIntoTab(path.string(), false, false)) status_msg_ = "There is no file " + file;
+        return;
+    }
+    // This tab first, then the others.
+    for (int i = -1; i < static_cast<int>(tabs_.size()); ++i) {
+        const int at = i < 0 ? active_tab_ : i;
+        auto& t = tabs_[static_cast<std::size_t>(at)];
+        const int line = findDeclarationLine(tabLanguage(t), t.text, what);
+        if (line == 0) continue;
+        if (at != active_tab_) active_tab_ = pending_select_tab_ = at;
+        t.editor.goToLine(line);
+        status_msg_ = what + " is declared in line " + std::to_string(line) + " of " + t.title;
+        return;
+    }
+    status_msg_ = what + " is built in, or declared in a file that is not open";
+}
+
+void MaslStudioView::stageError(const char* title, const std::string& error, const std::function<void()>& go) {
+    const ImVec2 room = ImGui::GetContentRegionAvail();
+    const float width = std::min(ImGui::GetFontSize() * 34.0f, room.x);
+    const float left = ImGui::GetCursorPosX() + (room.x - width) * 0.5f;
+    ImGui::SetCursorPos(ImVec2(left, ImGui::GetCursorPosY() + room.y * 0.36f));
+    ImGui::BeginGroup();
+    ImGui::TextColored(kBad, "%s", title);
+    ImGui::PushTextWrapPos(left + width);
+    ImGui::TextUnformatted(error.c_str());
+    ImGui::PopTextWrapPos();
+    if (go && ImGui::Button("Show it in the script")) go();
+    ImGui::EndGroup();
+}
+
+void MaslStudioView::goToError() {
+    if (!error_file_.empty()) {
+        std::string path = error_file_;
+        for (const auto& p : imported_paths_)
+            if (std::filesystem::path(p).filename() == std::filesystem::path(path).filename()) path = p;
+        std::error_code ec;
+        const auto& entry = tabs_[static_cast<std::size_t>(entry_tab_)];
+        if (!std::filesystem::exists(path, ec) && !entry.path.empty())
+            path = (std::filesystem::path(entry.path).parent_path() / path).string();
+        if (std::filesystem::exists(path, ec)) loadFileIntoTab(path, false, false);
+    } else {
+        active_tab_ = pending_select_tab_ = entry_tab_;
+    }
+    tabs_[static_cast<std::size_t>(active_tab_)].editor.goToLine(error_line_);
 }
 
 void MaslStudioView::rebuildFramePickItems() {
@@ -674,7 +742,9 @@ void MaslStudioView::nudgeSelectedElement(float dx, float dy, float canvas_w, fl
 
 void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas_h) {
     if (selected_source_line_ <= 0 || tabs_.empty()) {
-        ImGui::TextDisabled("Click an element in MASL Live Viewport to inspect & patch its .masl properties.");
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("Click something on the stage to change it here. The script follows.");
+        ImGui::PopStyleColor();
         return;
     }
     entry_tab_ = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
@@ -703,8 +773,8 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
         return;
     }
     ImGui::SameLine(0.0f, 4.0f);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.45f, 0.14f, 0.20f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.62f, 0.18f, 0.26f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.45f, 0.14f, 0.20f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.62f, 0.18f, 0.26f, 1.0f));
     if (ImGui::SmallButton("Delete")) {
         if (melovio::state::deleteMaslCallAtLine(entry.text, selected_source_line_)) {
             entry.dirty = true;
@@ -869,743 +939,20 @@ void MaslStudioView::renderSelectedElementInspector(float canvas_w, float canvas
     }
 }
 
-bool MaslStudioView::startMp4Export(const std::string& output_mp4_path) {
-    ensureEngineReady();
-    if (!masl_engine_ || !masl_gl_ || !compiled_ok_) {
-        status_msg_ = "Compile a valid MASL script before exporting MP4.";
-        return false;
-    }
-    if (mp4_exporting_) cancelMp4Export();
-
-    std::string out_path = output_mp4_path;
-    if (std::filesystem::path(out_path).extension() != ".mp4") out_path += ".mp4";
-
-    const masl_info_t info = masl_get_info(masl_engine_);
-    const std::uint32_t w = std::clamp(info.width > 0u ? info.width : 1280u, 320u, 3840u);
-    const std::uint32_t h = std::clamp(info.height > 0u ? info.height : 720u, 180u, 2160u);
-    const float fps = std::clamp(info.fps > 0.0f ? info.fps : 60.0f, 1.0f, 120.0f);
-    const float dur = std::max(0.25f, info.total_duration_sec);
-
-    if (w != gl_w_ || h != gl_h_) {
-        masl_gl_resize(masl_gl_, w, h);
-        gl_w_ = w;
-        gl_h_ = h;
-    }
-    masl_gl_sync_assets(masl_gl_, masl_engine_);
-
-    melovio::engine::VideoExportConfig cfg{};
-    cfg.output_mp4 = out_path;
-    cfg.width = w;
-    cfg.height = h;
-    cfg.fps = fps;
-    cfg.metadata = project_.export_metadata;
-
-    if (mp4_include_audio_) {
-        const char* masl_audio = masl_get_audio_path(masl_engine_);
-        std::error_code ec;
-        if (masl_audio && masl_audio[0] != '\0' && std::filesystem::exists(masl_audio, ec)) {
-            cfg.audio_path = masl_audio;
-        } else if (!project_.tracks.empty()) {
-            const std::filesystem::path tmp_wav = std::filesystem::path(out_path).replace_extension(".tmp_audio.wav");
-            melovio::engine::ExportOptions eopt{};
-            eopt.output_path = tmp_wav.string();
-            eopt.sample_rate = 48000u;
-            eopt.bit_depth = 16;
-            eopt.apply_mastering = false;
-            std::string aerr;
-            if (melovio::engine::OfflineExporter::exportSync(project_, eopt, nullptr, &aerr)) {
-                cfg.audio_path = tmp_wav.string();
-                cfg.delete_audio_on_close = true;
-            }
-        }
-    }
-
-    std::string err;
-    if (!mp4_pipe_.open(cfg, err)) {
-        status_msg_ = "MP4 export failed: " + err;
-        return false;
-    }
-
-    mp4_rgba_buf_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
-    mp4_output_path_ = out_path;
-    mp4_fps_ = fps;
-    mp4_frame_idx_ = 0u;
-    mp4_total_frames_ = std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(std::ceil(dur * fps)));
-    mp4_exporting_ = true;
-    status_msg_ = "Exporting MP4 (" + std::to_string(mp4_total_frames_) + " frames)...";
-    return true;
-}
-
-void MaslStudioView::stepMp4Export() {
-    if (!mp4_exporting_ || !masl_engine_ || !masl_gl_) return;
-
-    std::string err;
-    constexpr int kFramesPerTick = 6;
-    for (int b = 0; b < kFramesPerTick && mp4_frame_idx_ < mp4_total_frames_; ++b) {
-        const float t = static_cast<float>(mp4_frame_idx_) / mp4_fps_;
-        const void* pkt = masl_eval_frame(masl_engine_, t);
-        if (pkt) masl_gl_render(masl_gl_, pkt);
-
-        if (mp4_frame_idx_ == 0u) {
-            if (!masl_gl_readback_rgba_pipelined(masl_gl_, nullptr, true, false)) {
-                err = "GL pipelined readback failed on frame 0";
-                break;
-            }
-        } else {
-            if (!masl_gl_readback_rgba_pipelined(masl_gl_, mp4_rgba_buf_.data(), true, true)) {
-                err = "GL pipelined readback failed";
-                break;
-            }
-            if (!mp4_pipe_.writeRgbaFrame(mp4_rgba_buf_.data(), mp4_rgba_buf_.size(), err)) break;
-        }
-        ++mp4_frame_idx_;
-    }
-
-    if (!err.empty()) {
-        std::string close_err;
-        mp4_pipe_.close(close_err);
-        mp4_exporting_ = false;
-        status_msg_ = "MP4 export error: " + err;
-        restoreGlStateAfterMasl();
+void MaslStudioView::openVideoExport() {
+    if (!masl_engine_ || !compiled_ok_ || tabs_.empty()) {
+        studio_.complain("The entry script has an error. Fix it before making a video.");
         return;
     }
-
-    if (mp4_frame_idx_ >= mp4_total_frames_) {
-        if (masl_gl_readback_rgba_pipelined(masl_gl_, mp4_rgba_buf_.data(), false, true)) {
-            mp4_pipe_.writeRgbaFrame(mp4_rgba_buf_.data(), mp4_rgba_buf_.size(), err);
-        }
-        std::string close_err;
-        const bool ok = mp4_pipe_.close(close_err);
-        mp4_exporting_ = false;
-        if (ok && err.empty()) {
-            status_msg_ = "Exported MP4: " + std::filesystem::path(mp4_output_path_).filename().string();
-        } else {
-            status_msg_ = "MP4 export failed: " + (!err.empty() ? err : close_err);
-        }
+    const auto& entry = tabs_[static_cast<std::size_t>(std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1))];
+    VideoExportPanel::Script script;
+    script.text = entry.text;
+    script.path = entry.path;
+    for (std::uint32_t i = 0u; i < masl_get_shot_count(masl_engine_); ++i) {
+        const char* name = masl_get_shot_name(masl_engine_, i);
+        script.shots.push_back({name ? name : "shot", masl_get_shot_start_sec(masl_engine_, i), masl_get_shot_duration_sec(masl_engine_, i)});
     }
-    restoreGlStateAfterMasl();
-}
-
-void MaslStudioView::cancelMp4Export() {
-    if (!mp4_exporting_ && !mp4_pipe_.isOpen()) return;
-    std::string ignored;
-    mp4_pipe_.close(ignored);
-    mp4_exporting_ = false;
-    status_msg_ = "MP4 export cancelled.";
-}
-
-void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32_t sr, MaslStudioActions& actions) {
-    if (!ImGui::Begin("MASL Timeline")) {
-        ImGui::End();
-        return;
-    }
-
-    if (tabs_.empty()) {
-        ImGui::TextDisabled("No script open.");
-        ImGui::End();
-        return;
-    }
-    entry_tab_ = std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1);
-    auto& entry = tabs_[static_cast<std::size_t>(entry_tab_)];
-
-    auto seekTo = [&](float t_sec) {
-        const float clamped = std::max(0.0f, t_sec);
-        manual_time_sec_ = clamped;
-        const double audio_t = std::max(0.0, static_cast<double>(clamped) - project_.masl.time_offset_sec);
-        engine_.seekSamples(static_cast<std::uint64_t>(std::llround(audio_t * static_cast<double>(sr))));
-    };
-
-    const float bpm = static_cast<float>(std::max(20.0, project_.bpm));
-    const float beat_sec = 60.0f / bpm;
-    auto maybeSnapBeat = [&](float t) -> float {
-        if (!timeline_snap_beat_ || beat_sec <= 0.001f) return std::max(0.0f, t);
-        return std::max(0.0f, std::round(t / beat_sec) * beat_sec);
-    };
-
-    // ==================== TOOLBAR ====================
-    auto modeBtn = [&](const char* lbl, int mode) {
-        const bool active = (timeline_mode_ == mode);
-        if (active) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.38f, 0.30f, 0.68f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.46f, 0.37f, 0.78f, 1.0f));
-        }
-        if (ImGui::SmallButton(lbl)) timeline_mode_ = mode;
-        if (active) ImGui::PopStyleColor(2);
-    };
-    modeBtn("Dope Sheet", 0);
-    ImGui::SameLine(0.0f, 4.0f);
-    modeBtn("Curves", 1);
-
-    ImGui::SameLine(0.0f, 10.0f);
-    if (ImGui::SmallButton("+ Shot")) {
-        const auto cur_shots = melovio::state::parseMaslShots(entry.text);
-        const std::string sname = "shot_" + std::to_string(cur_shots.size() + 1u);
-        if (melovio::state::appendMaslShot(entry.text, sname, 2.0f)) {
-            entry.dirty = true;
-            compileCurrentScript();
-        }
-    }
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("+ Keyframes")) {
-        const auto cur_kfs = melovio::state::parseMaslKeyframeTracks(entry.text);
-        const std::string vname = "kf_" + std::to_string(cur_kfs.size() + 1u);
-        if (melovio::state::insertStarterKeyframeTrack(entry.text, vname, activeShotNameAt(eval_t)).inserted) {
-            entry.dirty = true;
-            selected_kf_track_ = static_cast<int>(cur_kfs.size());
-            selected_bezier_idx_ = -1;
-            selected_kf_stop_ = 0;
-            compileCurrentScript();
-        }
-    }
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("+ Bezier")) {
-        const auto cur_bz = melovio::state::parseMaslBezierCalls(entry.text);
-        const std::string vname = "curve_" + std::to_string(cur_bz.size() + 1u);
-        if (melovio::state::insertStarterBezier(entry.text, vname, activeShotNameAt(eval_t)).inserted) {
-            entry.dirty = true;
-            selected_bezier_idx_ = static_cast<int>(cur_bz.size());
-            timeline_mode_ = 1;
-            compileCurrentScript();
-        }
-    }
-
-    ImGui::SameLine(0.0f, 12.0f);
-    ImGui::Checkbox("Snap Beat", &timeline_snap_beat_);
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::TextDisabled("%.0f BPM", bpm);
-
-    ImGui::SameLine(0.0f, 14.0f);
-    if (mp4_exporting_) {
-        const float prog = (mp4_total_frames_ > 0u)
-            ? static_cast<float>(mp4_frame_idx_) / static_cast<float>(mp4_total_frames_)
-            : 0.0f;
-        char pbuf[64];
-        std::snprintf(pbuf, sizeof(pbuf), "Exporting %u/%u", mp4_frame_idx_, mp4_total_frames_);
-        ImGui::ProgressBar(prog, ImVec2(150.0f, 18.0f), pbuf);
-        ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::SmallButton("Cancel")) cancelMp4Export();
-    } else {
-        ImGui::Checkbox("Audio", &mp4_include_audio_);
-        hint("Mux script audio track (or project mixdown) into MP4");
-        ImGui::SameLine(0.0f, 6.0f);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.122f, 0.431f, 0.416f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.157f, 0.537f, 0.518f, 1.0f));
-        if (ImGui::SmallButton("Export MP4...")) actions.request_export_mp4 = true;
-        ImGui::PopStyleColor(2);
-    }
-    ImGui::Separator();
-
-    const auto shots = melovio::state::parseMaslShots(entry.text);
-    const auto kf_tracks = melovio::state::parseMaslKeyframeTracks(entry.text);
-    const auto bezier_calls = melovio::state::parseMaslBezierCalls(entry.text);
-
-    float total_t = std::max(1.0f, max_dur);
-    if (!shots.empty()) {
-        const auto& last = shots.back();
-        total_t = std::max(total_t, last.start_sec + last.duration_sec);
-    }
-    const auto& ease_names = melovio::state::maslEaseNames();
-
-    auto renderSelectedStopBar = [&](int t_idx, int s_idx) {
-        if (t_idx < 0 || static_cast<std::size_t>(t_idx) >= kf_tracks.size()) return;
-        const auto& tr = kf_tracks[static_cast<std::size_t>(t_idx)];
-        if (s_idx < 0 || static_cast<std::size_t>(s_idx) >= tr.stops.size()) return;
-        auto stops = tr.stops;
-        auto& st = stops[static_cast<std::size_t>(s_idx)];
-        ImGui::Separator();
-        ImGui::TextColored(melovio::app::palette::kAccentKeyframe, "%s[%d]", tr.label.c_str(), s_idx);
-        ImGui::SameLine(0.0f, 8.0f);
-        ImGui::SetNextItemWidth(78.0f);
-        bool mod = ImGui::DragFloat("Time (s)##kf_t", &st.time_sec, 0.02f, 0.0f, 3600.0f, "%.2fs");
-        ImGui::SameLine(0.0f, 8.0f);
-        ImGui::SetNextItemWidth(78.0f);
-        mod |= ImGui::DragFloat("Value##kf_v", &st.value, 0.1f, -10000.0f, 10000.0f, "%.2f");
-        if (s_idx > 0) {
-            ImGui::SameLine(0.0f, 8.0f);
-            ImGui::SetNextItemWidth(116.0f);
-            if (ImGui::BeginCombo("Ease##kf_e", st.ease.c_str())) {
-                for (const char* en : ease_names) {
-                    const bool sel = (st.ease == en);
-                    if (ImGui::Selectable(en, sel)) {
-                        st.ease = en;
-                        mod = true;
-                    }
-                    if (sel) ImGui::SetItemDefaultFocus();
-                }
-                ImGui::EndCombo();
-            }
-        }
-        if (stops.size() > 2u) {
-            ImGui::SameLine(0.0f, 8.0f);
-            if (ImGui::SmallButton("Delete Stop")) {
-                stops.erase(stops.begin() + s_idx);
-                if (melovio::state::patchMaslKeyframeTrack(entry.text, tr, std::move(stops))) {
-                    entry.dirty = true;
-                    selected_kf_stop_ = std::max(0, s_idx - 1);
-                    compileCurrentScript();
-                }
-                return;
-            }
-        }
-        if (mod && melovio::state::patchMaslKeyframeTrack(entry.text, tr, std::move(stops))) {
-            entry.dirty = true;
-            compileCurrentScript();
-        }
-    };
-
-    if (timeline_mode_ == 0) {
-        // ==================== DOPE SHEET MODE ====================
-        const ImVec2 avail = ImGui::GetContentRegionAvail();
-        const float gutter_w = 138.0f;
-        const float footer_h = (selected_kf_stop_ >= 0 && selected_kf_track_ >= 0 &&
-                                static_cast<std::size_t>(selected_kf_track_) < kf_tracks.size()) ? 32.0f : 0.0f;
-        const float body_h = std::max(92.0f, avail.y - footer_h - 2.0f);
-        const float canvas_w = std::max(120.0f, avail.x - gutter_w - 4.0f);
-
-        ImGui::BeginChild("##MaslDopeBody", ImVec2(avail.x, body_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-        const ImVec2 origin = ImGui::GetCursorScreenPos();
-        const ImVec2 tl_p0(origin.x + gutter_w + 4.0f, origin.y);
-        const ImVec2 tl_p1(tl_p0.x + canvas_w, origin.y + body_h);
-        const float ruler_h = 22.0f;
-        const float shot_y0 = tl_p0.y + ruler_h + 6.0f;
-        const float shot_y1 = shot_y0 + 34.0f;
-        const float kf_row_h = 24.0f;
-
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(origin, ImVec2(origin.x + gutter_w, origin.y + body_h), IM_COL32(19, 21, 27, 255), 4.0f);
-        dl->AddRectFilled(tl_p0, tl_p1, IM_COL32(15, 17, 22, 255), 4.0f);
-        dl->AddRect(tl_p0, tl_p1, IM_COL32(42, 46, 57, 220), 4.0f);
-        dl->AddRectFilled(tl_p0, ImVec2(tl_p1.x, tl_p0.y + ruler_h), IM_COL32(22, 25, 33, 255), 4.0f);
-
-        // Gutter labels
-        dl->AddText(ImVec2(origin.x + 8.0f, origin.y + 4.0f), IM_COL32(138, 146, 166, 220), "TIMELINE");
-        dl->AddText(ImVec2(origin.x + 8.0f, shot_y0 + 9.0f), IM_COL32(210, 216, 230, 240), "Shots");
-
-        // Beat grid & time ruler
-        if (beat_sec >= 0.08f && (total_t / beat_sec) <= 400.0f) {
-            for (float bt = 0.0f; bt <= total_t + 0.001f; bt += beat_sec) {
-                const float bx = tl_p0.x + (bt / total_t) * canvas_w;
-                dl->AddLine(ImVec2(bx, tl_p0.y + ruler_h), ImVec2(bx, tl_p1.y), IM_COL32(242, 184, 75, 22));
-            }
-        }
-        const float step_s = (total_t <= 10.0f) ? 1.0f : (total_t <= 30.0f ? 2.0f : 5.0f);
-        for (float t = 0.0f; t <= total_t + 0.001f; t += step_s) {
-            const float x = tl_p0.x + (t / total_t) * canvas_w;
-            dl->AddLine(ImVec2(x, tl_p0.y + ruler_h - 8.0f), ImVec2(x, tl_p1.y), IM_COL32(55, 62, 78, 95));
-            char lbl[24];
-            std::snprintf(lbl, sizeof(lbl), "%.0fs", t);
-            dl->AddText(ImVec2(x + 3.0f, tl_p0.y + 3.0f), IM_COL32(138, 146, 166, 220), lbl);
-        }
-
-        // Single interactive overlay for ruler scrub + shot bars/trim + keyframe diamonds
-        ImGui::SetCursorScreenPos(tl_p0);
-        ImGui::InvisibleButton("##MaslDopeInteract", ImVec2(canvas_w, body_h));
-        const ImGuiIO& io = ImGui::GetIO();
-        const bool any_hovered = ImGui::IsItemHovered();
-        const bool clicked_l = ImGui::IsItemClicked(ImGuiMouseButton_Left);
-        const bool clicked_r = ImGui::IsItemClicked(ImGuiMouseButton_Right);
-        int ctx_shot_idx = -1;
-
-        auto timeToX = [&](float t) -> float { return tl_p0.x + (t / total_t) * canvas_w; };
-        auto xToTime = [&](float x) -> float { return std::clamp((x - tl_p0.x) / canvas_w, 0.0f, 1.0f) * total_t; };
-
-        // Draw Shots lane
-        for (std::size_t i = 0u; i < shots.size(); ++i) {
-            const auto& sh = shots[i];
-            const float sx0 = timeToX(sh.start_sec) + 1.0f;
-            const float sx1 = std::max(sx0 + 10.0f, timeToX(sh.start_sec + sh.duration_sec) - 1.0f);
-            const bool inside = (eval_t >= sh.start_sec && eval_t < sh.start_sec + sh.duration_sec);
-            const ImU32 fill = inside ? IM_COL32(150, 120, 255, 95) : IM_COL32(56, 217, 200, 48);
-            const ImU32 bord = inside ? IM_COL32(150, 120, 255, 220) : IM_COL32(56, 217, 200, 160);
-            dl->AddRectFilled(ImVec2(sx0, shot_y0), ImVec2(sx1, shot_y1), fill, 4.0f);
-            dl->AddRect(ImVec2(sx0, shot_y0), ImVec2(sx1, shot_y1), bord, 4.0f);
-            // Right trim edge highlight
-            const bool hover_trim = any_hovered && io.MousePos.y >= shot_y0 && io.MousePos.y <= shot_y1 &&
-                                    std::fabs(io.MousePos.x - sx1) <= 7.0f;
-            if (hover_trim || drag_shot_trim_idx_ == static_cast<int>(i)) {
-                dl->AddRectFilled(ImVec2(sx1 - 5.0f, shot_y0 + 1.0f), ImVec2(sx1, shot_y1 - 1.0f),
-                                  ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentKeyframe), 2.0f);
-            }
-            if (sx1 - sx0 > 40.0f) {
-                char slbl[96];
-                std::snprintf(slbl, sizeof(slbl), "%s · %.1fs", sh.name.c_str(), sh.duration_sec);
-                dl->AddText(ImVec2(sx0 + 6.0f, shot_y0 + 9.0f), IM_COL32(236, 239, 245, 240), slbl);
-            }
-            if (clicked_l && hover_trim) {
-                drag_shot_trim_idx_ = static_cast<int>(i);
-                drag_shot_start_dur_ = sh.duration_sec;
-                drag_start_mouse_x_ = io.MousePos.x;
-                timeline_drag_start_source_ = entry.text;
-            } else if (clicked_l && any_hovered && io.MousePos.y >= shot_y0 && io.MousePos.y <= shot_y1 &&
-                       io.MousePos.x >= sx0 && io.MousePos.x < sx1 - 7.0f) {
-                seekTo(sh.start_sec);
-            }
-            if (clicked_r && any_hovered && io.MousePos.y >= shot_y0 && io.MousePos.y <= shot_y1 &&
-                io.MousePos.x >= sx0 && io.MousePos.x <= sx1) {
-                ctx_shot_idx = static_cast<int>(i);
-            }
-        }
-        if (ctx_shot_idx >= 0) {
-            ImGui::OpenPopup("##ShotContext");
-            ImGui::GetStateStorage()->SetInt(ImGui::GetID("ctx_shot"), ctx_shot_idx);
-        }
-        if (ImGui::BeginPopup("##ShotContext")) {
-            const int si = ImGui::GetStateStorage()->GetInt(ImGui::GetID("ctx_shot"), -1);
-            if (si >= 0 && static_cast<std::size_t>(si) < shots.size()) {
-                if (si > 0 && ImGui::MenuItem("Move Left")) {
-                    if (melovio::state::swapMaslShots(entry.text, static_cast<std::size_t>(si), static_cast<std::size_t>(si - 1))) {
-                        entry.dirty = true;
-                        compileCurrentScript();
-                    }
-                }
-                if (static_cast<std::size_t>(si + 1) < shots.size() && ImGui::MenuItem("Move Right")) {
-                    if (melovio::state::swapMaslShots(entry.text, static_cast<std::size_t>(si), static_cast<std::size_t>(si + 1))) {
-                        entry.dirty = true;
-                        compileCurrentScript();
-                    }
-                }
-                if (ImGui::MenuItem("Duplicate Shot")) {
-                    if (melovio::state::duplicateMaslShot(entry.text, static_cast<std::size_t>(si))) {
-                        entry.dirty = true;
-                        compileCurrentScript();
-                    }
-                }
-                if (shots.size() > 1u && ImGui::MenuItem("Delete Shot")) {
-                    if (melovio::state::deleteMaslShot(entry.text, static_cast<std::size_t>(si))) {
-                        entry.dirty = true;
-                        compileCurrentScript();
-                    }
-                }
-            }
-            ImGui::EndPopup();
-        }
-
-        // Draw Keyframe track lanes
-        for (std::size_t ti = 0u; ti < kf_tracks.size(); ++ti) {
-            const auto& tr = kf_tracks[ti];
-            const float ry0 = shot_y1 + 6.0f + static_cast<float>(ti) * kf_row_h;
-            const float ry_mid = ry0 + kf_row_h * 0.5f;
-            if (ry0 > tl_p1.y - 4.0f) break;
-
-            const float sh_start = (tr.shot_index >= 0 && static_cast<std::size_t>(tr.shot_index) < shots.size())
-                ? shots[static_cast<std::size_t>(tr.shot_index)].start_sec : 0.0f;
-
-            dl->AddLine(ImVec2(tl_p0.x, ry0 + kf_row_h - 1.0f), ImVec2(tl_p1.x, ry0 + kf_row_h - 1.0f),
-                        IM_COL32(36, 40, 50, 140));
-            const bool is_sel_tr = (static_cast<int>(ti) == selected_kf_track_);
-            dl->AddText(ImVec2(origin.x + 8.0f, ry0 + 4.0f),
-                        is_sel_tr ? ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentKeyframe)
-                                  : IM_COL32(180, 188, 206, 230),
-                        tr.label.c_str());
-
-            // Small +K button in gutter to add stop at playhead
-            ImGui::SetCursorScreenPos(ImVec2(origin.x + gutter_w - 30.0f, ry0 + 2.0f));
-            if (ImGui::SmallButton(("+K##addk_" + std::to_string(ti)).c_str())) {
-                const float local_t = maybeSnapBeat(std::max(0.0f, eval_t - sh_start));
-                const float interp_v = melovio::state::evalMaslKeyframeTrack(tr, local_t);
-                auto stops = tr.stops;
-                stops.push_back({local_t, interp_v, "linear"});
-                if (melovio::state::patchMaslKeyframeTrack(entry.text, tr, std::move(stops))) {
-                    entry.dirty = true;
-                    selected_kf_track_ = static_cast<int>(ti);
-                    compileCurrentScript();
-                }
-            }
-
-            // Amber-Gold diamond markers
-            for (std::size_t si = 0u; si < tr.stops.size(); ++si) {
-                const auto& st = tr.stops[si];
-                const float dx = timeToX(sh_start + st.time_sec);
-                const bool sel = is_sel_tr && (selected_kf_stop_ == static_cast<int>(si));
-                const float rad = sel ? 6.5f : 5.0f;
-                const ImU32 fill = sel ? ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary)
-                                       : ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentKeyframe);
-                dl->AddQuadFilled(ImVec2(dx, ry_mid - rad), ImVec2(dx + rad, ry_mid),
-                                  ImVec2(dx, ry_mid + rad), ImVec2(dx - rad, ry_mid), fill);
-                dl->AddQuad(ImVec2(dx, ry_mid - rad), ImVec2(dx + rad, ry_mid),
-                            ImVec2(dx, ry_mid + rad), ImVec2(dx - rad, ry_mid), IM_COL32(15, 17, 22, 240), 1.5f);
-                if (clicked_l && any_hovered &&
-                    std::fabs(io.MousePos.x - dx) <= 8.0f && std::fabs(io.MousePos.y - ry_mid) <= 9.0f) {
-                    selected_kf_track_ = static_cast<int>(ti);
-                    selected_kf_stop_ = static_cast<int>(si);
-                    drag_kf_track_ = static_cast<int>(ti);
-                    drag_kf_stop_ = static_cast<int>(si);
-                    timeline_drag_start_source_ = entry.text;
-                }
-            }
-        }
-
-        // Handle active drags (from snapshot!)
-        if (drag_shot_trim_idx_ >= 0) {
-            if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                const float dt = ((io.MousePos.x - drag_start_mouse_x_) / canvas_w) * total_t;
-                const float new_dur = std::max(0.25f, maybeSnapBeat(drag_shot_start_dur_ + dt));
-                std::string patched = timeline_drag_start_source_;
-                if (melovio::state::patchMaslShotDuration(patched, static_cast<std::size_t>(drag_shot_trim_idx_), new_dur)) {
-                    entry.text = std::move(patched);
-                    entry.dirty = true;
-                    compileCurrentScript();
-                }
-            } else {
-                drag_shot_trim_idx_ = -1;
-            }
-        } else if (drag_kf_track_ >= 0 && drag_kf_stop_ >= 0) {
-            if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                std::string patched = timeline_drag_start_source_;
-                const auto pshots = melovio::state::parseMaslShots(patched);
-                const auto pkfs = melovio::state::parseMaslKeyframeTracks(patched);
-                if (static_cast<std::size_t>(drag_kf_track_) < pkfs.size()) {
-                    const auto& ptr = pkfs[static_cast<std::size_t>(drag_kf_track_)];
-                    if (static_cast<std::size_t>(drag_kf_stop_) < ptr.stops.size()) {
-                        const float sh_start = (ptr.shot_index >= 0 && static_cast<std::size_t>(ptr.shot_index) < pshots.size())
-                            ? pshots[static_cast<std::size_t>(ptr.shot_index)].start_sec : 0.0f;
-                        auto stops = ptr.stops;
-                        stops[static_cast<std::size_t>(drag_kf_stop_)].time_sec =
-                            maybeSnapBeat(std::max(0.0f, xToTime(io.MousePos.x) - sh_start));
-                        if (melovio::state::patchMaslKeyframeTrack(patched, ptr, std::move(stops))) {
-                            entry.text = std::move(patched);
-                            entry.dirty = true;
-                            compileCurrentScript();
-                        }
-                    }
-                }
-            } else {
-                drag_kf_track_ = -1;
-                drag_kf_stop_ = -1;
-            }
-        } else if (any_hovered && io.MousePos.y <= tl_p0.y + ruler_h + 4.0f && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            seekTo(maybeSnapBeat(xToTime(io.MousePos.x)));
-        }
-
-        // Playhead line
-        const float px = timeToX(std::clamp(eval_t, 0.0f, total_t));
-        dl->AddLine(ImVec2(px, tl_p0.y), ImVec2(px, tl_p1.y),
-                    ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary), 2.0f);
-        dl->AddTriangleFilled(ImVec2(px - 5.0f, tl_p0.y), ImVec2(px + 5.0f, tl_p0.y), ImVec2(px, tl_p0.y + 8.0f),
-                              ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary));
-        ImGui::EndChild();
-
-        if (footer_h > 0.0f) renderSelectedStopBar(selected_kf_track_, selected_kf_stop_);
-    } else {
-        // ==================== CURVES MODE ====================
-        const ImVec2 avail = ImGui::GetContentRegionAvail();
-        const float side_w = 172.0f;
-        const float footer_h = 34.0f;
-        const float body_h = std::max(100.0f, avail.y - footer_h - 4.0f);
-
-        ImGui::BeginChild("##MaslCurveList", ImVec2(side_w, body_h), ImGuiChildFlags_Borders);
-        ImGui::TextColored(melovio::app::palette::kAccentKeyframe, "Keyframe Tracks");
-        for (std::size_t i = 0u; i < kf_tracks.size(); ++i) {
-            const bool sel = (selected_bezier_idx_ < 0 && selected_kf_track_ == static_cast<int>(i));
-            if (ImGui::Selectable((kf_tracks[i].label + "##ct_" + std::to_string(i)).c_str(), sel)) {
-                selected_kf_track_ = static_cast<int>(i);
-                selected_bezier_idx_ = -1;
-            }
-        }
-        ImGui::Spacing();
-        ImGui::TextColored(melovio::app::palette::kAccentAnimate, "Cubic Beziers");
-        for (std::size_t i = 0u; i < bezier_calls.size(); ++i) {
-            const bool sel = (selected_bezier_idx_ == static_cast<int>(i));
-            if (ImGui::Selectable((bezier_calls[i].label + "##cb_" + std::to_string(i)).c_str(), sel)) {
-                selected_bezier_idx_ = static_cast<int>(i);
-            }
-        }
-        if (kf_tracks.empty() && bezier_calls.empty()) {
-            ImGui::TextDisabled("Click + Keyframes or + Bezier above to add a curve.");
-        }
-        ImGui::EndChild();
-
-        ImGui::SameLine();
-        ImGui::BeginChild("##MaslCurveCanvas", ImVec2(std::max(140.0f, avail.x - side_w - 8.0f), body_h),
-                          ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
-        const ImVec2 cp = ImGui::GetCursorScreenPos();
-        const ImVec2 csz = ImGui::GetContentRegionAvail();
-        const float cw = std::max(100.0f, csz.x - 4.0f);
-        const float ch = std::max(80.0f, csz.y - 4.0f);
-        ImGui::InvisibleButton("##CurvePlot", ImVec2(cw, ch));
-        const ImGuiIO& io = ImGui::GetIO();
-        const bool chov = ImGui::IsItemHovered();
-        const bool cclk = ImGui::IsItemClicked(ImGuiMouseButton_Left);
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const float pad = 18.0f;
-        const ImVec2 p0(cp.x + pad, cp.y + pad);
-        const ImVec2 p1(cp.x + cw - pad, cp.y + ch - pad);
-        dl->AddRectFilled(cp, ImVec2(cp.x + cw, cp.y + ch), IM_COL32(13, 15, 20, 255), 4.0f);
-        dl->AddRect(p0, p1, IM_COL32(48, 54, 68, 200));
-
-        if (selected_bezier_idx_ >= 0 && static_cast<std::size_t>(selected_bezier_idx_) < bezier_calls.size()) {
-            const auto& bz = bezier_calls[static_cast<std::size_t>(selected_bezier_idx_)];
-            const float y_min = -0.35f, y_max = 1.35f;
-            auto toScr = [&](float u, float v) -> ImVec2 {
-                return ImVec2(p0.x + u * (p1.x - p0.x), p1.y - ((v - y_min) / (y_max - y_min)) * (p1.y - p0.y));
-            };
-            auto fromScr = [&](ImVec2 s, float& u, float& v) {
-                u = std::clamp((s.x - p0.x) / std::max(1.0f, p1.x - p0.x), 0.0f, 1.0f);
-                v = std::clamp(y_min + ((p1.y - s.y) / std::max(1.0f, p1.y - p0.y)) * (y_max - y_min), -0.5f, 1.5f);
-            };
-            // Reference 0/1 box & diagonal
-            const ImVec2 b0 = toScr(0.0f, 1.0f), b1 = toScr(1.0f, 0.0f);
-            dl->AddRect(b0, b1, IM_COL32(60, 68, 86, 150));
-            dl->AddLine(toScr(0.0f, 0.0f), toScr(1.0f, 1.0f), IM_COL32(90, 98, 120, 110), 1.0f);
-
-            const ImVec2 sP0 = toScr(0.0f, 0.0f);
-            const ImVec2 sP1 = toScr(bz.x1, bz.y1);
-            const ImVec2 sP2 = toScr(bz.x2, bz.y2);
-            const ImVec2 sP3 = toScr(1.0f, 1.0f);
-            dl->AddLine(sP0, sP1, ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentAnimate), 1.5f);
-            dl->AddLine(sP3, sP2, ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentKeyframe), 1.5f);
-
-            const ImU32 mint = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary);
-            ImVec2 prev = sP0;
-            for (int k = 1; k <= 48; ++k) {
-                const float u = static_cast<float>(k) / 48.0f;
-                const ImVec2 cur = toScr(u, melovio::state::evalCubicBezierCurve(u, bz.x1, bz.y1, bz.x2, bz.y2));
-                dl->AddLine(prev, cur, mint, 2.5f);
-                prev = cur;
-            }
-            dl->AddCircleFilled(sP1, 7.0f, ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentAnimate));
-            dl->AddCircleFilled(sP2, 7.0f, ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentKeyframe));
-            dl->AddText(ImVec2(sP1.x + 9.0f, sP1.y - 8.0f), IM_COL32(220, 210, 255, 240), "P1");
-            dl->AddText(ImVec2(sP2.x + 9.0f, sP2.y - 8.0f), IM_COL32(255, 224, 150, 240), "P2");
-
-            if (cclk && chov) {
-                if (std::hypot(io.MousePos.x - sP1.x, io.MousePos.y - sP1.y) <= 12.0f) {
-                    drag_bezier_handle_ = 1;
-                    timeline_drag_start_source_ = entry.text;
-                } else if (std::hypot(io.MousePos.x - sP2.x, io.MousePos.y - sP2.y) <= 12.0f) {
-                    drag_bezier_handle_ = 2;
-                    timeline_drag_start_source_ = entry.text;
-                }
-            }
-            if (drag_bezier_handle_ != 0) {
-                if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    float nu = 0.0f, nv = 0.0f;
-                    fromScr(io.MousePos, nu, nv);
-                    std::string patched = timeline_drag_start_source_;
-                    const auto pbz = melovio::state::parseMaslBezierCalls(patched);
-                    if (static_cast<std::size_t>(selected_bezier_idx_) < pbz.size()) {
-                        const auto& b = pbz[static_cast<std::size_t>(selected_bezier_idx_)];
-                        const float x1 = (drag_bezier_handle_ == 1) ? nu : b.x1;
-                        const float y1 = (drag_bezier_handle_ == 1) ? nv : b.y1;
-                        const float x2 = (drag_bezier_handle_ == 2) ? nu : b.x2;
-                        const float y2 = (drag_bezier_handle_ == 2) ? nv : b.y2;
-                        if (melovio::state::patchMaslBezierCall(patched, b, x1, y1, x2, y2)) {
-                            entry.text = std::move(patched);
-                            entry.dirty = true;
-                            compileCurrentScript();
-                        }
-                    }
-                } else {
-                    drag_bezier_handle_ = 0;
-                }
-            }
-            ImGui::EndChild();
-
-            // Bezier preset pills & numeric bar
-            ImGui::Separator();
-            struct BzPreset { const char* name; float x1, y1, x2, y2; };
-            static constexpr BzPreset kPresets[] = {
-                {"Ease Out",   0.22f, 1.00f, 0.36f, 1.00f},
-                {"Ease InOut", 0.45f, 0.00f, 0.55f, 1.00f},
-                {"Snap",       0.12f, 0.90f, 0.16f, 1.00f},
-                {"Overshoot",  0.34f, 1.40f, 0.64f, 1.00f},
-                {"Linear",     0.00f, 0.00f, 1.00f, 1.00f},
-            };
-            for (const auto& bp : kPresets) {
-                if (ImGui::SmallButton(bp.name)) {
-                    if (melovio::state::patchMaslBezierCall(entry.text, bz, bp.x1, bp.y1, bp.x2, bp.y2)) {
-                        entry.dirty = true;
-                        compileCurrentScript();
-                    }
-                }
-                ImGui::SameLine(0.0f, 4.0f);
-            }
-            ImGui::TextDisabled("P1(%.2f, %.2f) P2(%.2f, %.2f)", bz.x1, bz.y1, bz.x2, bz.y2);
-        } else if (selected_kf_track_ >= 0 && static_cast<std::size_t>(selected_kf_track_) < kf_tracks.size()) {
-            const auto& tr = kf_tracks[static_cast<std::size_t>(selected_kf_track_)];
-            const float sh_start = (tr.shot_index >= 0 && static_cast<std::size_t>(tr.shot_index) < shots.size())
-                ? shots[static_cast<std::size_t>(tr.shot_index)].start_sec : 0.0f;
-            float max_t = 1.0f;
-            float min_v = tr.stops.front().value, max_v = tr.stops.front().value;
-            for (const auto& st : tr.stops) {
-                max_t = std::max(max_t, st.time_sec);
-                min_v = std::min(min_v, st.value);
-                max_v = std::max(max_v, st.value);
-            }
-            if (max_v - min_v < 0.1f) { min_v -= 0.5f; max_v += 0.5f; }
-            const float pad_v = (max_v - min_v) * 0.15f;
-            min_v -= pad_v; max_v += pad_v;
-
-            auto toScr = [&](float lt, float v) -> ImVec2 {
-                return ImVec2(p0.x + (lt / max_t) * (p1.x - p0.x),
-                              p1.y - ((v - min_v) / (max_v - min_v)) * (p1.y - p0.y));
-            };
-            auto fromScr = [&](ImVec2 s, float& lt, float& v) {
-                lt = std::clamp((s.x - p0.x) / std::max(1.0f, p1.x - p0.x), 0.0f, 1.0f) * max_t;
-                v = min_v + ((p1.y - s.y) / std::max(1.0f, p1.y - p0.y)) * (max_v - min_v);
-            };
-
-            const ImU32 mint = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary);
-            ImVec2 prev = toScr(0.0f, melovio::state::evalMaslKeyframeTrack(tr, 0.0f));
-            for (int k = 1; k <= 80; ++k) {
-                const float lt = (static_cast<float>(k) / 80.0f) * max_t;
-                const ImVec2 cur = toScr(lt, melovio::state::evalMaslKeyframeTrack(tr, lt));
-                dl->AddLine(prev, cur, mint, 2.2f);
-                prev = cur;
-            }
-            const float local_play = eval_t - sh_start;
-            if (local_play >= 0.0f && local_play <= max_t) {
-                const float phx = toScr(local_play, min_v).x;
-                dl->AddLine(ImVec2(phx, p0.y), ImVec2(phx, p1.y), IM_COL32(56, 217, 200, 120), 1.5f);
-            }
-            for (std::size_t si = 0u; si < tr.stops.size(); ++si) {
-                const ImVec2 sp = toScr(tr.stops[si].time_sec, tr.stops[si].value);
-                const bool sel = (selected_kf_stop_ == static_cast<int>(si));
-                const float r = sel ? 7.0f : 5.5f;
-                const ImU32 col = sel ? mint : ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentKeyframe);
-                dl->AddQuadFilled(ImVec2(sp.x, sp.y - r), ImVec2(sp.x + r, sp.y),
-                                  ImVec2(sp.x, sp.y + r), ImVec2(sp.x - r, sp.y), col);
-                if (cclk && chov && std::hypot(io.MousePos.x - sp.x, io.MousePos.y - sp.y) <= 10.0f) {
-                    selected_kf_stop_ = static_cast<int>(si);
-                    drag_kf_track_ = selected_kf_track_;
-                    drag_kf_stop_ = static_cast<int>(si);
-                    timeline_drag_start_source_ = entry.text;
-                }
-            }
-            if (drag_kf_track_ >= 0 && drag_kf_stop_ >= 0) {
-                if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    float nlt = 0.0f, nv = 0.0f;
-                    fromScr(io.MousePos, nlt, nv);
-                    std::string patched = timeline_drag_start_source_;
-                    const auto pkfs = melovio::state::parseMaslKeyframeTracks(patched);
-                    if (static_cast<std::size_t>(drag_kf_track_) < pkfs.size()) {
-                        const auto& ptr = pkfs[static_cast<std::size_t>(drag_kf_track_)];
-                        if (static_cast<std::size_t>(drag_kf_stop_) < ptr.stops.size()) {
-                            auto stops = ptr.stops;
-                            stops[static_cast<std::size_t>(drag_kf_stop_)].time_sec = maybeSnapBeat(nlt);
-                            stops[static_cast<std::size_t>(drag_kf_stop_)].value = std::round(nv * 100.0f) * 0.01f;
-                            if (melovio::state::patchMaslKeyframeTrack(patched, ptr, std::move(stops))) {
-                                entry.text = std::move(patched);
-                                entry.dirty = true;
-                                compileCurrentScript();
-                            }
-                        }
-                    }
-                } else {
-                    drag_kf_track_ = -1;
-                    drag_kf_stop_ = -1;
-                }
-            }
-            ImGui::EndChild();
-            renderSelectedStopBar(selected_kf_track_, selected_kf_stop_);
-        } else {
-            dl->AddText(ImVec2(p0.x + 12.0f, p0.y + 12.0f), IM_COL32(138, 146, 166, 220),
-                        "Select a keyframes() track or cubic_bezier() curve from the left list.");
-            ImGui::EndChild();
-        }
-    }
-
-    ImGui::End();
+    export_.open(std::move(script));
 }
 
 void MaslStudioView::compileSdf3DPreview() {
@@ -1656,7 +1003,12 @@ void MaslStudioView::compileSdf3DPreview() {
     std::size_t src_len = std::strlen(kStarterMsObjTemplate);
     bool is_scene = false;
     std::string base_dir;
-    if (src_tab >= 0) {
+    if (node_graph_.previewEnabled() && node_graph_.is3D()) {
+        src_tab = -1;
+        src_ptr = node_graph_.compiledMssl().data();
+        src_len = node_graph_.compiledMssl().size();
+        sig = "GRAPH:" + node_graph_.compiledMssl();
+    } else if (src_tab >= 0) {
         const auto& t = tabs_[static_cast<std::size_t>(src_tab)];
         src_ptr = t.text.data();
         src_len = t.text.size();
@@ -1667,7 +1019,11 @@ void MaslStudioView::compileSdf3DPreview() {
         sig = "STARTER" + sig;
     }
 
+    sdf3d_tab_ = src_tab;
     if (sig == sdf3d_last_sig_) return;
+    // While something is dragged, a few pictures a second are enough.
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::GetTime() - sdf3d_compiled_at_ < 0.12) return;
+    sdf3d_compiled_at_ = ImGui::GetTime();
     sdf3d_last_sig_ = std::move(sig);
 
     sdf3d_ok_ = masl_compile_sdf3d_preview(
@@ -1687,7 +1043,7 @@ void MaslStudioView::compileSdf3DPreview() {
 }
 
 void MaslStudioView::render3DViewport(float eval_t) {
-    if (!ImGui::Begin("MASL 3D Viewport")) {
+    if (!ImGui::Begin("3D###MASL 3D Viewport")) {
         ImGui::End();
         return;
     }
@@ -1723,8 +1079,8 @@ void MaslStudioView::render3DViewport(float eval_t) {
     auto shadeBtn = [&](const char* lbl, int mode) {
         const bool active = (cam3d_shading_ == mode);
         if (active) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.42f, 0.72f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.50f, 0.84f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.22f, 0.42f, 0.72f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.28f, 0.50f, 0.84f, 1.0f));
         }
         if (ImGui::SmallButton(lbl)) cam3d_shading_ = mode;
         if (active) ImGui::PopStyleColor(2);
@@ -1739,6 +1095,24 @@ void MaslStudioView::render3DViewport(float eval_t) {
     ImGui::Checkbox("Grid", &cam3d_show_grid_);
     ImGui::SameLine(0.0f, 8.0f);
     ImGui::Checkbox("Animate", &cam3d_animate_);
+    ImGui::SameLine(0.0f, 8.0f);
+    {
+        // Less to compute for small graphics chips. Videos are always made in full size.
+        static constexpr std::array<const char*, 4> kScales = {"Half size", "Three quarters", "Full size", "1.5x"};
+        static constexpr std::array<std::uint32_t, 4> kHeights = {360u, 540u, 720u, 1080u};
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 1.0f));
+        combo("##Scale3D", cam3d_scale_, kScales);
+        ImGui::PopStyleVar();
+        hint("How finely the 3D view is drawn. Smaller is faster.");
+        const std::uint32_t want = kHeights[static_cast<std::size_t>(std::clamp(cam3d_scale_, 0, 3))];
+        if (sdf3d_gl_ && sdf3d_gl_h_ != want) {
+            sdf3d_gl_w_ = want * 16u / 9u;
+            sdf3d_gl_h_ = want;
+            masl_gl_resize(sdf3d_gl_, sdf3d_gl_w_, sdf3d_gl_h_);
+            restoreGlStateAfterMasl();
+        }
+    }
     ImGui::SameLine(0.0f, 8.0f);
     if (ImGui::SmallButton("Reset Cam")) {
         cam3d_yaw_ = 0.55f;
@@ -1778,6 +1152,7 @@ void MaslStudioView::render3DViewport(float eval_t) {
     if (sdf3d_preview_engine_ && sdf3d_gl_) {
         masl_set_sdf3d_preview_camera(sdf3d_preview_engine_, cam_pos, cam3d_target_,
                                       cam3d_fov_, cam3d_show_grid_, cam3d_shading_);
+        masl_set_sdf3d_preview_size(sdf3d_preview_engine_, sdf3d_gl_w_, sdf3d_gl_h_);
         const float t_eval = cam3d_animate_ ? eval_t : 0.0f;
         const void* pkt = masl_eval_frame(sdf3d_preview_engine_, t_eval);
         if (pkt) {
@@ -1804,8 +1179,17 @@ void MaslStudioView::render3DViewport(float eval_t) {
             const ImVec2 img_max = ImGui::GetItemRectMax();
             ImGui::SetCursorScreenPos(img_min);
             ImGui::InvisibleButton("##Masl3DViewportInteract", ImVec2(dw, dh));
-            const bool hov = ImGui::IsItemHovered();
             const ImGuiIO& io = ImGui::GetIO();
+            SceneCamera scene_cam;
+            for (std::size_t c = 0u; c < 3u; ++c) {
+                scene_cam.pos[c] = cam_pos[c];
+                scene_cam.forward[c] = fwd[c];
+                scene_cam.right[c] = rgt[c];
+                scene_cam.up[c] = upv[c];
+            }
+            scene_cam.fov = cam3d_fov_;
+            const bool on_handles = renderSceneHandles(scene_cam, img_min, img_max);
+            const bool hov = ImGui::IsItemHovered() && !on_handles;
 
             if (hov) {
                 if (std::fabs(io.MouseWheel) > 0.001f) {
@@ -1830,8 +1214,8 @@ void MaslStudioView::render3DViewport(float eval_t) {
             // Live RGB orientation triad (top-right corner)
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImVec2 triad_c(img_max.x - 48.0f, img_min.y + 48.0f);
-            dl->AddCircleFilled(triad_c, 36.0f, IM_COL32(13, 15, 20, 175));
-            dl->AddCircle(triad_c, 36.0f, IM_COL32(60, 68, 86, 160));
+            dl->AddCircleFilled(triad_c, 36.0f, skin32(13, 15, 20, 175));
+            dl->AddCircle(triad_c, 36.0f, skin32(60, 68, 86, 160));
             struct AxisDef { float v[3]; ImVec4 col; const char* lbl; };
             const AxisDef axes[3] = {
                 {{1.0f, 0.0f, 0.0f}, melovio::app::palette::kAccentRose,    "X"},
@@ -1856,8 +1240,8 @@ void MaslStudioView::render3DViewport(float eval_t) {
             const ImVec2 hsz = ImGui::CalcTextSize(hud);
             const ImVec2 hp(img_min.x + 10.0f, img_max.y - hsz.y - 12.0f);
             dl->AddRectFilled(ImVec2(hp.x - 5.0f, hp.y - 3.0f), ImVec2(hp.x + hsz.x + 6.0f, hp.y + hsz.y + 3.0f),
-                              IM_COL32(13, 15, 20, 185), 3.0f);
-            dl->AddText(hp, IM_COL32(190, 198, 214, 235), hud);
+                              skin32(13, 15, 20, 185), 3.0f);
+            dl->AddText(hp, skin32(190, 198, 214, 235), hud);
         } else {
             ImGui::TextDisabled("3D SDF OpenGL texture unavailable.");
         }
@@ -1988,7 +1372,12 @@ bool MaslStudioView::loadFileIntoTab(const std::string& path, bool make_entry, b
 }
 
 bool MaslStudioView::openScriptFromFile(const std::string& path, bool set_as_entry) {
-    return loadFileIntoTab(path, set_as_entry, true);
+    if (!loadFileIntoTab(path, set_as_entry, true)) return false;
+    const CodeLanguage lang = detectCodeLanguageFromPath(path);
+    bring_forward_ = lang == CodeLanguage::MsObj3D || lang == CodeLanguage::MsScene3D ? "###MASL 3D Viewport"
+                   : lang == CodeLanguage::Mssl || !set_as_entry ? "###MASL Script Editor" : "###MASL Live Viewport";
+    bring_forward_in_ = 10;         // after the tab has arranged its screens
+    return true;
 }
 
 bool MaslStudioView::saveScriptToFile(const std::string& path) {
@@ -1998,18 +1387,19 @@ bool MaslStudioView::saveScriptToFile(const std::string& path) {
         status_msg_ = "Refusing to overwrite oversized script";
         return false;
     }
+    const CodeLanguage lang = tabLanguage(tab);
     std::string out_path = path;
-    if (std::filesystem::path(out_path).extension() != ".masl") out_path += ".masl";
+    if (detectCodeLanguageFromPath(path) != lang || std::filesystem::path(path).extension().empty()) out_path += languageEnding(lang);
 
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
-        status_msg_ = "Failed to save .masl: " + out_path;
+        status_msg_ = "Could not save: " + out_path;
         return false;
     }
     ofs.write(tab.text.data(), static_cast<std::streamsize>(tab.text.size()));
     ofs.close();
     if (!ofs) {
-        status_msg_ = "Write error saving .masl: " + out_path;
+        status_msg_ = "Could not write: " + out_path;
         return false;
     }
 
@@ -2048,7 +1438,7 @@ bool MaslStudioView::saveAllScripts() {
         }
         std::ofstream ofs(tab.path, std::ios::binary | std::ios::trunc);
         if (!ofs) {
-            status_msg_ = "Failed to save .masl: " + tab.path;
+            status_msg_ = "Could not save: " + tab.path;
             all_saved = false;
             continue;
         }
@@ -2061,12 +1451,89 @@ bool MaslStudioView::saveAllScripts() {
         tab.dirty = false;
         any_written = true;
     }
+    if (node_graph_.isDirty() && !node_graph_.saveCurrent()) all_saved = false;
     if (any_written) compileCurrentScript();
     return all_saved;
 }
 
+melovio::app::FileFilters MaslStudioView::scriptFilters() const {
+    namespace files = melovio::app::files;
+    if (tabs_.empty()) return files::masl;
+    switch (tabLanguage(tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))])) {
+        case CodeLanguage::Mssl:      return files::mssl;
+        case CodeLanguage::MsObj3D:   return files::msobj;
+        case CodeLanguage::MsScene3D: return files::msscene;
+        default:                      return files::masl;
+    }
+}
+
+void MaslStudioView::saveAllThen(std::function<void()> then) {
+    if (saveAllScripts()) {
+        if (then) then();
+        return;
+    }
+    for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+        const auto& t = tabs_[static_cast<std::size_t>(i)];
+        if (!t.dirty) continue;
+        if (!t.path.empty()) { studio_.complain("Could not save " + t.path); return; }
+        active_tab_ = pending_select_tab_ = i;
+        studio_.say("Choose a name for " + t.title);
+        studio_.dialogs.save(scriptFilters(), [this, uid = t.uid, then = std::move(then)](const std::string& p) mutable {
+            for (int k = 0; k < static_cast<int>(tabs_.size()); ++k)
+                if (tabs_[static_cast<std::size_t>(k)].uid == uid) active_tab_ = pending_select_tab_ = k;
+            if (saveScriptToFile(p)) saveAllThen(std::move(then));
+        });
+        return;
+    }
+    if (!node_graph_.filePath().empty()) { studio_.complain(node_graph_.lastError()); return; }
+    studio_.say("Choose a name for the node graph");
+    studio_.dialogs.save(melovio::app::files::msvsm, [this, then = std::move(then)](const std::string& p) mutable {
+        if (saveVisualGraphToFile(p)) saveAllThen(std::move(then));
+    });
+}
+
+// ---- Undo ----
+namespace {
+constexpr std::uint64_t kGraphDoc = 0u;      // tabs count from 1
+}
+
+void MaslStudioView::watchForUndo() {
+    const bool dragging = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right);
+    for (const auto& t : tabs_) {
+        // Typing becomes one step per pause.
+        if (t.uid == typed_uid_ && ImGui::GetTime() - typed_at_ < 0.7) history_.watch(t.uid, t.text, true);
+        else history_.watch(t.uid, t.text, dragging);
+    }
+    history_.watch(kGraphDoc, node_graph_.snapshot(), dragging || ImGui::IsAnyItemActive());
+}
+
+void MaslStudioView::undoRedo(bool redo) {
+    // What was typed last may not be a step yet.
+    for (const auto& t : tabs_) history_.watch(t.uid, t.text, false);
+    history_.watch(kGraphDoc, node_graph_.snapshot(), false);
+    const auto set = [this](std::uint64_t doc, const std::string& text) {
+        if (doc == kGraphDoc) {
+            node_graph_.restore(text);
+            graph_preview_dirty_ = true;
+            return;
+        }
+        for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+            auto& t = tabs_[static_cast<std::size_t>(i)];
+            if (t.uid != doc) continue;
+            t.text = text;
+            t.dirty = true;
+            t.editor.reload();
+            if (i != entry_tab_ && i != active_tab_) active_tab_ = pending_select_tab_ = i;
+        }
+        compileCurrentScript();
+    };
+    if (redo) history_.redo(set);
+    else history_.undo(set);
+}
+
 void MaslStudioView::closeTab(int index) {
     if (tabs_.size() <= 1u || index < 0 || index >= static_cast<int>(tabs_.size())) return;
+    history_.forget(tabs_[static_cast<std::size_t>(index)].uid);
     tabs_.erase(tabs_.begin() + index);
     if (entry_tab_ == index) entry_tab_ = 0;
     else if (entry_tab_ > index) --entry_tab_;
@@ -2078,13 +1545,21 @@ void MaslStudioView::closeTab(int index) {
 }
 
 void MaslStudioView::syncFromProject() {
+    history_.clear();
+    selected_stops_.clear();
+    selected_source_line_ = 0;
+    if (node_graph_.isDirty() || !node_graph_.filePath().empty()) {
+        node_graph_.loadStarterDraw();
+        graph_preview_dirty_ = true;
+    }
     if (project_.masl.script_path.empty() && project_.masl.open_scripts.empty()) {
-        if (!loaded_entry_path_.empty() || hasUnsavedScript()) {
+        if (!loaded_entry_path_.empty() || hasUnsavedWork()) {
             loadStarterTemplate();
         }
         return;
     }
-    if (project_.masl.script_path != loaded_entry_path_) {
+    if (project_.masl.script_path != loaded_entry_path_ || hasUnsavedWork()) {
+        compile_error_.clear();
         tabs_.clear();
         active_tab_ = 0;
         entry_tab_ = 0;
@@ -2135,9 +1610,7 @@ MaslStudioActions MaslStudioView::render() {
     if (!compiled_ok_ && !initial_compile_attempted_ && compile_error_.empty()) {
         compileCurrentScript();
     }
-    if (mp4_exporting_) {
-        stepMp4Export();
-    }
+    export_.render();
 
     const auto& tel = engine_.telemetry();
     const std::uint32_t sr = std::max<std::uint32_t>(1u, tel.sample_rate.load(std::memory_order_relaxed));
@@ -2151,13 +1624,10 @@ MaslStudioActions MaslStudioView::render() {
     last_eval_t_ = eval_t;
 
     // ==================== 1. MASL SCRIPT EDITOR ====================
-    if (ImGui::Begin("MASL Script Editor")) {
+    if (ImGui::Begin("Script###MASL Script Editor")) {
         if (ImGui::Button("New")) ImGui::OpenPopup("##NewMaslPopup");
         if (ImGui::BeginPopup("##NewMaslPopup")) {
-            if (ImGui::MenuItem("Starter entry script (.masl)")) {
-                loadStarterTemplate();
-                project_.markDirty();
-            }
+            if (ImGui::MenuItem("Starter entry script (.masl)")) newStarterTab();
             if (ImGui::MenuItem("Module (.masl)")) newModuleTab();
             ImGui::Separator();
             if (ImGui::MenuItem("Shader (.mssl)")) newTemplateTab(CodeLanguage::Mssl);
@@ -2173,9 +1643,7 @@ MaslStudioActions MaslStudioView::render() {
             if (!saveCurrentScript()) actions.request_save_masl_as = true;
         }
         flow("Save All");
-        if (ImGui::Button("Save All")) {
-            if (!saveAllScripts()) actions.request_save_masl_as = true;
-        }
+        if (ImGui::Button("Save All")) saveAllThen({});
         flow("Save As...");
         if (ImGui::Button("Save As...")) actions.request_save_masl_as = true;
         if (active_tab_ != entry_tab_ && tabLanguage(tabs_[static_cast<std::size_t>(active_tab_)]) == CodeLanguage::Masl) {
@@ -2189,8 +1657,8 @@ MaslStudioActions MaslStudioView::render() {
             hint("Compile and preview this tab as the main entry script.");
         }
         flow("Compile", 12.0f);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.122f, 0.431f, 0.416f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.157f, 0.537f, 0.518f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.122f, 0.431f, 0.416f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.157f, 0.537f, 0.518f, 1.0f));
         if (ImGui::Button("Compile")) {
             saveAllScripts();
             compileCurrentScript();
@@ -2247,14 +1715,40 @@ MaslStudioActions MaslStudioView::render() {
             }
             ImGui::EndTabBar();
         }
-        if (tab_to_close >= 0) closeTab(tab_to_close);
+        if (tab_to_close >= 0) {
+            if (tabs_[static_cast<std::size_t>(tab_to_close)].dirty) closing_uid_ = tabs_[static_cast<std::size_t>(tab_to_close)].uid;
+            else closeTab(tab_to_close);
+        }
+        if (closing_uid_ != 0u && !ImGui::IsPopupOpen("Close the tab?")) ImGui::OpenPopup("Close the tab?");
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("Close the tab?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            int at = -1;
+            for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) if (tabs_[static_cast<std::size_t>(i)].uid == closing_uid_) at = i;
+            bool done = at < 0;
+            if (!done) {
+                ImGui::Text("%s has changes that are not saved yet.", tabs_[static_cast<std::size_t>(at)].title.c_str());
+                ImGui::Spacing();
+                if (primaryButton("Save")) {
+                    active_tab_ = pending_select_tab_ = at;
+                    if (saveCurrentScript()) closeTab(at);
+                    else actions.request_save_masl_as = true;
+                    done = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Close without saving")) { closeTab(at); done = true; }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) done = true;
+            }
+            if (done) { closing_uid_ = 0u; ImGui::CloseCurrentPopup(); }
+            ImGui::EndPopup();
+        }
 
         active_tab_ = std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1);
         auto& cur = tabs_[static_cast<std::size_t>(active_tab_)];
         const CodeLanguage cur_lang = tabLanguage(cur);
         const auto other_syms = collectOtherTabSymbols(active_tab_);
 
-        if (cur_lang == CodeLanguage::Mssl &&
+        if (cur_lang == CodeLanguage::Mssl && !node_graph_.previewEnabled() &&
             (mssl_last_uid_ != cur.uid || (auto_compile_ && mssl_last_src_ != cur.text))) {
             compileActiveMssl(cur);
         }
@@ -2272,11 +1766,17 @@ MaslStudioActions MaslStudioView::render() {
                               (is_sdf3d_tab && show_sdf3d_glsl_)) ? 196.0f : 98.0f;
         const float ed_h = std::max(120.0f, room.y - diag_h - ImGui::GetStyle().ItemSpacing.y);
 
-        const int highlight_err = (active_tab_ == entry_tab_) ? error_line_ : 0;
+        const int highlight_err = errorLineFor(cur, active_tab_ == entry_tab_);
+        cur.editor.undoOutside();
+        if (const int undo = cur.editor.takeUndoRequest(); undo != 0) undoRedo(undo > 0);
         const std::string editor_id = "##MaslCodeEditor_" + std::to_string(cur.uid);
-        if (cur.editor.render(editor_id.c_str(), cur.text, ImVec2(room.x, ed_h),
-                              cur_lang, highlight_err, cur.too_large, other_syms)) {
+        const bool editor_changed = cur.editor.render(editor_id.c_str(), cur.text, ImVec2(room.x, ed_h),
+                              cur_lang, highlight_err, cur.too_large, other_syms);
+        wanted_definition_ = cur.editor.takeDefinitionRequest();
+        if (editor_changed) {
             cur.dirty = true;
+            typed_uid_ = cur.uid;
+            typed_at_ = ImGui::GetTime();
             if (cur_lang == CodeLanguage::Mssl) {
                 if (auto_compile_) compileActiveMssl(cur);
             } else if (is_sdf3d_tab) {
@@ -2303,7 +1803,7 @@ MaslStudioActions MaslStudioView::render() {
                     if (ImGui::SmallButton("Copy GLSL")) ImGui::SetClipboardText(mssl_glsl_.c_str());
                 }
                 if (show_mssl_glsl_ && !mssl_glsl_.empty()) {
-                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.059f, 0.075f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, skin4(0.055f, 0.059f, 0.075f, 1.0f));
                     ImGui::BeginChild("##MsslGlslView", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders,
                                       ImGuiWindowFlags_HorizontalScrollbar);
                     ImGui::PushFont(melovio::app::codeFont());
@@ -2312,7 +1812,7 @@ MaslStudioActions MaslStudioView::render() {
                     ImGui::EndChild();
                     ImGui::PopStyleColor();
                 } else {
-                    ImGui::TextDisabled("Live shader preview runs in MASL Live Viewport (toggle \"Preview .mssl\").");
+                    ImGui::TextDisabled("The shader runs on the Stage tab (toggle \"Preview .mssl\").");
                 }
             }
         } else if (is_sdf3d_tab) {
@@ -2328,7 +1828,7 @@ MaslStudioActions MaslStudioView::render() {
                     if (ImGui::SmallButton("Copy GLSL")) ImGui::SetClipboardText(sdf3d_glsl_.c_str());
                 }
                 if (show_sdf3d_glsl_ && !sdf3d_glsl_.empty()) {
-                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.059f, 0.075f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, skin4(0.055f, 0.059f, 0.075f, 1.0f));
                     ImGui::BeginChild("##Sdf3dGlslView", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders,
                                       ImGuiWindowFlags_HorizontalScrollbar);
                     ImGui::PushFont(melovio::app::codeFont());
@@ -2337,11 +1837,15 @@ MaslStudioActions MaslStudioView::render() {
                     ImGui::EndChild();
                     ImGui::PopStyleColor();
                 } else {
-                    ImGui::TextDisabled("Orbit, pan, and zoom live in MASL 3D Viewport. Reference from .masl with scene3d(...).");
+                    ImGui::TextDisabled("Orbit, pan, and zoom on the 3D tab. Reference from .masl with scene3d(...).");
                 }
             }
         } else if (!compile_error_.empty()) {
             ImGui::TextColored(melovio::app::palette::kAccentRose, "MASL Diagnostic:");
+            if (error_line_ > 0) {
+                ImGui::SameLine(0.0f, 10.0f);
+                if (ImGui::SmallButton("Go to the error")) goToError();
+            }
             ImGui::TextWrapped("%s", compile_error_.c_str());
         } else {
             ImGui::TextColored(melovio::app::palette::kAccentEmerald, "%s", status_msg_.c_str());
@@ -2383,10 +1887,10 @@ MaslStudioActions MaslStudioView::render() {
     ImGui::End();
 
     // ==================== 2. MASL LIVE VIEWPORT ====================
-    if (ImGui::Begin("MASL Live Viewport")) {
+    if (ImGui::Begin("Stage###MASL Live Viewport")) {
         const bool is_mssl_tab = (!tabs_.empty() &&
             tabLanguage(tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))]) == CodeLanguage::Mssl);
-        const bool use_graph_preview = node_graph_.previewEnabled() && mssl_preview_engine_;
+        const bool use_graph_preview = node_graph_.previewEnabled() && !node_graph_.is3D() && mssl_preview_engine_;
         const bool use_mssl_preview = !use_graph_preview && is_mssl_tab && preview_active_mssl_ && mssl_preview_engine_;
         const bool is_masl_stage = !use_graph_preview && !use_mssl_preview;
 
@@ -2395,8 +1899,8 @@ MaslStudioActions MaslStudioView::render() {
         ImGui::TextDisabled("Layout:");
         for (int i = 0; i < 4; ++i) {
             ImGui::SameLine(0.0f, 4.0f);
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.145f, 0.161f, 0.204f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.22f, 0.42f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.145f, 0.161f, 0.204f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.26f, 0.22f, 0.42f, 1.0f));
             if (ImGui::SmallButton(kPresets[i])) actions.request_animate_layout = i;
             ImGui::PopStyleColor(2);
         }
@@ -2431,8 +1935,12 @@ MaslStudioActions MaslStudioView::render() {
 
         ImGui::Separator();
 
-        if (use_graph_preview && graph_preview_dirty_) {
+        // Both previews use one engine, so the one that is seen again has to be compiled again.
+        if (use_graph_preview && (graph_preview_dirty_ || mssl_last_uid_ != 0u)) {
             compileGraphMsslPreview();
+            mssl_last_uid_ = 0u;
+        } else if (use_mssl_preview && mssl_last_uid_ == 0u) {
+            compileActiveMssl(tabs_[static_cast<std::size_t>(active_tab_)]);
         }
         masl_engine_t* active_eng = (use_graph_preview || use_mssl_preview) ? mssl_preview_engine_ : masl_engine_;
         const bool can_render = use_graph_preview ? graph_mssl_ok_
@@ -2506,7 +2014,7 @@ MaslStudioActions MaslStudioView::render() {
                             const ImVec2 g1 = full ? toScreen(cw, ch)
                                                    : toScreen(px + box_w * 0.5f, py + box_h * 0.5f);
                             const ImU32 mint = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary);
-                            dl->AddRectFilled(g0, g1, IM_COL32(56, 217, 200, 32), 4.0f);
+                            dl->AddRectFilled(g0, g1, skin32(56, 217, 200, 32), 4.0f);
                             dl->AddRect(g0, g1, mint, 4.0f, 0, 2.0f);
                             if (!full) {
                                 const ImVec2 cs = toScreen(px, py);
@@ -2567,7 +2075,7 @@ MaslStudioActions MaslStudioView::render() {
                         };
                         auto drawSquareHandle = [&](ImVec2 sp, ImU32 col) {
                             dl->AddRectFilled(ImVec2(sp.x - 5.0f, sp.y - 5.0f), ImVec2(sp.x + 5.0f, sp.y + 5.0f),
-                                              IM_COL32(19, 20, 24, 240), 1.5f);
+                                              skin32(19, 20, 24, 240), 1.5f);
                             dl->AddRect(ImVec2(sp.x - 5.0f, sp.y - 5.0f), ImVec2(sp.x + 5.0f, sp.y + 5.0f),
                                         col, 1.5f, 0, 1.8f);
                         };
@@ -2696,14 +2204,14 @@ MaslStudioActions MaslStudioView::render() {
                             const ImVec2 s0 = toScreen(sel_item->bbox[0], sel_item->bbox[1]);
                             const ImVec2 s1 = toScreen(sel_item->bbox[2], sel_item->bbox[3]);
                             const ImU32 mint = ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary);
-                            dl->AddRectFilled(s0, s1, IM_COL32(56, 217, 200, 18), 2.0f);
+                            dl->AddRectFilled(s0, s1, skin32(56, 217, 200, 18), 2.0f);
                             dl->AddRect(s0, s1, mint, 2.0f, 0, 2.0f);
                             char pill[64];
                             std::snprintf(pill, sizeof(pill), "%s · L%d", sel_item->label.c_str(), sel_item->source_line);
                             const ImVec2 ts = ImGui::CalcTextSize(pill);
                             const ImVec2 pill_pos(s0.x, std::max(img_min.y + 2.0f, s0.y - ts.y - 6.0f));
                             dl->AddRectFilled(pill_pos, ImVec2(pill_pos.x + ts.x + 10.0f, pill_pos.y + ts.y + 4.0f),
-                                              IM_COL32(19, 20, 24, 235), 3.0f);
+                                              skin32(19, 20, 24, 235), 3.0f);
                             dl->AddRect(pill_pos, ImVec2(pill_pos.x + ts.x + 10.0f, pill_pos.y + ts.y + 4.0f), mint, 3.0f);
                             dl->AddText(ImVec2(pill_pos.x + 5.0f, pill_pos.y + 2.0f), mint, pill);
                             for (const auto& hp : handles) drawSquareHandle(hp.sp, mint);
@@ -2744,17 +2252,19 @@ MaslStudioActions MaslStudioView::render() {
                 ImGui::TextColored(melovio::app::palette::kAccentKeyframe, "Caption: %s", cap);
             }
         } else if (use_graph_preview) {
-            ImGui::TextDisabled("Fix visual graph errors to preview live output.");
+            stageError("The graph has a mistake", graph_mssl_error_, {});
         } else if (use_mssl_preview) {
-            ImGui::TextDisabled("Fix MSSL shader errors to preview live shader output.");
+            stageError("The shader has a mistake", mssl_error_, {});
         } else {
-            ImGui::TextDisabled("Fix MASL script errors to preview live animation.");
+            stageError("The script has a mistake", compile_error_, [&] { goToError(); ImGui::SetWindowFocus("###MASL Script Editor"); });
         }
     }
     ImGui::End();
 
+    if (bring_forward_in_ > 0 && --bring_forward_in_ == 0) ImGui::SetWindowFocus(bring_forward_);
+
     // ==================== 3. MASL REFERENCE DOCS ====================
-    if (ImGui::Begin("MASL Reference Docs")) {
+    if (ImGui::Begin("Reference###MASL Reference Docs")) {
         const ImVec2 room = ImGui::GetContentRegionAvail();
         renderUnifiedDslDocs("##UnifiedMaslDocs", docs_lang_, room, doc_search_,
                              [&](const char* snippet) {
@@ -2770,7 +2280,7 @@ MaslStudioActions MaslStudioView::render() {
     renderMaslTimeline(eval_t, max_dur, sr, actions);
 
     // ==================== 5. MASL PRESETS & ASSETS ====================
-    if (ImGui::Begin("MASL Presets & Assets")) {
+    if (ImGui::Begin("Files & Presets###MASL Presets & Assets")) {
         if (ImGui::CollapsingHeader("Open Files", ImGuiTreeNodeFlags_DefaultOpen)) {
             for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
                 const auto& t = tabs_[static_cast<std::size_t>(i)];
@@ -2788,8 +2298,10 @@ MaslStudioActions MaslStudioView::render() {
                 }
             }
         }
-        if (ImGui::CollapsingHeader("Presets (Drag to Viewport)", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::TextDisabled("Drag onto viewport to place, or click to insert:");
+        if (ImGui::CollapsingHeader("Presets", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("Click to insert, or drag onto the stage.");
+            ImGui::PopStyleColor();
             const auto& catalog = melovio::state::maslPresetCatalog();
             const float cw = static_cast<float>(std::max<std::uint32_t>(1u, info.width > 0u ? info.width : gl_w_));
             const float ch = static_cast<float>(std::max<std::uint32_t>(1u, info.height > 0u ? info.height : gl_h_));
@@ -2814,7 +2326,7 @@ MaslStudioActions MaslStudioView::render() {
                 if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
                     const int idx_i = static_cast<int>(i);
                     ImGui::SetDragDropPayload("MASL_PRESET", &idx_i, sizeof(idx_i));
-                    ImGui::Text("Drop %s onto MASL Live Viewport", pr.name);
+                    ImGui::Text("Drop %s on the stage", pr.name);
                     ImGui::EndDragDropSource();
                 }
                 hint(pr.description);
@@ -2832,13 +2344,37 @@ MaslStudioActions MaslStudioView::render() {
     ImGui::End();
 
     // ==================== 6. MASL INSPECTOR ====================
-    if (ImGui::Begin("MASL Inspector")) {
+    if (ImGui::Begin("Inspector###MASL Inspector")) {
         const float cw = static_cast<float>(std::max<std::uint32_t>(1u, info.width > 0u ? info.width : gl_w_));
         const float ch = static_cast<float>(std::max<std::uint32_t>(1u, info.height > 0u ? info.height : gl_h_));
 
-        ImGui::TextColored(melovio::app::palette::kAccentPrimary, "Selected Element");
+        // What is being worked on comes first: a node, a shader or a 3D file.
+        if (nodes_shown_) {
+            if (node_graph_.hasSelectedNode()) {
+                if (node_graph_.renderSelectedNodeInspector()) graph_preview_dirty_ = true;
+            } else {
+                ImGui::TextDisabled("Click a node to change it here.");
+            }
+            ImGui::Spacing();
+        } else if (!tabs_.empty()) {
+            auto& open_tab = tabs_[static_cast<std::size_t>(std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1))];
+            const auto lang = tabLanguage(open_tab);
+            if (lang == CodeLanguage::Mssl || lang == CodeLanguage::MsObj3D || lang == CodeLanguage::MsScene3D) {
+                ImGui::TextColored(melovio::app::palette::kAccentPrimary, "%s", open_tab.title.c_str());
+                ImGui::Separator();
+                renderSourceControls(open_tab);
+                ImGui::Spacing();
+            }
+        }
+        ImGui::TextColored(melovio::app::palette::kAccentPrimary, "Selected on the stage");
         ImGui::Separator();
         renderSelectedElementInspector(cw, ch);
+        if (selected_source_line_ > 0 && !tabs_.empty()) {
+            std::istringstream lines(tabs_[static_cast<std::size_t>(std::clamp(entry_tab_, 0, static_cast<int>(tabs_.size()) - 1))].text);
+            std::string line;
+            for (int i = 0; i < selected_source_line_ && std::getline(lines, line); ++i) {}
+            renderLinkedShader(line);
+        }
 
         ImGui::Spacing();
         if (ImGui::CollapsingHeader("Frame Elements", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -2853,14 +2389,6 @@ MaslStudioActions MaslStudioView::render() {
                         selected_source_line_ = it.source_line;
                     }
                 }
-            }
-        }
-
-        if (node_graph_.hasSelectedNode()) {
-            ImGui::Spacing();
-            ImGui::Separator();
-            if (node_graph_.renderSelectedNodeInspector()) {
-                graph_preview_dirty_ = true;
             }
         }
 
@@ -2887,7 +2415,8 @@ MaslStudioActions MaslStudioView::render() {
     ImGui::End();
 
     // ==================== 7. MASL NODE GRAPH (.msvsm) ====================
-    if (ImGui::Begin("MASL Node Graph")) {
+    nodes_shown_ = ImGui::Begin("Nodes###MASL Node Graph");
+    if (nodes_shown_) {
         const NodeGraphActions ng = node_graph_.renderCanvas();
         if (ng.request_open) actions.request_open_msvsm = true;
         if (ng.request_save_as) actions.request_save_msvsm_as = true;
@@ -2899,6 +2428,8 @@ MaslStudioActions MaslStudioView::render() {
     // ==================== 8. MASL 3D VIEWPORT (.msobj / .msscene) ====================
     render3DViewport(eval_t);
 
+    if (!wanted_definition_.empty()) goToDefinition(std::exchange(wanted_definition_, {}));
+    watchForUndo();
     return actions;
 }
 

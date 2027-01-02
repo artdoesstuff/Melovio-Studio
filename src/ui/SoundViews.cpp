@@ -1,4 +1,5 @@
 #include "SoundViews.hpp"
+#include "../app/Skin.hpp"
 
 #include "Widgets.hpp"
 
@@ -495,7 +496,7 @@ void SoundViews::renderScenes() {
             first = false;
             const std::string spaced = " " + scene_ + " ";
             const bool on = spaced.find(" " + word + " ") != std::string::npos;
-            if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.44f, 0.50f, 1.0f));
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.20f, 0.44f, 0.50f, 1.0f));
             if (ImGui::Button(word.c_str())) {
                 if (on) scene_.erase(std::min(spaced.find(" " + word + " "), scene_.size()), word.size() + 1u);
                 else scene_ += (scene_.empty() || scene_.back() == ' ' ? "" : " ") + word;

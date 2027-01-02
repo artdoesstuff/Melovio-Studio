@@ -1,5 +1,7 @@
+#include "app/DiscordPresence.hpp"
 #include "app/Dockspace.hpp"
 #include "app/FileDialogs.hpp"
+#include "app/Settings.hpp"
 #include "app/Studio.hpp"
 #include "app/Theme.hpp"
 #include "app/TrackRenders.hpp"
@@ -16,6 +18,7 @@
 #include "state/ProjectCommands.hpp"
 #include "state/ProjectSerializer.hpp"
 #include "state/ProjectState.hpp"
+#include "state/ThemeSpec.hpp"
 #include "state/UndoStack.hpp"
 #include "ui/AudioSettingsModal.hpp"
 #include "ui/ComposeViews.hpp"
@@ -25,8 +28,10 @@
 #include "ui/MidiEditorView.hpp"
 #include "ui/MixerView.hpp"
 #include "ui/ScoreView.hpp"
+#include "ui/ShellWindows.hpp"
 #include "ui/SoundViews.hpp"
 #include "ui/SpectralEditorView.hpp"
+#include "ui/ThemePanel.hpp"
 #include "ui/TimelineView.hpp"
 #include "ui/TransportBar.hpp"
 #include "ui/VocalEditorView.hpp"
@@ -41,6 +46,7 @@
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -51,6 +57,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -76,6 +83,30 @@ std::string lowerExtension(const std::string& path) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    // What needs no window.
+    const std::string_view asked = argc > 1 && argv[1] ? argv[1] : "";
+    if (asked == "--version") { std::puts("Melovio Studio " MELOVIO_STUDIO_VERSION); return 0; }
+    if (asked == "--help") {
+        std::puts("melovio_studio [files]                                opens projects, music, scripts and themes\n"
+                  "melovio_studio --safe-theme [files]                   starts with Studio's own look\n"
+                  "melovio_studio --check-theme NAME.mstyle              says what is wrong with a theme\n"
+                  "melovio_studio --pack-theme NAME.mstyle NAME.mtheme   makes one file of a theme\n"
+                  "melovio_studio --version");
+        return 0;
+    }
+    if (asked == "--check-theme" || asked == "--pack-theme") {
+        const bool pack = asked == "--pack-theme";
+        if (argc != (pack ? 4 : 3)) { std::fputs(pack ? "Usage: --pack-theme NAME.mstyle NAME.mtheme\n" : "Usage: --check-theme NAME.mstyle\n", stderr); return 2; }
+        const auto r = melovio::theme::load(argv[2]);
+        for (const auto& w : r.theme.warnings) std::fprintf(stderr, "%s: %s\n", argv[2], w.c_str());
+        std::string error = r.error;
+        if (r.ok && pack) melovio::theme::pack(r.theme, argv[3], error);
+        if (!error.empty()) { std::fprintf(stderr, "%s: %s\n", argv[2], error.c_str()); return 1; }
+        std::printf("%s: %s\n", r.theme.name.c_str(), pack ? "packed" : "fine");
+        return 0;
+    }
+    const bool safe_theme = asked == "--safe-theme";
+
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -102,7 +133,15 @@ int main(int argc, char* argv[]) {
 
     const SDL_WindowFlags win_flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    SDL_Window* window = SDL_CreateWindow("Melovio Studio", 1600, 960, win_flags);
+    std::filesystem::path pref_dir;
+    if (char* pref = SDL_GetPrefPath("Melovio", "Studio")) {
+        pref_dir = std::filesystem::path(reinterpret_cast<const char8_t*>(pref));
+        SDL_free(pref);
+    }
+    melovio::app::Settings settings(pref_dir.empty() ? std::filesystem::path{} : pref_dir / "settings.txt");
+    const auto windowSide = [&](const char* name, float otherwise) { return static_cast<int>(std::clamp(settings.number(name, otherwise), 640.0f, 16000.0f)); };
+    SDL_Window* window = SDL_CreateWindow("Melovio Studio", windowSide("window_width", 1600.0f), windowSide("window_height", 960.0f),
+                                          win_flags | (settings.flag("window_maximized", false) ? SDL_WINDOW_MAXIMIZED : 0u));
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
@@ -134,8 +173,7 @@ int main(int argc, char* argv[]) {
 #endif
 
     const float dpi_scale = SDL_GetWindowDisplayScale(window);
-    melovio::app::loadStudioFonts(dpi_scale);
-    melovio::app::applyDawDarkTheme(dpi_scale);
+    melovio::app::setThemeScale(dpi_scale, settings.number("scale", 1.0f));
 
     ImGui_ImplSDL3_InitForOpenGL(window, gl_context);
     ImGui_ImplOpenGL3_Init(glsl_version);
@@ -170,7 +208,7 @@ int main(int argc, char* argv[]) {
     melovio::app::TrackRenders renders(studio, vocal_worker, midi_worker);
 
     melovio::ui::TransportBar transport_bar(studio);
-    melovio::ui::AudioSettingsModal audio_modal(audio);
+    melovio::ui::AudioSettingsModal audio_modal(audio, engine);
     melovio::ui::ExportModal export_modal(studio, offline_exporter);
     melovio::ui::TimelineView timeline_view(studio);
     melovio::ui::ScoreView score_view(studio);
@@ -187,7 +225,7 @@ int main(int argc, char* argv[]) {
     melovio::ui::SoundViews sound_views(studio);
     melovio::ui::SpectralEditorView spectral_view(studio, stft_worker, live_analyzers);
     melovio::ui::MasterViews master_views(studio);
-    melovio::ui::MaslStudioView masl_view(project, engine);
+    melovio::ui::MaslStudioView masl_view(studio);
 
     // ---- The project and its file ----
     std::string project_path;            // empty until it is saved in today's format
@@ -195,18 +233,35 @@ int main(int argc, char* argv[]) {
     auto last_save = std::chrono::steady_clock::now();
     bool running = true;
 
-    const auto unsaved = [&] { return project.revision() != saved_revision || masl_view.hasUnsavedScript(); };
+    const auto unsaved = [&] { return project.revision() != saved_revision || masl_view.hasUnsavedWork(); };
 
-    const auto newProject = [&] {
+    const auto startProject = [&](const std::function<void()>& tracks) {
+        engine.stop();
         project = melovio::state::Project{};
-        project.tracks.push_back(project.makeTrack(TrackType::Audio, "Audio 1"));
-        project.tracks.push_back(project.makeTrack(TrackType::VocalSynth, "Vocal 1 (Yune)"));
-        project.tracks.push_back(project.makeTrack(TrackType::Midi, "AcousticGrandPiano"));
+        tracks();
         undo_stack.clear();
         masl_view.syncFromProject();
         project.markEngineDirty();
         project_path.clear();
         saved_revision = project.revision();
+    };
+    const auto addInstrument = [&](const char* name, const char* instrument, int program, bool drums = false) {
+        auto t = project.makeTrack(TrackType::Midi, name);
+        t.midi.instrument_name = instrument;
+        t.midi.gm_program = program;
+        if (drums) {
+            t.midi.source = melovio::state::MidiSource::GeneralMidi;
+            t.midi.percussion = true;
+        }
+        project.tracks.push_back(std::move(t));
+        return project.tracks.back().id;
+    };
+    const auto newProject = [&] {
+        startProject([&] {
+            project.tracks.push_back(project.makeTrack(TrackType::Audio, "Audio 1"));
+            project.tracks.push_back(project.makeTrack(TrackType::VocalSynth, "Vocal 1 (Yune)"));
+            project.tracks.push_back(project.makeTrack(TrackType::Midi, "AcousticGrandPiano"));
+        });
     };
 
     const auto openProject = [&](const std::string& path) {
@@ -224,6 +279,7 @@ int main(int argc, char* argv[]) {
         last_save = std::chrono::steady_clock::now();
         // A file of Wauvio or of an older Studio is left as it is: saving asks for a name.
         project_path = converted ? std::string() : path;
+        settings.opened(path);
         studio.say("Opened " + fileName(path) + (converted ? ". Saving makes a new file, so the old one stays as it is." : ""));
     };
 
@@ -235,6 +291,7 @@ int main(int argc, char* argv[]) {
             return false;
         }
         project_path = path;
+        settings.opened(path);
         saved_revision = project.revision();
         last_save = std::chrono::steady_clock::now();
         studio.say((autosave ? "Autosaved at " : "Saved at ") + currentClockHHMMSS());
@@ -255,10 +312,7 @@ int main(int argc, char* argv[]) {
             if (project.revision() != saved_revision) saveProject(false, then);
             else if (then) then();
         };
-        if (masl_view.hasUnsavedScript() && !masl_view.saveAllScripts())
-            dialogs.save(files::masl, [&, rest](const std::string& p) { if (masl_view.saveScriptToFile(p)) rest(); });
-        else
-            rest();
+        masl_view.saveAllThen(rest);
     };
 
     // Anything that would lose unsaved work asks first.
@@ -304,6 +358,11 @@ int main(int argc, char* argv[]) {
         dockspace.go(Tab::Write);
     };
 
+    melovio::app::DiscordPresence discord;
+    melovio::ui::ThemePanel themes(studio, settings, pref_dir.empty() ? std::filesystem::path("themes") : pref_dir / "themes");
+    melovio::ui::ShellWindows shell(settings, themes, discord);
+    bool about = false;
+
     // A file dropped on the window, or given on the command line.
     const auto openAny = [&](const std::string& path) {
         const std::string ext = lowerExtension(path);
@@ -319,8 +378,13 @@ int main(int argc, char* argv[]) {
         } else if (ext == ".wvb" || ext == ".mvc" || ext == ".wvc") {
             vocal_view.assignExternalVoicebank(path);
             dockspace.go(Tab::Voice);
-        } else if (ext == ".masl") {
-            masl_view.openScriptFromFile(path);
+        } else if (ext == ".masl" || ext == ".mssl" || ext == ".msobj" || ext == ".msscene") {
+            masl_view.openScriptFromFile(path, ext == ".masl");
+            dockspace.go(Tab::Animate);
+        } else if (ext == ".mtheme" || ext == ".mstyle") {
+            themes.openFile(std::filesystem::path(std::u8string(path.begin(), path.end())));
+        } else if (ext == ".msvsm") {
+            masl_view.openVisualGraphFromFile(path);
             dockspace.go(Tab::Animate);
         } else if (ext == ".wscore") {
             openScore(path);
@@ -347,7 +411,7 @@ int main(int argc, char* argv[]) {
         switch (c) {
             case Command::None: break;
             case Command::New: ifSaved(newProject); break;
-            case Command::Open: ifSaved([&] { dialogs.open(files::project, openProject); }); break;
+            case Command::Open: dialogs.open(files::anything, openAny); break;
             case Command::Save: saveAll({}); break;
             case Command::SaveAs: saveProject(true, {}); break;
             case Command::ImportAudio:
@@ -385,9 +449,21 @@ int main(int argc, char* argv[]) {
                 });
                 break;
             case Command::AudioSettings: audio_modal.open(); break;
-            case Command::Undo: undo_stack.undo(); break;
-            case Command::Redo: undo_stack.redo(); break;
+            case Command::Undo:
+            case Command::Redo: {
+                const bool redo = c == Command::Redo;
+                // On the Animate tab, the scripts and the graph come first.
+                if (dockspace.tab() == Tab::Animate && (redo ? masl_view.canRedo() : masl_view.canUndo())) masl_view.undoRedo(redo);
+                else if (redo) undo_stack.redo();
+                else undo_stack.undo();
+                break;
+            }
             case Command::Quit: ifSaved([&] { running = false; }); break;
+            case Command::Palette: shell.openPalette(); break;
+            case Command::Welcome: shell.openWelcome(); break;
+            case Command::Shortcuts: shell.openShortcuts(); break;
+            case Command::Preferences: shell.openPreferences(); break;
+            case Command::About: about = true; break;
         }
     };
 
@@ -406,11 +482,24 @@ int main(int argc, char* argv[]) {
                 case SDLK_I: run(Command::ImportAudio); break;
                 case SDLK_M: run(Command::ImportMidi); break;
                 case SDLK_D: timeline_view.duplicateSelectedClip(); break;
+                case SDLK_K: run(Command::Palette); break;
+                case SDLK_P: if (shift) run(Command::Palette); break;
+                case SDLK_COMMA: run(Command::Preferences); break;
                 default: break;
             }
         } else if (e.key == SDLK_SPACE) {
             if (engine.telemetry().is_playing.load(std::memory_order_relaxed)) engine.pause();
             else engine.play();
+        } else if (e.key == SDLK_F1) {
+            run(Command::Shortcuts);
+        } else if (e.key == SDLK_HOME) {
+            engine.returnToZero();
+        } else if (e.key == SDLK_L && dockspace.tab() != Tab::Animate) {
+            engine.setLoopEnabled(!engine.telemetry().loop_enabled.load(std::memory_order_relaxed));
+        } else if (e.key == SDLK_F && dockspace.tab() != Tab::Animate) {
+            project.follow_playhead = !project.follow_playhead;
+        } else if (e.key == SDLK_C && dockspace.tab() != Tab::Animate) {
+            transport_bar.toggleMetronome();
         } else if (e.key == SDLK_S && dockspace.tab() == Tab::Arrange) {
             timeline_view.splitSelectedClipAtPlayhead();
         } else if (e.key == SDLK_DELETE || e.key == SDLK_BACKSPACE) {
@@ -420,17 +509,123 @@ int main(int argc, char* argv[]) {
         }
     };
 
+    // ---- Everything there is to do, for the palette and the list of shortcuts ----
+    {
+        const auto add = [&](const char* name, const char* keys, const char* group, std::function<void()> what) { shell.actions.push_back({name, keys, group, std::move(what)}); };
+        const auto command = [&](const char* name, const char* keys, const char* group, Command c) { add(name, keys, group, [&run, c] { run(c); }); };
+        command("New project", "Ctrl+N", "Project", Command::New);
+        command("Open...", "Ctrl+O", "Project", Command::Open);
+        command("Save", "Ctrl+S", "Project", Command::Save);
+        command("Save as...", "Ctrl+Shift+S", "Project", Command::SaveAs);
+        command("Add audio...", "Ctrl+I", "Project", Command::ImportAudio);
+        command("Add MIDI...", "Ctrl+M", "Project", Command::ImportMidi);
+        command("Open a score...", "", "Project", Command::OpenScore);
+        command("Export audio...", "Ctrl+E", "Project", Command::ExportAudio);
+        command("Export MIDI...", "", "Project", Command::ExportMidi);
+        command("Export score...", "", "Project", Command::ExportScore);
+        command("Export for Wauvio...", "", "Project", Command::ExportWauvio);
+        add("Export video...", "", "Project", [&] { dockspace.go(Tab::Animate); masl_view.openVideoExport(); });
+        command("Undo", "Ctrl+Z", "Edit", Command::Undo);
+        command("Redo", "Ctrl+Y", "Edit", Command::Redo);
+        command("Write the tracks as a score", "", "Edit", Command::SongToScore);
+        command("Find a command", "Ctrl+K", "Edit", Command::Palette);
+        command("Preferences", "Ctrl+,", "Edit", Command::Preferences);
+        command("Shortcuts", "F1", "Edit", Command::Shortcuts);
+        command("Welcome window", "", "Edit", Command::Welcome);
+        add("Play or pause", "Space", "Playing", [&] { if (engine.telemetry().is_playing.load(std::memory_order_relaxed)) engine.pause(); else engine.play(); });
+        add("Stop", "", "Playing", [&] { engine.stop(); });
+        add("Back to the start", "Home", "Playing", [&] { engine.returnToZero(); });
+        add("Loop the song", "L", "Playing", [&] { engine.setLoopEnabled(!engine.telemetry().loop_enabled.load(std::memory_order_relaxed)); });
+        add("Keep the playing position in view", "F", "Playing", [&] { project.follow_playhead = !project.follow_playhead; });
+        add("Metronome", "C", "Playing", [&] { transport_bar.toggleMetronome(); });
+        command("Audio devices...", "", "Playing", Command::AudioSettings);
+        for (int i = 0; i < melovio::app::kTabs; ++i)
+            shell.actions.push_back({std::string("Go to ") + melovio::app::kTabNames[i], "Ctrl+" + std::to_string(i + 1), "Tabs", [&, i] { dockspace.go(static_cast<Tab>(i)); }});
+        add("Split the clip at the playing position", "S", "Arrange", [&] { timeline_view.splitSelectedClipAtPlayhead(); });
+        add("Duplicate the clip", "Ctrl+D", "Arrange", [&] { timeline_view.duplicateSelectedClip(); });
+        add("Delete the clip, note or keyframe", "Delete", "Arrange", {});
+        for (const auto& [name, layout] : {std::pair{"Animate layout: stage", melovio::app::AnimateLayout::Stage}, std::pair{"Animate layout: code", melovio::app::AnimateLayout::Code},
+                                           std::pair{"Animate layout: nodes", melovio::app::AnimateLayout::Nodes}, std::pair{"Animate layout: 3D", melovio::app::AnimateLayout::Scene3D}})
+            add(name, "", "Animate", [&, layout] { dockspace.setAnimateLayout(layout); dockspace.go(Tab::Animate); });
+        add("Undo in the script", "Ctrl+Z", "Animate", {});
+        add("Zoom the timeline", "Ctrl+wheel", "Animate", {});
+        add("Select several keyframes", "Shift+click", "Animate", {});
+        add("Theme editor", "", "Look", [&] { themes.openEditor(); });
+        add("Studio's own look", "Ctrl+Shift+F12", "Look", [&] { themes.reset(); });
+
+        shell.more_actions = [&] {
+            std::vector<melovio::ui::Action> more;
+            for (const auto& t : project.tracks)
+                more.push_back({"Track: " + t.name, "", "Go to", [&, id = t.id, type = t.type] {
+                    project.selected_track_id = id;
+                    if (type == TrackType::VocalSynth) { vocal_view.setActiveTrack(id); dockspace.go(Tab::Voice); }
+                    else if (type == TrackType::Midi) { midi_view.setActiveTrack(id); dockspace.go(Tab::Notes); }
+                    else dockspace.go(Tab::Arrange);
+                }});
+            for (const auto& path : settings.recent()) more.push_back({"Open " + fileName(path), "", "Recent", [&, path] { ifSaved([&, path] { openProject(path); }); }});
+            for (const auto& c : themes.choices()) more.push_back({"Theme: " + c.name, "", "Look", [&, c] { themes.choose(c); }});
+            return more;
+        };
+        shell.open_project = [&] { run(Command::Open); };
+        shell.open_recent = [&](const std::string& path) { ifSaved([&, path] { openProject(path); }); };
+        shell.set_scale = [&](float scale) { melovio::app::setThemeScale(SDL_GetWindowDisplayScale(window), scale); };
+        const auto start = [&](const char* name, const char* what, Tab tab, std::function<void()> tracks) {
+            shell.templates.push_back({name, what, [&, tab, tracks] { ifSaved([&, tab, tracks] { if (tracks) startProject(tracks); dockspace.go(tab); }); }});
+        };
+        start("Empty song", "One track each for audio, voice and piano", Tab::Arrange, [&] {
+            project.tracks.push_back(project.makeTrack(TrackType::Audio, "Audio 1"));
+            project.tracks.push_back(project.makeTrack(TrackType::VocalSynth, "Vocal 1 (Yune)"));
+            project.tracks.push_back(project.makeTrack(TrackType::Midi, "AcousticGrandPiano"));
+        });
+        start("A song for Yune to sing", "Write lyrics and a melody, with piano, bass and drums ready", Tab::Voice, [&] {
+            project.tracks.push_back(project.makeTrack(TrackType::VocalSynth, "Vocal 1 (Yune)"));
+            addInstrument("Piano", "AcousticGrandPiano", 0);
+            addInstrument("Bass", "ElectricBassFinger", 33);
+            addInstrument("Drums", "AcousticGrandPiano", 0, true);
+        });
+        start("Band", "Piano, guitar, bass, strings and drums for the piano roll", Tab::Notes, [&] {
+            midi_view.setActiveTrack(addInstrument("Piano", "AcousticGrandPiano", 0));
+            addInstrument("Guitar", "AcousticGuitarNylon", 24);
+            addInstrument("Bass", "ElectricBassFinger", 33);
+            addInstrument("Strings", "StringEnsemble1", 48);
+            addInstrument("Drums", "AcousticGrandPiano", 0, true);
+        });
+        start("Write with the composer", "A score as text, chords and melodies that the composer suggests", Tab::Write, {});
+        start("Animate", "Lyric videos, shaders and 3D in time with the music", Tab::Animate, {});
+
+        dockspace.theme_menu = [&] { themes.renderMenu(); };
+        dockspace.recent_menu = [&] {
+            if (settings.recent().empty()) ImGui::TextDisabled("No projects yet");
+            std::string chosen;
+            for (const auto& path : settings.recent()) {
+                ImGui::PushID(path.c_str());
+                if (ImGui::MenuItem(fileName(path).c_str())) chosen = path;
+                melovio::ui::hint(path.c_str());
+                ImGui::PopID();
+            }
+            if (!chosen.empty()) ifSaved([&, chosen] { openProject(chosen); });
+        };
+    }
+
+    themes.start(safe_theme);
+    melovio::app::beginThemeFrame();
+    if (settings.text("layouts_of") == MELOVIO_STUDIO_VERSION) dockspace.setLayouts(settings.text("layouts"));
+    const auto started = static_cast<std::int64_t>(std::time(nullptr));
+
     newProject();
     if (melovio::format::availableV3VoiceIds() == std::vector<std::string>{"neutral"})
         studio.complain("Yune's voices are not installed, so a plain voice sings. The README says how to get them.");
     {
         std::error_code ec;
+        bool opened = false;
         for (int i = 1; i < argc; ++i)
-            if (argv[i] && std::filesystem::exists(argv[i], ec)) openAny(argv[i]);
+            if (argv[i] && std::filesystem::exists(argv[i], ec)) { openAny(argv[i]); opened = true; }
+        if (!opened && settings.flag("welcome", true)) shell.openWelcome();
     }
 
     std::uint64_t synced_revision = ~std::uint64_t{0};
     auto last_sync = std::chrono::steady_clock::now();
+    auto settings_saved = last_sync;
     double sent_bpm = 0.0;
     int sent_num = 0, sent_den = 0;
     std::string window_title;
@@ -443,6 +638,10 @@ int main(int argc, char* argv[]) {
             if (event.type == SDL_EVENT_QUIT ||
                 (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window))) {
                 run(Command::Quit);
+            } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F12 && (event.key.mod & SDL_KMOD_CTRL) && (event.key.mod & SDL_KMOD_SHIFT)) {
+                themes.reset();         // works whatever is open, for a theme that can't be read
+            } else if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+                melovio::app::setThemeScale(SDL_GetWindowDisplayScale(window), settings.number("scale", 1.0f));
             } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
                 openAny(event.drop.data);
             } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && !io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
@@ -457,11 +656,12 @@ int main(int argc, char* argv[]) {
 
         const auto now = std::chrono::steady_clock::now();
         const bool holding = ImGui::IsMouseDown(ImGuiMouseButton_Left);
-        if (unsaved() && !holding && now - last_save >= std::chrono::seconds(30)) {
-            if (masl_view.hasUnsavedScript()) masl_view.saveAllScripts();
+        if (settings.flag("autosave", true) && unsaved() && !holding && now - last_save >= std::chrono::seconds(30)) {
+            if (masl_view.hasUnsavedWork()) masl_view.saveAllScripts();
             if (!project_path.empty() && project.revision() != saved_revision) writeProject(project_path, true);
             last_save = now;
         }
+        if (now - settings_saved >= std::chrono::seconds(5)) { settings.save(); settings_saved = now; }
 
         const std::string shown_name = project_path.empty() ? "Untitled" : fileName(project_path);
         if (const std::string title = "Melovio Studio — " + shown_name + (unsaved() ? "*" : ""); title != window_title) {
@@ -483,10 +683,20 @@ int main(int argc, char* argv[]) {
             last_sync = now;
         }
 
+        if (settings.flag("discord", false)) {
+            static constexpr const char* kDoing[melovio::app::kTabs] = {"Arranging a song", "Writing a score", "Playing with notes", "Teaching Yune to sing",
+                                                                        "Designing sounds", "Mixing", "Mastering", "Animating"};
+            discord.show({kDoing[static_cast<int>(dockspace.tab())], settings.flag("discord_project", false) && !project_path.empty() ? std::filesystem::path(project_path).stem().string() : std::string(), started});
+        } else if (discord.status() != melovio::app::DiscordPresence::Status::Off) discord.stop();
+
         dockspace.beginFrame();
+        themes.poll();
+        melovio::app::beginThemeFrame();
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
+        melovio::app::drawThemeBackground(static_cast<float>(ImGui::GetTime()),
+            std::max(engine.telemetry().master_peak_l.load(std::memory_order_relaxed), engine.telemetry().master_peak_r.load(std::memory_order_relaxed)));
 
         run(dockspace.renderBars(shown_name, unsaved()));
         if (transport_bar.render()) audio_modal.open();
@@ -564,15 +774,27 @@ int main(int argc, char* argv[]) {
                         }
                     });
                 }
-                if (a.request_save_masl_as) dialogs.save(files::masl_all, [&](const std::string& p) { masl_view.saveScriptToFile(p); });
+                if (a.request_save_masl_as) dialogs.save(masl_view.scriptFilters(), [&](const std::string& p) { masl_view.saveScriptToFile(p); });
                 if (a.request_open_msvsm) dialogs.open(files::msvsm, [&](const std::string& p) { masl_view.openVisualGraphFromFile(p); });
                 if (a.request_save_msvsm_as) dialogs.save(files::msvsm, [&](const std::string& p) { masl_view.saveVisualGraphToFile(p); });
-                if (a.request_export_mp4) dialogs.save(files::mp4, [&](const std::string& p) { masl_view.startMp4Export(p); });
+                if (a.request_export_mp4) masl_view.openVideoExport();
                 break;
             }
         }
 
+        themes.render();
+        shell.render();
+
         const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+        if (about) { ImGui::OpenPopup("About Melovio Studio"); about = false; }
+        ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("About Melovio Studio", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Melovio Studio " MELOVIO_STUDIO_VERSION);
+            ImGui::TextDisabled("With Wauvio 2.23.0 and MASL 1.0");
+            ImGui::Spacing();
+            if (ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
         if (after_question && !ImGui::IsPopupOpen("Unsaved changes")) ImGui::OpenPopup("Unsaved changes");
         ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
         if (ImGui::BeginPopupModal("Unsaved changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -618,14 +840,25 @@ int main(int argc, char* argv[]) {
         int fb_w = 0, fb_h = 0;
         SDL_GetWindowSizeInPixels(window, &fb_w, &fb_h);
         glViewport(0, 0, fb_w, fb_h);
-        const ImVec4 bg = melovio::app::themeClearColor(melovio::app::currentStudioTheme());
+        const ImVec4 bg = melovio::app::themeColor(melovio::theme::Token::Background);
         glClearColor(bg.x, bg.y, bg.z, bg.w);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         SDL_GL_SwapWindow(window);
     }
 
+    discord.stop();
+    {
+        int w = 0, h = 0;
+        const bool maximized = (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0u;
+        if (SDL_GetWindowSize(window, &w, &h) && !maximized) { settings.set("window_width", static_cast<float>(w)); settings.set("window_height", static_cast<float>(h)); }
+        settings.set("window_maximized", maximized);
+        settings.set("layouts_of", std::string(MELOVIO_STUDIO_VERSION));
+        settings.set("layouts", dockspace.layouts());
+        settings.save();
+    }
     audio.close();
+    melovio::app::shutdownTheme();
     masl_view.shutdownGl();
     spectral_view.shutdownGl();
     ImGui_ImplOpenGL3_Shutdown();

@@ -1,16 +1,20 @@
 #pragma once
 
-#include "../engine/EngineBridge.hpp"
-#include "../engine/MaslVideoExporter.hpp"
-#include "../state/ProjectState.hpp"
+#include "../app/Studio.hpp"
 #include "CodeEditor.hpp"
 #include "DslDocs.hpp"
+#include "EditHistory.hpp"
 #include "NodeGraphView.hpp"
+#include "VideoExportPanel.hpp"
 
 #include <masl.h>
 
+#include <array>
 #include <cstdint>
+#include <functional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace melovio::ui {
@@ -36,8 +40,7 @@ struct MaslScriptTab {
 
 class MaslStudioView {
 public:
-    MaslStudioView(melovio::state::Project& project,
-                   melovio::engine::EngineBridge& engine);
+    explicit MaslStudioView(melovio::app::Studio& studio);
     ~MaslStudioView();
 
     MaslStudioView(const MaslStudioView&) = delete;
@@ -81,11 +84,21 @@ public:
     /// Compiles the entry script tab into the MASL VM and syncs GL assets.
     bool compileCurrentScript();
 
-    /// Starts pipelined MP4 video export via FFmpeg.
-    bool startMp4Export(const std::string& output_mp4_path);
-    bool isExportingMp4() const noexcept { return mp4_exporting_; }
+    /// Opens the dialog for making a video.
+    void openVideoExport();
+    bool isExportingVideo() const noexcept { return export_.busy(); }
 
-    bool hasUnsavedScript() const noexcept;
+    /// Scripts and the node graph.
+    bool hasUnsavedWork() const noexcept;
+    /// Saves everything, asking for names one after the other. `then` runs only once all is saved.
+    void saveAllThen(std::function<void()> then);
+    /// The endings that fit the tab in front.
+    melovio::app::FileFilters scriptFilters() const;
+
+    bool canUndo() const noexcept { return history_.canUndo(); }
+    bool canRedo() const noexcept { return history_.canRedo(); }
+    void undoRedo(bool redo);
+
     const std::string& statusMessage() const noexcept { return status_msg_; }
 
 private:
@@ -96,6 +109,11 @@ private:
     bool loadFileIntoTab(const std::string& path, bool make_entry, bool compile_after);
     void closeTab(int index);
     void parseErrorLine();
+    int errorLineFor(const MaslScriptTab& tab, bool is_entry) const;
+    void goToError();
+    void stageError(const char* title, const std::string& error, const std::function<void()>& go);
+    void newStarterTab();
+    void watchForUndo();
     void compileActiveMssl(const MaslScriptTab& tab);
     void compileGraphMsslPreview();
     void rebuildFramePickItems();
@@ -104,11 +122,23 @@ private:
     void applyGizmoDrag(ImVec2 cur_canvas, float canvas_w, float canvas_h, bool snap);
     void nudgeSelectedElement(float dx, float dy, float canvas_w, float canvas_h);
     void renderSelectedElementInspector(float canvas_w, float canvas_h);
-    void stepMp4Export();
-    void cancelMp4Export();
     void renderMaslTimeline(float eval_t, float max_dur, std::uint32_t sr, MaslStudioActions& actions);
     void compileSdf3DPreview();
     void render3DViewport(float eval_t);
+
+    struct SceneCamera {
+        std::array<float, 3> pos, forward, right, up;
+        float fov = 50.0f;
+    };
+    /// Controls for what is written in an .mssl, .msobj or .msscene file. True if something was changed.
+    bool renderSourceControls(MaslScriptTab& tab);
+    void sourceChanged(MaslScriptTab& tab);
+    /// Shows where a name is declared, in any open tab, or opens a file that the script names.
+    void goToDefinition(const std::string& what);
+    /// The values of the shader that a line of the script uses.
+    void renderLinkedShader(const std::string& line);
+    /// Marks what the scene places, with handles for the chosen one. True while the mouse is theirs.
+    bool renderSceneHandles(const SceneCamera& cam, ImVec2 image_min, ImVec2 image_max);
     CodeLanguage tabLanguage(const MaslScriptTab& tab) const;
     std::vector<std::string> collectOtherTabSymbols(int exclude_tab) const;
 
@@ -131,8 +161,15 @@ private:
         LineP1
     };
 
+    melovio::app::Studio& studio_;
     melovio::state::Project& project_;
     melovio::engine::EngineBridge& engine_;
+    VideoExportPanel export_;
+
+    EditHistory history_;
+    std::uint64_t typed_uid_ = 0u;      ///< the tab that was typed in last, and when
+    double typed_at_ = -10.0;
+    std::uint64_t closing_uid_ = 0u;    ///< a tab with changes that is to be closed
 
     masl_engine_t* masl_engine_ = nullptr;
     masl_engine_t* mssl_preview_engine_ = nullptr;
@@ -159,6 +196,15 @@ private:
     std::string sdf3d_glsl_;
     std::string sdf3d_last_sig_;
     int sdf3d_selected_tab_ = -1;
+    int sdf3d_tab_ = -1;                 ///< the file that the 3D view shows; -1 = the example
+    double sdf3d_compiled_at_ = 0.0;
+    int cam3d_scale_ = 2;                ///< which of the sizes that the 3D view is drawn in
+    std::uint64_t selected_block_uid_ = 0u;
+    int selected_block_ = -1;
+    int handle_axis_ = -1;
+    std::string wanted_definition_;
+    std::array<float, 3> curve_range_{0.0f, 1.0f, 1.0f};     ///< lowest and highest value, and length, of the curve that is shown
+    bool nodes_shown_ = false;           ///< the node graph is open, so its node is in the Inspector
 
     NodeGraphView node_graph_;
     bool graph_preview_dirty_ = true;
@@ -182,22 +228,25 @@ private:
     int selected_kf_track_ = 0;
     int selected_kf_stop_ = -1;
     int selected_bezier_idx_ = -1;
+    bool timeline_follow_ = true;
+    bool timeline_scrub_ = false;
+    float timeline_zoom_ = 1.0f;            ///< 1 = everything is seen
+    float timeline_scroll_ = 0.0f;          ///< seconds at the left edge
+    float timeline_row_scroll_ = 0.0f;
+    std::set<std::pair<int, int>> selected_stops_;  ///< keyframes as {track, stop}
+    std::set<std::pair<int, int>> drag_stops_;
+    float drag_anchor_time_ = 0.0f;
+    bool marquee_ = false;
+    ImVec2 marquee_start_{0.0f, 0.0f};
+    int context_shot_ = -1;
+    int drag_shot_body_ = -1;
+    bool drag_shot_moved_ = false;
     int drag_shot_trim_idx_ = -1;
-    float drag_shot_start_dur_ = 0.0f;
     float drag_start_mouse_x_ = 0.0f;
     int drag_kf_track_ = -1;
     int drag_kf_stop_ = -1;
     int drag_bezier_handle_ = 0; // 0 = none, 1 = P1, 2 = P2
     std::string timeline_drag_start_source_;
-
-    melovio::engine::MaslVideoPipe mp4_pipe_;
-    bool mp4_exporting_ = false;
-    bool mp4_include_audio_ = true;
-    std::uint32_t mp4_frame_idx_ = 0u;
-    std::uint32_t mp4_total_frames_ = 0u;
-    float mp4_fps_ = 60.0f;
-    std::string mp4_output_path_;
-    std::vector<std::uint8_t> mp4_rgba_buf_;
 
     std::vector<MaslScriptTab> tabs_;
     int active_tab_ = 0;
@@ -221,6 +270,8 @@ private:
     DslDocLang docs_lang_ = DslDocLang::Masl;
     std::string doc_search_;
     float manual_time_sec_ = 0.0f;
+    const char* bring_forward_ = "";     ///< a screen to show once the tab is arranged
+    int bring_forward_in_ = 0;
     std::string compile_error_;
     int error_line_ = 0;
     std::string error_file_;

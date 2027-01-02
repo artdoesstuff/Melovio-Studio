@@ -7,6 +7,8 @@
 #include <functional>
 #include <string>
 
+#include "RetunePanel.hpp"
+
 namespace melovio::ui {
 
 class VoiceCreatorView {
@@ -32,6 +34,7 @@ private:
     melovio::engine::VocalRenderWorker& vocal_worker_;
     std::function<void(const std::string&)> apply_;
     melovio::format::MvcVoice voice_;
+    RetunePanel retune_;
 
     char id_buf_[64] = {};
     char name_buf_[128] = {};

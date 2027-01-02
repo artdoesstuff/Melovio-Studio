@@ -4073,6 +4073,26 @@ void main() {
 
     EaseType parse_ease_name() {
         const Token& e = expect(TokKind::Ident, "Expected easing function name");
+        if (e.text == "bezier") {
+            // The curve of CSS's cubic-bezier(): x1 and x2 are in time, from 0 to 1; y may go beyond.
+            std::array<float, 4> c{};
+            expect(TokKind::LParen, "Expected '(' after bezier");
+            for (size_t i = 0; i < 4; ++i) {
+                if (i) expect(TokKind::Comma, "bezier() takes four numbers: bezier(x1, y1, x2, y2)");
+                const bool neg = match(TokKind::Minus);
+                c[i] = std::strtof(std::string(expect(TokKind::Number, "bezier() takes four numbers: bezier(x1, y1, x2, y2)").text).c_str(), nullptr);
+                if (neg) c[i] = -c[i];
+            }
+            expect(TokKind::RParen, "Expected ')' closing bezier()");
+            if (c[0] < 0.0f || c[0] > 1.0f || c[2] < 0.0f || c[2] > 1.0f) error("In bezier(x1, y1, x2, y2), x1 and x2 must be from 0 to 1");
+            auto& curves = prog_.ease_curves;
+            size_t at = static_cast<size_t>(std::find(curves.begin(), curves.end(), c) - curves.begin());
+            if (at == curves.size()) {
+                if (at == 128u) error("A script can have up to 128 different bezier() curves");
+                curves.push_back(c);
+            }
+            return static_cast<EaseType>(static_cast<size_t>(EaseType::FirstCurve) + at);
+        }
         if (e.text == "linear")      return EaseType::Linear;
         if (e.text == "sine_in")     return EaseType::SineIn;
         if (e.text == "sine_out")    return EaseType::SineOut;

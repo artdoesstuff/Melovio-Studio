@@ -48,6 +48,38 @@ static int opensStudio1Projects() {
     return 0;
 }
 
+static int opensStudio13Projects() {
+    static const unsigned char kFile[] = {
+#include "data/studio_v7_project.inc"
+    };
+    const auto path = (kDir / "old13.mvp").string();
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(kFile), sizeof(kFile));
+    Project p;
+    std::string err;
+    CHECK(loadProjectMvp(p, path, 48000u, &err));
+    CHECK(p.name == "Studio 1.3.1 Song" && near(p.bpm, 131.5) && p.time_sig_num == 5 && near(p.master_gain, 0.8) && p.score_text == "title \"x\"\n");
+    CHECK(p.masl.script_path == "clip.masl" && p.masl.open_scripts.size() == 2u && p.export_metadata.artist == "Somebody" && p.tracks.size() == 2u);
+    const auto& v = p.tracks[0].vocal;
+    CHECK(v.voice_id == "mio" && near(v.natural_amount, 0.4) && v.take == 3 && v.notes.size() == 1u && v.notes[0].lyric == "ら" && near(v.notes[0].duration_sec, 0.75));
+    CHECK(v.retune == RetuneData{});        // sings as it did
+    CHECK(p.tracks[1].midi.genre == "city pop" && p.tracks[1].midi.notes.size() == 1u && near(p.tracks[1].send_reverb, 0.25));
+    return 0;
+}
+
+static int keepsRetune() {
+    Project p;
+    for (int i = 0; i < 3; ++i) p.tracks.push_back(p.makeTrack(TrackType::VocalSynth, "V" + std::to_string(i)));
+    p.tracks[1].vocal.retune = {true, 4, 0.9f, 0.2f, true, false};
+    p.tracks[2].vocal.retune.style = 8;
+    const auto path = (kDir / "retune.mvp").string();
+    std::string err;
+    CHECK(saveProjectMvp(p, path, &err));
+    Project q;
+    CHECK(loadProjectMvp(q, path, 48000u, &err) && q.tracks.size() == 3u);
+    for (std::size_t i = 0u; i < 3u; ++i) CHECK(q.tracks[i].vocal.retune == p.tracks[i].vocal.retune);
+    return 0;
+}
+
 static int keepsEverySetting() {
     Project p;
     p.name = "Everything";
@@ -247,6 +279,8 @@ static int opensStudio12V6Projects() {
 int main() {
     fs::create_directories(kDir);
     RUN(opensStudio1Projects);
+    RUN(opensStudio13Projects);
+    RUN(keepsRetune);
     RUN(opensStudio12V6Projects);
     RUN(keepsEverySetting);
     RUN(keepsWhereAudioComesFrom);

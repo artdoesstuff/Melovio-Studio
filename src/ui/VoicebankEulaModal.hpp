@@ -1,6 +1,7 @@
 #pragma once
 
 #include <imgui.h>
+#include "../app/Skin.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -66,7 +67,7 @@ inline void renderVoicebankEulaModal(const char* popup_id, bool& open_requested,
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(720.0f, 520.0f), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal(popup_id, nullptr, ImGuiWindowFlags_None)) {
-        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.38f, 1.0f),
+        ImGui::TextColored(skin4(0.95f, 0.78f, 0.38f, 1.0f),
                            "Wauvio / Melovio Official Voicebank EULA (.wvb / .wvc / .mvc)");
         ImGui::TextDisabled("GPL-3.0 applies to engine code only. Official voicebanks are governed by VOICEBANK_EULA.md.");
         ImGui::Separator();

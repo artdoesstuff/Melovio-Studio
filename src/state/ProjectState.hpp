@@ -161,6 +161,20 @@ inline constexpr std::array<RealismInfo, kRealismParts> kRealismInfo = {{
 }};
 
 /// Complete Yune vocal synthesis parameters + score owned by a VocalSynth Track.
+/// Wauvio Retune (2.23.0): fits the singing to the melody when the track is rendered. The notes themselves stay as they are.
+struct RetuneData {
+    bool enabled = false;
+    int style = 0;                       ///< wauvio::retune::PerformanceStyle, see kRetuneStyles
+    float intensity = 0.75f;
+    float realism = 0.75f;               ///< Used while the track's own realism is off. 0 = none
+    bool fit_range = false;              ///< Sings the melody in the octave that suits the voice
+    bool lanes = true;                   ///< Shapes phrases with lanes, except where the track has drawn ones
+
+    bool operator==(const RetuneData&) const = default;
+};
+inline constexpr std::array<const char*, 9> kRetuneStyles = {
+    "Balanced", "Pop", "Ballad", "Rock", "Anisong", "Intimate", "Choir", "Electronic", "Speech-like"};
+
 struct VocalTrackData {
     static constexpr std::size_t kNumExprChannels = 15u; ///< kExprLaneNames
 
@@ -196,6 +210,8 @@ struct VocalTrackData {
     float ensemble_harmony_pan = 0.35f;
     std::vector<HarmonyData> more_harmonies;
     std::vector<std::pair<std::string, float>> style;   ///< Any other field of Wauvio's Style, by name (for example "vibrato_depth")
+
+    RetuneData retune;
 
     std::vector<VocalNoteData> notes;
     std::vector<std::pair<double, double>> phrase_pitch_curve; ///< Absolute seconds -> semitones

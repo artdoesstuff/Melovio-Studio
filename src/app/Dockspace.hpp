@@ -5,6 +5,7 @@
 #include <imgui.h>
 
 #include <array>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -13,7 +14,8 @@ namespace melovio::app {
 /// What the menus and the keyboard ask for.
 enum class Command {
     None, New, Open, Save, SaveAs, ImportAudio, ImportMidi, OpenScore, SongToScore,
-    ExportAudio, ExportMidi, ExportScore, ExportWauvio, AudioSettings, Undo, Redo, Quit
+    ExportAudio, ExportMidi, ExportScore, ExportWauvio, AudioSettings, Undo, Redo, Quit,
+    Palette, Welcome, Shortcuts, Preferences, About
 };
 
 /// Presets for the 4-zone Animate studio layout.
@@ -24,11 +26,18 @@ class Dockspace {
 public:
     explicit Dockspace(Studio& studio) : studio_(studio) {}
 
+    /// Draw the entries of View > Theme and of File > Open recent.
+    std::function<void()> theme_menu{}, recent_menu{};
+
     Tab tab() const noexcept { return tab_; }
     void go(Tab tab) noexcept { next_ = tab; }
 
     AnimateLayout animateLayout() const noexcept { return animate_layout_; }
     void setAnimateLayout(AnimateLayout layout);
+
+    /// The arrangement of the screens in every tab, as a text to keep until the next start.
+    std::string layouts();
+    void setLayouts(const std::string& text);
 
     /// Call before ImGui::NewFrame(): changes the tab. Every tab keeps the sizes that its screens were given.
     void beginFrame();
@@ -41,6 +50,7 @@ public:
 private:
     void renderTabs();
     void buildLayout(ImGuiID space, Tab tab);
+    void keepLayout();
 
     Studio& studio_;
     Tab tab_ = Tab::Arrange;

@@ -1,27 +1,100 @@
 #include "Theme.hpp"
 
-#include <imgui.h>
+#include "../ui/MaslGlState.hpp"
+#include "../ui/Widgets.hpp"
+#include "GlTexture2D.hpp"
 
+#include <masl.h>
+#include <stb_image.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 namespace melovio::app {
 
 namespace {
-ImFont* g_code_font = nullptr;
-} // namespace
+using melovio::theme::Color;
+using melovio::theme::Fit;
+using melovio::theme::Theme;
+using melovio::theme::Token;
 
-ImFont* codeFont() noexcept {
-    return g_code_font ? g_code_font : ImGui::GetFont();
+std::shared_ptr<const Theme> g_theme;
+ImFont* g_code_font = nullptr;
+float g_display = 1.0f;
+float g_user = 1.0f;
+bool g_reload = true;       // fonts and pictures are to be made anew
+
+GlTexture2D g_background, g_logo;
+masl_engine_t* g_shader = nullptr;
+masl_gl_renderer_t* g_shader_gl = nullptr;
+std::string g_shader_error;
+
+// skin() runs for every shape that is drawn. A screen uses few colors, so nearly all of them are found here.
+struct Known { ImU32 from = 0u, to = 0u; };
+std::array<Known, 1024> g_known{};
+
+ImVec4 vec(Color c) { return {c.r, c.g, c.b, c.a}; }
+
+const Theme& standardTheme() { return melovio::theme::builtIn().front(); }
+
+void loadTexture(GlTexture2D& texture, const Theme& t, const std::string& asset) {
+    texture.destroy();
+    const auto it = t.assets.find(asset);
+    if (asset.empty() || it == t.assets.end()) return;
+    int w = 0, h = 0, n = 0;
+    const auto size = static_cast<int>(it->second.size());
+    if (!stbi_info_from_memory(it->second.data(), size, &w, &h, &n) || w > 8192 || h > 8192) return;
+    if (stbi_uc* pixels = stbi_load_from_memory(it->second.data(), size, &w, &h, &n, 4)) {
+        texture.uploadRGBA(w, h, pixels);
+        stbi_image_free(pixels);
+    }
 }
 
-void loadStudioFonts(float dpi_scale) {
-    ImGuiIO& io = ImGui::GetIO();
-    const float scale = (dpi_scale > 0.5f) ? dpi_scale : 1.0f;
-    const float base_px = 16.0f * scale;
-    const float code_px = 14.5f * scale;
+void dropShader() {
+    if (g_shader_gl) masl_gl_destroy(g_shader_gl);
+    if (g_shader) masl_destroy(g_shader);
+    g_shader_gl = nullptr;
+    g_shader = nullptr;
+}
 
+void loadShader(const Theme& t) {
+    dropShader();
+    g_shader_error.clear();
+    const auto it = t.assets.find(t.shader);
+    if (t.shader.empty() || it == t.assets.end()) return;
+    g_shader = masl_create(1024u * 1024u);
+    if (!g_shader) return;
+    if (!masl_compile_mssl_preview(g_shader, reinterpret_cast<const char*>(it->second.data()), it->second.size())) {
+        const char* why = masl_get_error(g_shader);
+        g_shader_error = t.shader + ": " + (why ? why : "unknown error");
+        dropShader();
+        return;
+    }
+    // A background needs no more, and the screens above need the time.
+    g_shader_gl = masl_gl_create(960u, 540u);
+    melovio::ui::restoreGlStateAfterMasl();
+}
+
+/// A font inside the theme. ImGui reads it while it is in use, so the theme has to stay.
+ImFont* addThemeFont(const Theme& t, const melovio::theme::FontUse& use, float px, ImFontConfig cfg) {
+    const auto it = t.assets.find(use.asset);
+    if (use.asset.empty() || it == t.assets.end()) return nullptr;
+    cfg.FontDataOwnedByAtlas = false;
+    std::snprintf(cfg.Name, sizeof(cfg.Name), "%.30s", use.asset.c_str());
+    return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<std::uint8_t*>(it->second.data()), static_cast<int>(it->second.size()), px, &cfg);
+}
+
+void loadFonts(const Theme& t) {
     namespace fs = std::filesystem;
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->ClearFonts();
+    const float base_px = t.ui_font.size > 0.0f ? t.ui_font.size : 16.0f;
+    const float code_px = t.code_font.size > 0.0f ? t.code_font.size : 14.5f;
 
     // 1. Probe clean Latin UI sans-serif font
     const std::vector<const char*> latin_candidates = {
@@ -70,215 +143,239 @@ void loadStudioFonts(float dpi_scale) {
         "C:/Windows/Fonts/consola.ttf"
     };
 
-    ImFont* base_font = nullptr;
-    for (const char* p : latin_candidates) {
-        if (fs::exists(p)) {
-            ImFontConfig cfg;
-            cfg.OversampleH = 2;
-            cfg.OversampleV = 2;
-            cfg.PixelSnapH = true;
-            base_font = io.Fonts->AddFontFromFileTTF(p, base_px, &cfg);
-            if (base_font) break;
-        }
-    }
+    const auto firstOf = [](const std::vector<const char*>& files) -> const char* {
+        std::error_code ec;
+        for (const char* p : files) if (fs::exists(p, ec)) return p;
+        return nullptr;
+    };
+    static const char* const latin = firstOf(latin_candidates);
+    static const char* const japanese = firstOf(jp_candidates);
+    static const char* const mono = firstOf(mono_candidates);
 
-    if (!base_font) {
-        ImFontConfig cfg;
-        cfg.SizePixels = base_px;
-        base_font = io.Fonts->AddFontDefault(&cfg);
-    }
+    ImFontConfig plain;
+    plain.OversampleH = 2;
+    plain.OversampleV = 2;
+    plain.PixelSnapH = true;
+    // Letters that the first font lacks come from the next one.
+    const auto addFallbacks = [&](float px) {
+        ImFontConfig more;
+        more.MergeMode = true;
+        more.PixelSnapH = true;
+        addThemeFont(t, t.fallback_font, px, more);
+        if (latin) io.Fonts->AddFontFromFileTTF(latin, px, &more);
+        if (japanese) io.Fonts->AddFontFromFileTTF(japanese, px, &more);
+    };
 
-    const char* found_jp = nullptr;
-    for (const char* p : jp_candidates) {
-        if (fs::exists(p)) {
-            ImFontConfig cfg;
-            cfg.MergeMode = true;
-            cfg.OversampleH = 1;
-            cfg.OversampleV = 1;
-            cfg.PixelSnapH = true;
-            if (io.Fonts->AddFontFromFileTTF(p, base_px, &cfg, io.Fonts->GetGlyphRangesJapanese())) {
-                found_jp = p;
-                break;
-            }
-        }
-    }
+    ImFont* ui = addThemeFont(t, t.ui_font, base_px, plain);
+    if (!ui && latin) ui = io.Fonts->AddFontFromFileTTF(latin, base_px, &plain);
+    if (!ui) { plain.SizePixels = base_px; ui = io.Fonts->AddFontDefault(&plain); }
+    addFallbacks(base_px);
+    io.FontDefault = ui;
 
-    g_code_font = nullptr;
-    for (const char* p : mono_candidates) {
-        if (fs::exists(p)) {
-            ImFontConfig cfg;
-            cfg.OversampleH = 2;
-            cfg.OversampleV = 1;
-            cfg.PixelSnapH = true;
-            g_code_font = io.Fonts->AddFontFromFileTTF(p, code_px, &cfg);
-            if (g_code_font) break;
-        }
-    }
-    if (g_code_font && found_jp) {
-        ImFontConfig cfg;
-        cfg.MergeMode = true;
-        cfg.OversampleH = 1;
-        cfg.OversampleV = 1;
-        cfg.PixelSnapH = true;
-        io.Fonts->AddFontFromFileTTF(found_jp, code_px, &cfg, io.Fonts->GetGlyphRangesJapanese());
-    }
-    if (!g_code_font) g_code_font = base_font;
-
-    if (scale > 1.0f) {
-        io.FontGlobalScale = 1.0f / scale;
-    }
+    g_code_font = addThemeFont(t, t.code_font, code_px, plain);
+    if (!g_code_font && mono) g_code_font = io.Fonts->AddFontFromFileTTF(mono, code_px, &plain);
+    if (g_code_font) addFallbacks(code_px);
+    else g_code_font = ui;
+    ImGui::GetStyle().FontSizeBase = base_px;
 }
 
-namespace {
-StudioTheme g_theme = StudioTheme::Obsidian;
-float g_dpi_scale = 1.0f;
+void applyStyle() {
+    const Theme& t = currentTheme();
+    ImGuiStyle& s = ImGui::GetStyle();
+    const float font = s.FontSizeBase;
+    s = ImGuiStyle{};           // ScaleAllSizes() below works on fresh values
+    s.FontSizeBase = font;
+    ImGui::StyleColorsDark();
+
+    const auto& shape = t.shape;
+    s.WindowRounding = s.PopupRounding = shape.rounding;
+    s.ChildRounding = std::max(0.0f, shape.rounding - 1.0f);
+    s.FrameRounding = shape.field_rounding;
+    s.GrabRounding = shape.field_rounding;
+    s.TabRounding = shape.tab_rounding;
+    s.ScrollbarRounding = shape.rounding;
+    s.WindowBorderSize = s.ChildBorderSize = s.PopupBorderSize = shape.border;
+    s.FrameBorderSize = shape.field_border;
+    s.TabBarOverlineSize = 2.0f;
+    s.WindowPadding = ImVec2(10.0f, 8.0f);
+    s.FramePadding = ImVec2(shape.padding[0], shape.padding[1]);
+    s.ItemSpacing = ImVec2(shape.spacing[0], shape.spacing[1]);
+    s.IndentSpacing = 16.0f;
+    s.ScrollbarSize = shape.scrollbar;
+    s.GrabMinSize = 10.0f;
+    s.WindowMenuButtonPosition = ImGuiDir_None;
+
+    const auto color = [&](Token k, float alpha = 1.0f) { ImVec4 c = vec(t[k]); c.w *= alpha; return c; };
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text] = color(Token::Text);
+    c[ImGuiCol_TextDisabled] = color(Token::TextDim);
+    c[ImGuiCol_TextSelectedBg] = color(Token::Selection);
+    c[ImGuiCol_WindowBg] = color(Token::Window, t.window_opacity);
+    c[ImGuiCol_ChildBg] = color(Token::Panel, t.window_opacity * t.window_opacity * t.window_opacity);      // it lies on a window
+    c[ImGuiCol_PopupBg] = color(Token::Popup);
+    c[ImGuiCol_Border] = color(Token::Border);
+    c[ImGuiCol_BorderShadow] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    c[ImGuiCol_FrameBg] = color(Token::Field);
+    c[ImGuiCol_FrameBgHovered] = color(Token::FieldHover);
+    c[ImGuiCol_FrameBgActive] = color(Token::FieldActive);
+    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgCollapsed] = color(Token::Title);
+    c[ImGuiCol_TitleBgActive] = color(Token::TitleActive);
+    c[ImGuiCol_MenuBarBg] = color(Token::Menu);
+    c[ImGuiCol_ScrollbarBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    c[ImGuiCol_ScrollbarGrab] = color(Token::Scrollbar);
+    c[ImGuiCol_ScrollbarGrabHovered] = color(Token::ScrollbarHover);
+    c[ImGuiCol_Header] = color(Token::Header);
+    c[ImGuiCol_HeaderHovered] = color(Token::HeaderHover);
+    c[ImGuiCol_HeaderActive] = color(Token::HeaderActive);
+    c[ImGuiCol_Button] = color(Token::Button);
+    c[ImGuiCol_ButtonHovered] = color(Token::ButtonHover);
+    c[ImGuiCol_ButtonActive] = color(Token::ButtonActive);
+    c[ImGuiCol_Tab] = c[ImGuiCol_TabDimmed] = color(Token::Tab);
+    c[ImGuiCol_TabHovered] = color(Token::TabHover);
+    c[ImGuiCol_TabSelected] = c[ImGuiCol_TabDimmedSelected] = color(Token::TabActive);
+    c[ImGuiCol_TabSelectedOverline] = color(Token::Accent);
+    c[ImGuiCol_TabDimmedSelectedOverline] = color(Token::Accent, 0.35f);
+    c[ImGuiCol_CheckMark] = c[ImGuiCol_SliderGrab] = c[ImGuiCol_ScrollbarGrabActive] = color(Token::Accent);
+    c[ImGuiCol_SliderGrabActive] = color(Token::AccentBright);
+    c[ImGuiCol_Separator] = color(Token::Border);
+    c[ImGuiCol_SeparatorHovered] = color(Token::Accent, 0.65f);
+    c[ImGuiCol_SeparatorActive] = c[ImGuiCol_ResizeGripActive] = color(Token::Accent);
+    c[ImGuiCol_ResizeGrip] = color(Token::Accent, 0.18f);
+    c[ImGuiCol_ResizeGripHovered] = color(Token::Accent, 0.55f);
+    c[ImGuiCol_DockingPreview] = color(Token::Accent, 0.55f);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.5f);
+    c[ImGuiCol_DockingEmptyBg] = color(Token::Background);
+    c[ImGuiCol_NavCursor] = color(Token::Accent, 0.8f);
+    c[ImGuiCol_TableHeaderBg] = color(Token::Header);
+    c[ImGuiCol_TableBorderStrong] = c[ImGuiCol_TableBorderLight] = color(Token::Border);
+    c[ImGuiCol_PlotHistogram] = c[ImGuiCol_PlotLines] = color(Token::Accent);
+    c[ImGuiCol_TextLink] = color(Token::Blue);
+    c[ImGuiCol_InputTextCursor] = color(Token::Text);
+
+    if (!t.is_default) c[ImGuiCol_CheckboxSelectedBg] = vec(melovio::theme::mix(t[Token::Field], t[Token::Accent], 0.15f));
+
+    palette::kAccentPrimary = color(Token::Accent);
+    palette::kAccentAnimate = color(Token::Violet);
+    palette::kAccentKeyframe = color(Token::Amber);
+    palette::kAccentRose = color(Token::Rose);
+    palette::kAccentEmerald = color(Token::Good);
+    palette::kAccentBlue = color(Token::Blue);
+    melovio::ui::kGood = color(Token::Good);
+    melovio::ui::kWarn = color(Token::Warn);
+    melovio::ui::kBad = color(Token::Bad);
+    g_known.fill({});
+
+    s.FontScaleMain = g_user;
+    s.FontScaleDpi = g_display;
+    if (themeScale() != 1.0f) s.ScaleAllSizes(themeScale());
+}
+
+void drawImage(ImDrawList* dl, ImTextureID tex, ImVec2 size, ImVec2 p0, ImVec2 p1, Fit fit, float opacity) {
+    const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(opacity * 255.0f));
+    const ImVec2 room(p1.x - p0.x, p1.y - p0.y);
+    if (fit == Fit::Stretch) { dl->AddImage(tex, p0, p1, {0, 0}, {1, 1}, tint); return; }
+    if (fit == Fit::Tile) {
+        for (float y = p0.y; y < p1.y; y += size.y)
+            for (float x = p0.x; x < p1.x; x += size.x) dl->AddImage(tex, {x, y}, {x + size.x, y + size.y}, {0, 0}, {1, 1}, tint);
+        return;
+    }
+    const float w = room.x / size.x, h = room.y / size.y;
+    const float k = fit == Fit::Cover ? std::max(w, h) : fit == Fit::Contain ? std::min(w, h) : 1.0f;
+    const ImVec2 half(size.x * k * 0.5f, size.y * k * 0.5f), mid((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
+    dl->AddImage(tex, {mid.x - half.x, mid.y - half.y}, {mid.x + half.x, mid.y + half.y}, {0, 0}, {1, 1}, tint);
+}
 } // namespace
 
-StudioTheme currentStudioTheme() noexcept {
-    return g_theme;
+const Theme& currentTheme() noexcept { return g_theme ? *g_theme : standardTheme(); }
+ImVec4 themeColor(Token token) noexcept { return vec(currentTheme()[token]); }
+ImVec4 accentFill(ImVec4 a, float share) noexcept {
+    const Theme& t = currentTheme();
+    if (t.is_default) return {a.x * share, a.y * share, a.z * share, 1.0f};
+    return vec(melovio::theme::mix(t[Token::Window], {a.x, a.y, a.z, 1.0f}, share));
+}
+float themeScale() noexcept { return g_display * g_user; }
+ImFont* codeFont() noexcept { return g_code_font ? g_code_font : ImGui::GetFont(); }
+const char* themeShaderError() noexcept { return g_shader_error.c_str(); }
+
+void useTheme(std::shared_ptr<const Theme> theme) {
+    // Changing a color in the editor shouldn't load the fonts anew each time.
+    const Theme& old = currentTheme();
+    const bool same = g_theme && theme && old.assets == theme->assets && old.ui_font.asset == theme->ui_font.asset && old.ui_font.size == theme->ui_font.size &&
+                      old.code_font.asset == theme->code_font.asset && old.code_font.size == theme->code_font.size &&
+                      old.fallback_font.asset == theme->fallback_font.asset && old.background.asset == theme->background.asset &&
+                      old.logo.asset == theme->logo.asset && old.shader == theme->shader;
+    static std::shared_ptr<const Theme> in_use;      // its fonts are read until others are loaded
+    if (!same) { in_use = g_theme; g_reload = true; }
+    else if (!in_use) in_use = g_theme;
+    g_theme = std::move(theme);
+    applyStyle();
 }
 
-ImVec4 themeClearColor(StudioTheme theme) noexcept {
-    if (theme == StudioTheme::ClassicNavy) {
-        return ImVec4(0.065f, 0.072f, 0.092f, 1.00f);
-    }
-    return ImVec4(0.043f, 0.047f, 0.059f, 1.00f); // Obsidian #0B0C0F
+void setThemeScale(float display, float user) {
+    g_display = std::clamp(display, 0.5f, 4.0f);
+    g_user = std::clamp(user, 0.7f, 2.0f);
+    applyStyle();
 }
 
-void applyStudioTheme(StudioTheme theme, float dpi_scale) {
-    if (dpi_scale > 0.0f) {
-        g_dpi_scale = dpi_scale;
-    }
-    g_theme = theme;
+void beginThemeFrame() {
+    if (!g_reload) return;
+    g_reload = false;
+    const Theme& t = currentTheme();
+    loadFonts(t);
+    loadTexture(g_background, t, t.background.asset);
+    loadTexture(g_logo, t, t.logo.asset);
+    loadShader(t);
+}
 
-    // Reset style before applying & scaling so switching themes at runtime never double-scales.
-    ImGui::GetStyle() = ImGuiStyle{};
-    ImGui::StyleColorsDark();
-    ImGuiStyle& s = ImGui::GetStyle();
-    ImVec4* c = s.Colors;
-
-    if (theme == StudioTheme::ClassicNavy) {
-        s.WindowRounding = 7.0f;
-        s.ChildRounding = 6.0f;
-        s.FrameRounding = 5.0f;
-        s.PopupRounding = 7.0f;
-        s.ScrollbarRounding = 7.0f;
-        s.GrabRounding = 4.0f;
-        s.TabRounding = 6.0f;
-        s.WindowBorderSize = 1.0f;
-        s.ChildBorderSize = 1.0f;
-        s.FrameBorderSize = 1.0f;
-        s.PopupBorderSize = 1.0f;
-        s.WindowPadding = ImVec2(10.0f, 8.0f);
-        s.FramePadding = ImVec2(9.0f, 5.0f);
-        s.ItemSpacing = ImVec2(8.0f, 6.0f);
-        s.IndentSpacing = 16.0f;
-        s.ScrollbarSize = 11.0f;
-        s.GrabMinSize = 10.0f;
-
-        c[ImGuiCol_Text]                 = ImVec4(0.93f, 0.95f, 0.98f, 1.00f);
-        c[ImGuiCol_TextDisabled]         = ImVec4(0.50f, 0.55f, 0.64f, 1.00f);
-        c[ImGuiCol_WindowBg]             = ImVec4(0.075f, 0.082f, 0.105f, 1.00f);
-        c[ImGuiCol_ChildBg]              = ImVec4(0.098f, 0.108f, 0.138f, 1.00f);
-        c[ImGuiCol_PopupBg]              = ImVec4(0.110f, 0.122f, 0.160f, 0.98f);
-        c[ImGuiCol_Border]               = ImVec4(0.20f, 0.23f, 0.31f, 0.80f);
-        c[ImGuiCol_BorderShadow]         = ImVec4(0.00f, 0.00f, 0.00f, 0.25f);
-        c[ImGuiCol_FrameBg]              = ImVec4(0.135f, 0.150f, 0.195f, 1.00f);
-        c[ImGuiCol_FrameBgHovered]       = ImVec4(0.185f, 0.215f, 0.285f, 1.00f);
-        c[ImGuiCol_FrameBgActive]        = ImVec4(0.22f, 0.28f, 0.39f, 1.00f);
-        c[ImGuiCol_TitleBg]              = ImVec4(0.062f, 0.068f, 0.088f, 1.00f);
-        c[ImGuiCol_TitleBgActive]        = ImVec4(0.105f, 0.120f, 0.160f, 1.00f);
-        c[ImGuiCol_MenuBarBg]            = ImVec4(0.068f, 0.075f, 0.098f, 1.00f);
-        c[ImGuiCol_ScrollbarBg]          = ImVec4(0.065f, 0.072f, 0.092f, 0.85f);
-        c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.22f, 0.25f, 0.34f, 1.00f);
-        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.30f, 0.36f, 0.48f, 1.00f);
-        c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(0.32f, 0.72f, 0.78f, 1.00f);
-        c[ImGuiCol_Header]               = ImVec4(0.16f, 0.19f, 0.26f, 1.00f);
-        c[ImGuiCol_HeaderHovered]        = ImVec4(0.22f, 0.32f, 0.48f, 1.00f);
-        c[ImGuiCol_HeaderActive]         = ImVec4(0.26f, 0.44f, 0.66f, 1.00f);
-        c[ImGuiCol_Button]               = ImVec4(0.155f, 0.180f, 0.240f, 1.00f);
-        c[ImGuiCol_ButtonHovered]        = ImVec4(0.225f, 0.285f, 0.405f, 1.00f);
-        c[ImGuiCol_ButtonActive]         = ImVec4(0.26f, 0.46f, 0.70f, 1.00f);
-        c[ImGuiCol_Tab]                  = ImVec4(0.095f, 0.110f, 0.148f, 1.00f);
-        c[ImGuiCol_TabHovered]           = ImVec4(0.22f, 0.36f, 0.56f, 1.00f);
-        c[ImGuiCol_TabSelected]          = ImVec4(0.19f, 0.32f, 0.52f, 1.00f);
-        c[ImGuiCol_CheckMark]            = ImVec4(0.32f, 0.86f, 0.78f, 1.00f);
-        c[ImGuiCol_SliderGrab]           = ImVec4(0.32f, 0.80f, 0.84f, 1.00f);
-        c[ImGuiCol_SliderGrabActive]     = ImVec4(0.48f, 0.92f, 0.95f, 1.00f);
-        c[ImGuiCol_Separator]            = ImVec4(0.20f, 0.23f, 0.31f, 0.75f);
-        c[ImGuiCol_DockingPreview]       = ImVec4(0.30f, 0.72f, 0.86f, 0.72f);
-        c[ImGuiCol_DockingEmptyBg]       = ImVec4(0.055f, 0.062f, 0.082f, 1.00f);
-    } else {
-        // Obsidian Studio (1.3): neutral charcoal elevation for accurate color grading
-        s.WindowRounding = 6.0f;
-        s.ChildRounding = 5.0f;
-        s.FrameRounding = 4.0f;
-        s.PopupRounding = 6.0f;
-        s.ScrollbarRounding = 6.0f;
-        s.GrabRounding = 4.0f;
-        s.TabRounding = 5.0f;
-        s.WindowBorderSize = 1.0f;
-        s.ChildBorderSize = 1.0f;
-        s.FrameBorderSize = 0.0f;
-        s.PopupBorderSize = 1.0f;
-        s.TabBarOverlineSize = 2.0f;
-        s.WindowPadding = ImVec2(10.0f, 8.0f);
-        s.FramePadding = ImVec2(9.0f, 5.0f);
-        s.ItemSpacing = ImVec2(8.0f, 6.0f);
-        s.IndentSpacing = 16.0f;
-        s.ScrollbarSize = 11.0f;
-        s.GrabMinSize = 10.0f;
-
-        c[ImGuiCol_Text]                 = ImVec4(0.925f, 0.937f, 0.961f, 1.00f); // #ECEFF5
-        c[ImGuiCol_TextDisabled]         = ImVec4(0.541f, 0.573f, 0.651f, 1.00f); // #8A92A6
-        c[ImGuiCol_WindowBg]             = ImVec4(0.075f, 0.078f, 0.094f, 1.00f); // #131418
-        c[ImGuiCol_ChildBg]              = ImVec4(0.102f, 0.110f, 0.133f, 1.00f); // #1A1C22
-        c[ImGuiCol_PopupBg]              = ImVec4(0.110f, 0.118f, 0.149f, 0.98f); // #1C1E26
-        c[ImGuiCol_Border]               = ImVec4(0.165f, 0.180f, 0.224f, 0.85f); // #2A2E39
-        c[ImGuiCol_BorderShadow]         = ImVec4(0.00f, 0.00f, 0.00f, 0.30f);
-        c[ImGuiCol_FrameBg]              = ImVec4(0.137f, 0.149f, 0.184f, 1.00f); // #23262F
-        c[ImGuiCol_FrameBgHovered]       = ImVec4(0.176f, 0.192f, 0.239f, 1.00f); // #2D313D
-        c[ImGuiCol_FrameBgActive]        = ImVec4(0.212f, 0.235f, 0.294f, 1.00f); // #363C4B
-        c[ImGuiCol_TitleBg]              = ImVec4(0.055f, 0.059f, 0.075f, 1.00f); // #0E0F13
-        c[ImGuiCol_TitleBgActive]        = ImVec4(0.094f, 0.102f, 0.129f, 1.00f); // #181A21
-        c[ImGuiCol_MenuBarBg]            = ImVec4(0.059f, 0.063f, 0.078f, 1.00f); // #0F1014
-        c[ImGuiCol_ScrollbarBg]          = ImVec4(0.051f, 0.055f, 0.071f, 0.85f);
-        c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.200f, 0.220f, 0.275f, 1.00f);
-        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.267f, 0.294f, 0.369f, 1.00f);
-        c[ImGuiCol_ScrollbarGrabActive]  = palette::kAccentPrimary;
-        c[ImGuiCol_Header]               = ImVec4(0.137f, 0.153f, 0.200f, 1.00f); // #232733
-        c[ImGuiCol_HeaderHovered]        = ImVec4(0.176f, 0.200f, 0.267f, 1.00f); // #2D3344
-        c[ImGuiCol_HeaderActive]         = ImVec4(0.208f, 0.239f, 0.329f, 1.00f); // #353D54
-        c[ImGuiCol_Button]               = ImVec4(0.137f, 0.149f, 0.184f, 1.00f); // #23262F
-        c[ImGuiCol_ButtonHovered]        = ImVec4(0.180f, 0.200f, 0.251f, 1.00f); // #2E3340
-        c[ImGuiCol_ButtonActive]         = ImVec4(0.220f, 0.251f, 0.322f, 1.00f); // #384052
-        c[ImGuiCol_Tab]                  = ImVec4(0.078f, 0.086f, 0.106f, 1.00f); // #14161B
-        c[ImGuiCol_TabHovered]           = ImVec4(0.165f, 0.184f, 0.239f, 1.00f); // #2A2F3D
-        c[ImGuiCol_TabSelected]          = ImVec4(0.133f, 0.153f, 0.204f, 1.00f); // #222734
-        c[ImGuiCol_TabSelectedOverline]  = palette::kAccentPrimary;
-        c[ImGuiCol_TabDimmed]            = ImVec4(0.063f, 0.067f, 0.086f, 1.00f); // #101116
-        c[ImGuiCol_TabDimmedSelected]    = ImVec4(0.102f, 0.114f, 0.149f, 1.00f); // #1A1D26
-        c[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.22f, 0.85f, 0.78f, 0.35f);
-        c[ImGuiCol_CheckMark]            = palette::kAccentPrimary;
-        c[ImGuiCol_SliderGrab]           = palette::kAccentPrimary;
-        c[ImGuiCol_SliderGrabActive]     = ImVec4(0.361f, 0.918f, 0.878f, 1.00f); // #5CEAE0
-        c[ImGuiCol_Separator]            = ImVec4(0.165f, 0.180f, 0.224f, 0.80f); // #2A2E39
-        c[ImGuiCol_SeparatorHovered]     = ImVec4(0.22f, 0.85f, 0.78f, 0.65f);
-        c[ImGuiCol_SeparatorActive]      = palette::kAccentPrimary;
-        c[ImGuiCol_ResizeGrip]           = ImVec4(0.22f, 0.85f, 0.78f, 0.18f);
-        c[ImGuiCol_ResizeGripHovered]    = ImVec4(0.22f, 0.85f, 0.78f, 0.55f);
-        c[ImGuiCol_ResizeGripActive]     = palette::kAccentPrimary;
-        c[ImGuiCol_DockingPreview]       = ImVec4(0.22f, 0.85f, 0.78f, 0.55f);
-        c[ImGuiCol_DockingEmptyBg]       = ImVec4(0.043f, 0.047f, 0.059f, 1.00f); // #0B0C0F
-    }
-
-    if (g_dpi_scale > 1.0f) {
-        s.ScaleAllSizes(g_dpi_scale);
+void drawThemeBackground(float seconds, float sound) {
+    const Theme& t = currentTheme();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
+    const ImVec2 p0 = vp->Pos, p1(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+    if (g_background.valid())
+        drawImage(dl, static_cast<ImTextureID>(g_background.id()), ImVec2(static_cast<float>(g_background.width()), static_cast<float>(g_background.height())),
+                  p0, p1, t.background.fit, t.background.opacity);
+    if (g_shader && g_shader_gl) {
+        masl_set_audio_levels(g_shader, sound);
+        if (const void* packet = masl_eval_frame(g_shader, seconds)) masl_gl_render(g_shader_gl, packet);
+        melovio::ui::restoreGlStateAfterMasl();
+        const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(t.shader_opacity * 255.0f));
+        dl->AddImage(static_cast<ImTextureID>(masl_gl_get_output_texture(g_shader_gl)), p0, p1, {0, 1}, {1, 0}, tint);
     }
 }
 
-void applyDawDarkTheme(float dpi_scale) {
-    applyStudioTheme(StudioTheme::Obsidian, dpi_scale);
+ImTextureID themeLogo(ImVec2& size) noexcept {
+    size = ImVec2(static_cast<float>(g_logo.width()), static_cast<float>(g_logo.height()));
+    return g_logo.valid() ? static_cast<ImTextureID>(g_logo.id()) : ImTextureID{};
+}
+
+void shutdownTheme() {
+    dropShader();
+    g_background.destroy();
+    g_logo.destroy();
 }
 
 } // namespace melovio::app
+
+namespace melovio {
+
+ImU32 skin(ImU32 color) noexcept {
+    const auto& theme = app::currentTheme();
+    if (theme.is_default) return color;
+    app::Known& k = app::g_known[(color * 2654435761u) >> 22u];
+    if (k.from != color || k.to == 0u) {
+        const ImVec4 c = ImGui::ColorConvertU32ToFloat4(color);
+        const auto to = theme::recolor(theme, {c.x, c.y, c.z, c.w});
+        k = {color, ImGui::ColorConvertFloat4ToU32({to.r, to.g, to.b, to.a})};
+    }
+    return k.to;
+}
+
+ImVec4 skin4(float r, float g, float b, float a) noexcept {
+    const auto& theme = app::currentTheme();
+    if (theme.is_default) return {r, g, b, a};
+    const auto to = theme::recolor(theme, {r, g, b, a});
+    return {to.r, to.g, to.b, to.a};
+}
+
+} // namespace melovio

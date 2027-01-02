@@ -460,6 +460,135 @@ shot "bez" (1s) {
 }
 #endif
 
+static int declarationsAndColors() {
+    const std::string masl = "palette {\n  mint: #48E8D2\n}\nassets {\n  logo: \"a.png\"\n}\n// fn pulse_it(t)\nfn pulse_it(t) { return t }\n"
+                             "shot \"intro\" (4s) {\n  let k = pulse_it(time)\n  circle(1, 2, r: k, fill: mint)\n}\n";
+    CHECK(findDeclarationLine(CodeLanguage::Masl, masl, "mint") == 2);
+    CHECK(findDeclarationLine(CodeLanguage::Masl, masl, "logo") == 5);
+    CHECK(findDeclarationLine(CodeLanguage::Masl, masl, "pulse_it") == 8);
+    CHECK(findDeclarationLine(CodeLanguage::Masl, masl, "intro") == 9);
+    CHECK(findDeclarationLine(CodeLanguage::Masl, masl, "k") == 10);
+    CHECK(findDeclarationLine(CodeLanguage::Masl, masl, "circle") == 0);
+    CHECK(findDeclarationLine(CodeLanguage::MsObj3D, "object \"gem\" {\n  material a { color: #FFF }\n  sphere(r: 1, mat: a)\n}", "a") == 2);
+    float c[4];
+    CHECK(parseHexColor("#F80", c) && c[0] == 1.0f && std::fabs(c[1] - 136.0f / 255.0f) < 1e-5f && c[3] == 1.0f);
+    CHECK(parseHexColor("#11223380", c) && std::fabs(c[3] - 128.0f / 255.0f) < 1e-5f);
+    CHECK(!parseHexColor("#12345", c) && !parseHexColor("#GGG", c) && !parseHexColor("", c));
+    return 0;
+}
+
+// A curve of its own on a keyframe: the timeline and the engine agree on it.
+static int bezierEasing() {
+    std::string src = "canvas 1280x720 @ 60fps\nshot \"s\" (4s) {\n  let x = keyframes(0s: 0, 2s: 1000 ease bezier(0.8, 0, 0.9, 0.4), 3s: 0)\n"
+                      "  circle(x, 100, r: 10, fill: #FFF)\n}\n";
+    auto tracks = parseMaslKeyframeTracks(src);
+    CHECK(tracks.size() == 1u && tracks[0].stops.size() == 3u);
+    float c[4];
+    CHECK(parseMaslEaseCurve(tracks[0].stops[1].ease, c) && c[0] == 0.8f && c[3] == 0.4f);
+    CHECK(!parseMaslEaseCurve("quad_out", c) && !parseMaslEaseCurve("bezier(1, 2, 3)", c) && !parseMaslEaseCurve("bezier(1, 2, 3, x)", c));
+    CHECK(formatMaslEaseCurve(-1.0f, 1.25f, 0.5f, -0.5f) == "bezier(0, 1.25, 0.5, -0.5)");
+#ifdef MELOVIO_HAS_MASL
+    masl_engine_t* eng = masl_create(1024u * 1024u);
+    CHECK(masl_compile(eng, src.data(), src.size()));
+    for (const float t : {0.3f, 1.0f, 1.7f, 2.5f}) {
+        CHECK(masl_eval_frame(eng, t) != nullptr);
+        float box[4];
+        std::uint32_t line = 0u, type = 0u;
+        bool found = false;
+        for (std::uint32_t i = 0u; i < masl_get_draw_cmd_count(eng) && !found; ++i)
+            if (masl_get_draw_cmd_bounds(eng, i, box, &line, &type) && line == 4u) found = true;
+        CHECK(found);
+        CHECK(std::fabs((box[0] + box[2]) * 0.5f - evalMaslKeyframeTrack(tracks[0], t)) < 3.0f);
+    }
+    for (const char* wrong : {"bezier(2, 0, 1, 1)", "bezier(0, 0, 1)", "bezier"}) {
+        const std::string bad = "canvas 64x64 @ 60fps\nshot \"s\" (4s) {\n  let x = keyframes(0s: 0, 2s: 1 ease " + std::string(wrong) + ")\n}\n";
+        CHECK(!masl_compile(eng, bad.data(), bad.size()));
+    }
+    masl_destroy(eng);
+#endif
+    auto stops = tracks[0].stops;
+    stops[1].value = 5.0f;
+    CHECK(patchMaslKeyframeTrack(src, tracks[0], stops));
+    CHECK(src.find("2s: 5 ease bezier(0.8, 0, 0.9, 0.4), 3s: 0)") != std::string::npos);
+    return 0;
+}
+
+// Every node in a graph of its own, and every choice of it, makes code that the transpiler takes.
+static int visualGraphNodePacks() {
+    for (const NodeDef& def : allVisualNodeDefs()) {
+        const bool solid = def.category == NodeCategory::Shape3D;
+        if (def.category == NodeCategory::Output || def.outputs.empty()) continue;
+        std::vector<std::pair<std::string, std::string>> choices{{}};
+        for (const auto& p : def.default_params)
+            for (const char* c : visualParamChoices(def.type_id, p.name)) choices.emplace_back(p.name, c);
+        for (const auto& [param, choice] : choices) for (std::uint32_t pin = 0u; pin < def.outputs.size(); ++pin) {
+            VisualGraphDoc doc;
+            doc.name = "one";
+            doc.nodes.push_back(makeVisualNode(1u, def.type_id, 0.0f, 0.0f));
+            for (auto& p : doc.nodes[0].params) if (p.name == param) p.str = choice;
+            const auto type = def.outputs[pin].type;
+            const auto add = [&](const char* t) { doc.nodes.push_back(makeVisualNode(nextVisualNodeId(doc), t, 0.0f, 0.0f)); return doc.nodes.back().id; };
+            const auto link = [&](std::uint32_t f, std::uint32_t fp, std::uint32_t t, std::uint32_t tp) { doc.links.push_back({nextVisualLinkId(doc), f, fp, t, tp}); };
+            if (solid) {
+                const auto shape = type == PinType::Material ? add("shape3d") : 1u, out = add("output_object");
+                if (shape != 1u) link(1u, pin, shape, 3u);
+                link(shape, 0u, out, 0u);
+                for (std::uint32_t i = 0u; i < def.inputs.size(); ++i) if (def.inputs[i].type == PinType::Shape) link(add("shape3d"), 0u, 1u, i);
+            } else {
+                const auto out = add(def.category == NodeCategory::Picture || std::string(def.type_id) == "sample_post" ? "output_post" : "output_draw");
+                if (type == PinType::Color) link(1u, pin, out, 0u);
+                else if (type == PinType::Float) link(1u, pin, out, 1u);
+                else { const auto split = add("vec2_split"); link(1u, pin, split, 0u); link(split, 2u, out, 1u); }
+            }
+            const auto r = compileVisualGraphToMssl(doc);
+            if (!r.ok) std::printf("%s %s: %s\n", def.type_id, choice.c_str(), r.error.c_str());
+            CHECK(r.ok);
+#ifdef MELOVIO_HAS_MASL
+            masl_engine_t* eng = masl_create(1024u * 1024u);
+            const bool ok = solid ? masl_compile_sdf3d_to_glsl(eng, r.mssl.data(), r.mssl.size(), false, nullptr)
+                                  : masl_compile_mssl_preview(eng, r.mssl.data(), r.mssl.size());
+            if (!ok) std::printf("%s %s: %s\n%s\n", def.type_id, choice.c_str(), masl_get_error(eng), r.mssl.c_str());
+            // So that a shader compiler can look at it as well.
+            if (const char* dir = std::getenv("MELOVIO_GLSL_DIR"))
+                std::ofstream(fs::path(dir) / (std::string(def.type_id) + "_" + choice + "_" + std::to_string(pin) + ".frag")) << masl_get_transpiled_glsl(eng);
+            masl_destroy(eng);
+            CHECK(ok);
+#endif
+        }
+    }
+
+    // A range of an exported value is written down for the Inspector.
+    VisualGraphDoc draw = makeStarterDrawGraph();
+    for (auto& p : draw.nodes[2].params) if (p.name == "max") p.num[0] = 5.0f;
+    CHECK(compileVisualGraphToMssl(draw).mssl.find("param wave_speed: 2.2 // 0.0..5.0") != std::string::npos);
+
+    // Copies keep the wires between them and get names of their own.
+    const auto copied = copyVisualNodes(draw, {2u, 3u, 4u, 9u});
+    CHECK(copied.nodes.size() == 3u && copied.links.size() == 2u);
+    const auto made = pasteVisualNodes(draw, copied, 10.0f, 20.0f);
+    CHECK(made.size() == 3u && draw.nodes.size() == 12u && draw.links.size() == 10u);
+    CHECK(draw.nodes[10].params[0].str == "wave_speed2" && draw.nodes[9].x == draw.nodes[1].x + 10.0f);
+
+    // 3D graphs: pixels have no place there, and a shape that is doubled again and again comes to an end.
+    VisualGraphDoc gem = makeStarterObjectGraph();
+    CHECK(gem.graph_kind == "sdf3d" && gem.compiled_mssl.find("octahedron") != std::string::npos);
+    gem.nodes.push_back(makeVisualNode(50u, "noise", 0.0f, 0.0f));
+    gem.links.push_back({50u, 50u, 0u, 4u, 0u});
+    const auto wrong = compileVisualGraphToMssl(gem);
+    CHECK(!wrong.ok && wrong.error.find("pixels") != std::string::npos);
+    VisualGraphDoc many;
+    many.nodes.push_back(makeVisualNode(1u, "shape3d", 0.0f, 0.0f));
+    for (std::uint32_t i = 2u; i < 32u; ++i) {
+        many.nodes.push_back(makeVisualNode(i, "combine3d", 0.0f, 0.0f));
+        many.links.push_back({i * 2u, i - 1u, 0u, i, 0u});
+        many.links.push_back({i * 2u + 1u, i - 1u, 0u, i, 1u});
+    }
+    many.nodes.push_back(makeVisualNode(40u, "output_object", 0.0f, 0.0f));
+    many.links.push_back({99u, 31u, 0u, 40u, 0u});
+    CHECK(!compileVisualGraphToMssl(many).ok);
+    return 0;
+}
+
 static int visualGraphCaskAndCodegen() {
     // 1. Starter draw & post graphs compile to valid .mssl
     VisualGraphDoc draw = makeStarterDrawGraph();
@@ -704,7 +833,16 @@ shot "intro" (2.0s) {
     cfg.audio_path = (kDir / "fake.wav").string();
     cfg.metadata.title = "Phase 4 Test";
     cfg.metadata.artist = "Melovio";
-    const std::string cmd = MaslVideoPipe::buildFfmpegCommand(cfg);
+    cfg.audio_start_sec = 1.5;
+    cfg.duration_sec = 3.0;
+    cfg.metadata.comment = "a \"quoted\" & $(risky) %PATH% `name`";
+    const auto args = MaslVideoPipe::ffmpegArguments(cfg);
+    CHECK(std::count(args.begin(), args.end(), "comment=" + cfg.metadata.comment) == 1);     // one argument, untouched
+    std::string cmd;
+    for (const auto& a : args) cmd += a + " ";
+    CHECK(cmd.find("-itsoffset 1.5") != std::string::npos);
+    CHECK(cmd.find("-t 3.0") != std::string::npos && cmd.find("-shortest") == std::string::npos);
+    CHECK(melovio::platform::ChildProcess::windowsCommandLine({"a b", "c\"d", "e\\"}) == "\"a b\" \"c\\\"d\" \"e\\\\\"");
     CHECK(cmd.find("-f rawvideo -pix_fmt rgba") != std::string::npos);
     CHECK(cmd.find("pad=ceil(iw/2)*2:ceil(ih/2)*2") != std::string::npos);
     CHECK(cmd.find("-c:a aac") != std::string::npos);
@@ -759,6 +897,17 @@ scene "stage_01" {
 
     // 1. Standalone .msobj compilation & GLSL verification
     CHECK(masl_compile_sdf3d_to_glsl(eng, obj_src.data(), obj_src.size(), false, nullptr));
+    {
+        // What is imported is only where the scene places it. An argument may begin with a parenthesis.
+        const std::string thing = "object \"thing\" { sphere(r: (1.0 + sin(time)) * 0.5) }";
+        const std::string scene = "import \"thing.msobj\"\nscene \"s\" { place thing { pos: (3, 0, 0) } }";
+        const char* names[] = {"thing.msobj"};
+        const char* sources[] = {thing.c_str()};
+        CHECK(masl_compile_sdf3d_preview(eng, scene.data(), scene.size(), true, nullptr, names, sources, 1u));
+        const std::string glsl = masl_get_transpiled_glsl(eng);
+        const auto at = glsl.find("vec2 map_scene(");
+        CHECK(at != std::string::npos && glsl.find("d0 = sdf_obj", at) != std::string::npos && glsl.find("d1 = sdf_obj", at) == std::string::npos);
+    }
     const std::string obj_glsl = masl_get_transpiled_glsl(eng);
     CHECK(obj_glsl.find("map_scene") != std::string::npos);
     CHECK(obj_glsl.find("sdBox") != std::string::npos);
@@ -823,6 +972,9 @@ int main() {
     RUN(masl10Sdf3DAndScene3D);
 #endif
     RUN(visualGraphCaskAndCodegen);
+    RUN(visualGraphNodePacks);
+    RUN(declarationsAndColors);
+    RUN(bezierEasing);
     RUN(maslSourcePatcherAndPresets);
     RUN(maslTimelineKeyframesAndVideoExport);
     std::error_code ec;

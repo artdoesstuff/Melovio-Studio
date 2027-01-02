@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MelovioStudio VERSION 1.3.0 LANGUAGES C CXX)
+project(MelovioStudio VERSION 1.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -67,6 +67,11 @@ add_library(melovio_engine STATIC
     src/state/MaslSourcePatcher.cpp
     src/state/MaslTimelineModel.cpp
     src/engine/MaslVideoExporter.cpp
+    src/platform/ChildProcess.cpp
+    src/state/ThemeSpec.cpp
+    src/state/SourceParams.cpp
+    src/app/Settings.cpp
+    src/app/DiscordPresence.cpp
 )
 target_include_directories(melovio_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(melovio_engine PUBLIC wauvio::wauvio cask::cask Threads::Threads)
@@ -135,6 +140,9 @@ if(MELOVIO_BUILD_APP)
         src/ui/VocalEditorView.cpp
         src/ui/MidiEditorView.cpp
         src/ui/VoiceCreatorView.cpp
+        src/ui/RetunePanel.cpp
+        src/ui/ThemePanel.cpp
+        src/ui/ShellWindows.cpp
         src/ui/SpectralEditorView.cpp
         src/ui/MixerView.cpp
         src/ui/SoundViews.cpp
@@ -142,6 +150,9 @@ if(MELOVIO_BUILD_APP)
         src/ui/ComposeViews.cpp
         src/ui/MasterViews.cpp
         src/ui/MaslStudioView.cpp
+        src/ui/MaslTimelinePanel.cpp
+        src/ui/MaslScenePanel.cpp
+        src/ui/VideoExportPanel.cpp
         src/ui/NodeGraphView.cpp
         src/ui/ExportModal.cpp
         src/ui/SliderWidgets.cpp
@@ -149,6 +160,9 @@ if(MELOVIO_BUILD_APP)
         src/ui/DslDocs.cpp
     )
     target_include_directories(melovio_studio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    FetchContent_GetProperties(stb SOURCE_DIR melovio_stb_dir)     # fetched by MASL
+    target_include_directories(melovio_studio SYSTEM PRIVATE "${melovio_stb_dir}")
+    target_compile_definitions(melovio_studio PRIVATE MELOVIO_STUDIO_VERSION="${PROJECT_VERSION}")
     target_link_libraries(melovio_studio PRIVATE
         melovio_engine
         melovio
@@ -166,7 +180,7 @@ endif()
 # 5. Headless Unit Tests
 if(MELOVIO_BUILD_TESTS)
     enable_testing()
-    foreach(t phase1_engine_test phase2_timeline_test full_suite_test project_format_test mixing_test writing_test features_test)
+    foreach(t phase1_engine_test phase2_timeline_test full_suite_test project_format_test mixing_test writing_test features_test shell_test)
         add_executable(melovio_${t} tests/${t}.cpp)
         target_link_libraries(melovio_${t} PRIVATE melovio_engine)
         if(MSVC)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -122,7 +123,8 @@ enum class EaseType : uint8_t {
     QuintIn, QuintOut, QuintInOut,
     BackOut, BackInOut,
     ElasticOut,
-    BounceOut
+    BounceOut,
+    FirstCurve = 128    // 128 + i is `ease bezier(x1, y1, x2, y2)`, entry i of CompiledProgram::ease_curves
 };
 
 enum class TransitionMode : uint8_t {
@@ -215,6 +217,7 @@ struct CompiledProgram {
     std::vector<std::string>        imported_files;
     std::string                     font_path;
     std::vector<std::string>        font_paths; // [0]=default, [1..7]=named font slots
+    std::vector<std::array<float, 4>> ease_curves;  // x1, y1, x2, y2; at most 128
     std::vector<std::string>        custom_shaders; // GLSL fragment shaders for post { shader(...) } and shader_rect(...)
     AudioTrackDef                   audio;
 

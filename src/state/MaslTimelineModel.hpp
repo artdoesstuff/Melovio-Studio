@@ -47,10 +47,21 @@ struct MaslBezierCall {
     float y2 = 1.0f;
 };
 
+/// Where a message of the MASL compiler points to. `file` is empty for the script itself; `line` is 0 when it names none.
+struct MaslErrorPlace {
+    std::string file;
+    int line = 0;
+};
+MaslErrorPlace parseMaslErrorPlace(const std::string& message);
+
 /// Returns all 17 exact MASL 1.0 easing curve names.
 const std::vector<const char*>& maslEaseNames();
 
-/// Evaluates a named MASL easing curve for normalized u in [0, 1].
+/// The numbers of "bezier(x1, y1, x2, y2)". False if the easing is another one.
+bool parseMaslEaseCurve(std::string_view ease, float (&xy)[4]) noexcept;
+std::string formatMaslEaseCurve(float x1, float y1, float x2, float y2);
+
+/// Evaluates a MASL easing, by name or as "bezier(...)", for normalized u in [0, 1].
 float evalMaslEase(float u, std::string_view ease_name) noexcept;
 
 /// Evaluates a cubic Bezier curve matching MASL VM's `cubic_bezier(t, x1, y1, x2, y2)`.

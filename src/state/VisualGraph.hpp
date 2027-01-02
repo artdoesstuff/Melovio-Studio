@@ -6,6 +6,8 @@
 
 #include <array>
 #include <cstdint>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,7 +44,9 @@ namespace melovio::state {
 enum class PinType : std::uint8_t {
     Float = 0u,
     Vec2  = 1u,
-    Color = 2u
+    Color = 2u,
+    Shape = 3u,
+    Material = 4u
 };
 
 enum class NodeCategory : std::uint8_t {
@@ -50,7 +54,11 @@ enum class NodeCategory : std::uint8_t {
     Math    = 1u,
     Pattern = 2u,
     Color   = 3u,
-    Output  = 4u
+    Output  = 4u,
+    Music   = 5u,
+    Coords  = 6u,
+    Picture = 7u,
+    Shape3D = 8u
 };
 
 /// Parameter kinds stored inside GraphParam::kind.
@@ -85,10 +93,10 @@ struct GraphLink {
 struct VisualGraphDoc {
     std::uint32_t version = 1u;
     std::string name = "visual_shader";
-    std::string graph_kind = "shader_draw"; // "shader_draw" | "shader_post" | future: "audio_mod", "sdf3d"
+    std::string graph_kind = "shader_draw"; // "shader_draw" | "shader_post" | "sdf3d"
     std::vector<GraphNode> nodes;
     std::vector<GraphLink> links;
-    std::string compiled_mssl;
+    std::string compiled_mssl;              ///< .msobj text if graph_kind is "sdf3d"
 };
 
 struct PinDef {
@@ -113,6 +121,8 @@ struct VisualGraphCompileResult {
 
 const std::vector<NodeDef>& allVisualNodeDefs();
 const NodeDef* findVisualNodeDef(std::string_view type_id);
+/// What a text setting of a node may be, or nothing if it is free.
+std::span<const char* const> visualParamChoices(std::string_view type_id, std::string_view param) noexcept;
 const char* nodeCategoryName(NodeCategory cat) noexcept;
 const char* pinTypeName(PinType t) noexcept;
 
@@ -130,11 +140,21 @@ std::uint32_t nextVisualNodeId(const VisualGraphDoc& doc) noexcept;
 std::uint32_t nextVisualLinkId(const VisualGraphDoc& doc) noexcept;
 
 /// Compiles `doc` into MASL-style `.mssl` code and updates `doc.compiled_mssl` and `doc.graph_kind`.
+/// A graph with a 3D Output becomes `.msobj` code.
 VisualGraphCompileResult compileVisualGraphToMssl(VisualGraphDoc& doc);
+VisualGraphCompileResult compileVisualGraphToMsObj(VisualGraphDoc& doc);
+
+/// The chosen nodes and the wires between them, without outputs, for copying.
+VisualGraphDoc copyVisualNodes(const VisualGraphDoc& doc, const std::set<std::uint32_t>& ids);
+/// Adds copied nodes, moved by (dx, dy), and returns their new ids.
+std::set<std::uint32_t> pasteVisualNodes(VisualGraphDoc& doc, const VisualGraphDoc& copied, float dx, float dy);
+/// Whether a node can do something in a graph of this kind.
+bool visualNodeFits(const NodeDef& def, std::string_view graph_kind) noexcept;
 
 /// Starter graphs demonstrating draw & post shader pipelines.
 VisualGraphDoc makeStarterDrawGraph();
 VisualGraphDoc makeStarterPostGraph();
+VisualGraphDoc makeStarterObjectGraph();
 
 /// Cask v1 persistence for `.msvsm` files.
 bool saveVisualGraphCask(const std::string& path, VisualGraphDoc& doc, std::string& err);

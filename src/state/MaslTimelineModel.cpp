@@ -210,6 +210,31 @@ std::string formatCompact4(float v) {
 
 } // namespace
 
+MaslErrorPlace parseMaslErrorPlace(const std::string& message) {
+    MaslErrorPlace at;
+    const auto number = [&](std::size_t from) { return std::atoi(message.c_str() + from); };
+    const auto digit = [&](std::size_t i) { return i < message.size() && std::isdigit(static_cast<unsigned char>(message[i])); };
+    // "stage.masl:12: ..." - the last one is the file furthest in, where the mistake is.
+    for (const std::string_view ending : {".masl:", ".mssl:", ".msobj:", ".msscene:"}) {
+        for (std::size_t p = message.find(ending); p != std::string::npos; p = message.find(ending, p + 1u)) {
+            const std::size_t after = p + ending.size();
+            if (!digit(after)) continue;
+            std::size_t start = p;
+            while (start > 0u && message[start - 1u] != ' ' && message[start - 1u] != '/' && message[start - 1u] != '\\') --start;
+            at.file = message.substr(start, after - 1u - start);
+            at.line = number(after);
+        }
+    }
+    // "... error in hero.msobj: Line 7: ..."
+    if (const auto p = message.rfind("Line "); p != std::string::npos && digit(p + 5u)) {
+        at.line = number(p + 5u);
+        if (const auto in = message.rfind(" error in ", p); in != std::string::npos && p >= in + 12u) at.file = message.substr(in + 10u, p - in - 12u);
+    } else if (at.line == 0) {
+        if (const auto q = message.find("line "); q != std::string::npos) at.line = number(q + 5u);
+    }
+    return at;
+}
+
 const std::vector<const char*>& maslEaseNames() {
     static const std::vector<const char*> kEases = {
         "linear",
@@ -223,8 +248,37 @@ const std::vector<const char*>& maslEaseNames() {
     return kEases;
 }
 
+bool parseMaslEaseCurve(std::string_view ease, float (&xy)[4]) noexcept {
+    if (ease.substr(0u, 6u) != "bezier") return false;
+    const auto open = ease.find('('), close = ease.rfind(')');
+    if (open == std::string_view::npos || close == std::string_view::npos || close < open) return false;
+    std::string_view rest = ease.substr(open + 1u, close - open - 1u);
+    for (int i = 0; i < 4; ++i) {
+        const auto comma = rest.find(',');
+        if ((comma == std::string_view::npos) != (i == 3)) return false;
+        std::string_view part = rest.substr(0u, comma);
+        while (!part.empty() && isSpace(part.front())) part.remove_prefix(1u);
+        while (!part.empty() && isSpace(part.back())) part.remove_suffix(1u);
+        char buf[32];
+        if (part.empty() || part.size() >= sizeof(buf)) return false;
+        part.copy(buf, part.size());
+        buf[part.size()] = '\0';
+        char* end = nullptr;
+        xy[i] = std::strtof(buf, &end);
+        if (end != buf + part.size()) return false;
+        if (i < 3) rest.remove_prefix(comma + 1u);
+    }
+    return true;
+}
+
+std::string formatMaslEaseCurve(float x1, float y1, float x2, float y2) {
+    const auto x = [](float v) { return formatCompact4(std::clamp(v, 0.0f, 1.0f)); };
+    return "bezier(" + x(x1) + ", " + formatCompact4(y1) + ", " + x(x2) + ", " + formatCompact4(y2) + ")";
+}
+
 float evalMaslEase(float u, std::string_view e) noexcept {
     const float t = std::clamp(u, 0.0f, 1.0f);
+    if (float c[4]; parseMaslEaseCurve(e, c)) return evalCubicBezierCurve(t, c[0], c[1], c[2], c[3]);
     if (e == "sine_in")     return 1.0f - std::cos(t * kPi * 0.5f);
     if (e == "sine_out")    return std::sin(t * kPi * 0.5f);
     if (e == "sine_inout")  return 0.5f * (1.0f - std::cos(kPi * t));

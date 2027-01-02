@@ -1,5 +1,9 @@
 #include "TransportBar.hpp"
+#include "../app/Skin.hpp"
 #include "SliderWidgets.hpp"
+#include "Widgets.hpp"
+
+#include "../app/Theme.hpp"
 
 #include "../engine/Transport.hpp"
 
@@ -8,6 +12,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <string>
 
 namespace melovio::ui {
 
@@ -25,8 +31,8 @@ void drawStereoBarMeter(float norm_l, float norm_r, bool clip, float width, floa
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const ImVec2 p1(p0.x + width, p0.y + height);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p0, p1, IM_COL32(14, 16, 22, 255), 3.0f);
-    dl->AddRect(p0, p1, IM_COL32(54, 60, 76, 255), 3.0f);
+    dl->AddRectFilled(p0, p1, skin32(14, 16, 22, 255), 3.0f);
+    dl->AddRect(p0, p1, skin32(54, 60, 76, 255), 3.0f);
 
     const float pad = 2.0f;
     const float bar_h = (height - pad * 3.0f) * 0.5f;
@@ -35,9 +41,9 @@ void drawStereoBarMeter(float norm_l, float norm_r, bool clip, float width, floa
     auto drawBar = [&](float y, float norm) {
         const float fill_w = usable_w * std::clamp(norm, 0.0f, 1.0f);
         if (fill_w <= 0.5f) return;
-        const ImU32 col = (norm > 0.90f) ? IM_COL32(238, 72, 72, 255)
-                        : (norm > 0.72f) ? IM_COL32(238, 192, 58, 255)
-                                         : IM_COL32(58, 214, 164, 255);
+        const ImU32 col = (norm > 0.90f) ? skin32(238, 72, 72, 255)
+                        : (norm > 0.72f) ? skin32(238, 192, 58, 255)
+                                         : skin32(58, 214, 164, 255);
         dl->AddRectFilled(ImVec2(p0.x + pad, y), ImVec2(p0.x + pad + fill_w, y + bar_h), col, 1.5f);
     };
     drawBar(p0.y + pad, norm_l);
@@ -45,9 +51,60 @@ void drawStereoBarMeter(float norm_l, float norm_r, bool clip, float width, floa
 
     // Clip LED on right
     dl->AddRectFilled(ImVec2(p1.x - 6.0f, p0.y + pad), ImVec2(p1.x - pad, p1.y - pad),
-                      clip ? IM_COL32(255, 56, 56, 255) : IM_COL32(36, 40, 50, 255), 1.5f);
+                      clip ? skin32(255, 56, 56, 255) : skin32(36, 40, 50, 255), 1.5f);
 
     ImGui::InvisibleButton("##StereoMeterBtn", ImVec2(width, height));
+}
+enum class Icon { ToStart, Play, Pause, Stop, Loop, Follow, Metronome };
+
+/// Drawn with lines, so that it is sharp at every size and needs no font.
+bool iconButton(const char* id, Icon icon, const char* help, bool on = false, ImVec4 tint = melovio::app::palette::kAccentPrimary, float wide = 1.15f) {
+    const float h = ImGui::GetFrameHeight();
+    const ImVec2 size(h * wide, h), at = ImGui::GetCursorScreenPos();
+    if (on) {
+        ImVec4 back = tint;
+        back.w = 0.24f;
+        ImGui::PushStyleColor(ImGuiCol_Button, back);
+    }
+    const bool pressed = ImGui::Button(id, size);
+    if (on) ImGui::PopStyleColor();
+    hint(help);
+    const ImU32 col = on ? ImGui::ColorConvertFloat4ToU32(tint) : ImGui::GetColorU32(ImGuiCol_Text, 0.86f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 c(std::floor(at.x + size.x * 0.5f) + 0.5f, std::floor(at.y + size.y * 0.5f) + 0.5f);
+    const float r = h * 0.24f, line = std::max(1.0f, h * 0.065f);
+    const auto triangle = [&](float x, float dir, float s) { dl->AddTriangleFilled({x - s * dir, c.y - s * 1.1f}, {x - s * dir, c.y + s * 1.1f}, {x + s * dir, c.y}, col); };
+    switch (icon) {
+        case Icon::Play: triangle(c.x + r * 0.12f, 1.0f, r); break;
+        case Icon::Pause:
+            dl->AddRectFilled({c.x - r * 0.9f, c.y - r}, {c.x - r * 0.25f, c.y + r}, col, 1.0f);
+            dl->AddRectFilled({c.x + r * 0.25f, c.y - r}, {c.x + r * 0.9f, c.y + r}, col, 1.0f);
+            break;
+        case Icon::Stop: dl->AddRectFilled({c.x - r * 0.9f, c.y - r * 0.9f}, {c.x + r * 0.9f, c.y + r * 0.9f}, col, 1.5f); break;
+        case Icon::ToStart:
+            dl->AddRectFilled({c.x - r, c.y - r}, {c.x - r * 0.55f, c.y + r}, col, 1.0f);
+            triangle(c.x + r * 0.3f, -1.0f, r * 0.8f);
+            break;
+        case Icon::Loop: {
+            dl->PathArcTo(c, r, 0.25f * IM_PI, 1.78f * IM_PI, 20);
+            dl->PathStroke(col, line);
+            const ImVec2 tip(c.x + r * std::cos(1.78f * IM_PI), c.y + r * std::sin(1.78f * IM_PI));
+            dl->AddTriangleFilled({tip.x - r * 0.55f, tip.y + r * 0.18f}, {tip.x + r * 0.36f, tip.y + r * 0.34f}, {tip.x + r * 0.22f, tip.y - r * 0.62f}, col);
+            break;
+        }
+        case Icon::Follow:
+            dl->AddLine({c.x, c.y - r * 1.1f}, {c.x, c.y + r * 1.1f}, col, line);
+            dl->AddTriangleFilled({c.x + r * 0.45f, c.y - r * 0.5f}, {c.x + r * 0.45f, c.y + r * 0.5f}, {c.x + r * 1.15f, c.y}, col);
+            dl->AddTriangleFilled({c.x - r * 0.45f, c.y - r * 0.5f}, {c.x - r * 0.45f, c.y + r * 0.5f}, {c.x - r * 1.15f, c.y}, col);
+            break;
+        case Icon::Metronome: {
+            const ImVec2 body[4] = {{c.x - r * 0.4f, c.y - r * 1.1f}, {c.x + r * 0.4f, c.y - r * 1.1f}, {c.x + r * 0.9f, c.y + r}, {c.x - r * 0.9f, c.y + r}};
+            dl->AddPolyline(body, 4, col, ImDrawFlags_Closed, line);
+            dl->AddLine({c.x, c.y + r * 0.45f}, {c.x + r * 0.95f, c.y - r * 0.85f}, col, line);
+            break;
+        }
+    }
+    return pressed;
 }
 } // namespace
 
@@ -55,6 +112,11 @@ TransportBar::TransportBar(melovio::app::Studio& studio)
     : studio_(studio), project_(studio.project), engine_(studio.engine) {
     engine_.setMetronomeEnabled(metronome_enabled_);
     engine_.setMetronomeGain(metronome_gain_);
+}
+
+void TransportBar::toggleMetronome() {
+    metronome_enabled_ = !metronome_enabled_;
+    engine_.setMetronomeEnabled(metronome_enabled_);
 }
 
 bool TransportBar::render() {
@@ -76,49 +138,30 @@ bool TransportBar::render() {
     const std::uint64_t loop_end = tel.loop_end_samples.load(std::memory_order_relaxed);
     loop_enabled_ = tel.loop_enabled.load(std::memory_order_relaxed);
 
-    // ---- Transport Pill Buttons ----
-    if (ImGui::Button("|<")) engine_.returnToZero();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Return to Zero");
-
-    ImGui::SameLine();
-    if (playing) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.62f, 0.40f, 1.0f));
-    else         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.34f, 0.28f, 1.0f));
-    if (ImGui::Button(playing ? "Pause" : " Play ")) {
+    const auto& style = ImGui::GetStyle();
+    const float em = ImGui::GetFontSize();
+    if (iconButton("##zero", Icon::ToStart, "Back to the start (Home)")) engine_.returnToZero();
+    ImGui::SameLine(0.0f, 4.0f);
+    if (iconButton("##play", playing ? Icon::Pause : Icon::Play, playing ? "Pause (Space)" : "Play (Space)", playing, kGood, 1.6f)) {
         if (playing) engine_.pause();
         else engine_.play();
     }
-    ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Play / Pause (Space)");
+    ImGui::SameLine(0.0f, 4.0f);
+    if (iconButton("##stop", Icon::Stop, "Stop and go back")) engine_.stop();
 
-    ImGui::SameLine();
-    if (ImGui::Button("Stop")) engine_.stop();
-
-    ImGui::SameLine();
-    {
-        const bool pushed_loop = loop_enabled_;
-        if (pushed_loop) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.50f, 0.78f, 1.0f));
-        if (ImGui::Button("Loop")) {
-            loop_enabled_ = !loop_enabled_;
-            engine_.setLoopEnabled(loop_enabled_);
-        }
-        if (pushed_loop) ImGui::PopStyleColor();
+    ImGui::SameLine(0.0f, 12.0f);
+    const auto lend_pos = melovio::engine::Transport::computePosition(loop_end, sr, cur_bpm, sig_num, sig_den);
+    const std::string loop_help = "Play the whole song again and again, " + std::to_string(std::max(1, lend_pos.bar - 1)) + " bars (L)";
+    if (iconButton("##loop", Icon::Loop, loop_help.c_str(), loop_enabled_, melovio::app::palette::kAccentBlue)) engine_.setLoopEnabled(loop_enabled_ = !loop_enabled_);
+    ImGui::SameLine(0.0f, 4.0f);
+    if (iconButton("##follow", Icon::Follow, "Keep the playing position in view (F)", project_.follow_playhead)) project_.follow_playhead = !project_.follow_playhead;
+    ImGui::SameLine(0.0f, 4.0f);
+    if (iconButton("##click", Icon::Metronome, "Metronome (C)\nRight-click for its loudness", metronome_enabled_, melovio::app::palette::kAccentKeyframe)) toggleMetronome();
+    if (ImGui::BeginPopupContextItem("##ClickMenu")) {
+        ImGui::SetNextItemWidth(em * 10.0f);
+        if (sliderFloat("Metronome", &metronome_gain_, 0.0f, 1.2f, "%.2f")) engine_.setMetronomeGain(metronome_gain_);
+        ImGui::EndPopup();
     }
-    if (ImGui::IsItemHovered()) {
-        const auto lend_pos = melovio::engine::Transport::computePosition(loop_end, sr, cur_bpm, sig_num, sig_den);
-        const std::string ltc = melovio::engine::Transport::formatTimecode(lend_pos.seconds);
-        ImGui::SetTooltip("Loop full arrangement (0:00.000 -> %s, %d bars)", ltc.c_str(), std::max(1, lend_pos.bar - 1));
-    }
-
-    ImGui::SameLine();
-    {
-        const bool pushed_follow = project_.follow_playhead;
-        if (pushed_follow) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.54f, 0.58f, 1.0f));
-        if (ImGui::Button("Follow")) {
-            project_.follow_playhead = !project_.follow_playhead;
-        }
-        if (pushed_follow) ImGui::PopStyleColor();
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Auto-scroll timeline & piano rolls to follow playhead");
 
     // ---- Recessed Studio LCD Timecode Readout ----
     const auto pos = melovio::engine::Transport::computePosition(playhead, sr, cur_bpm, sig_num, sig_den);
@@ -126,14 +169,22 @@ bool TransportBar::render() {
     const std::string tc = melovio::engine::Transport::formatTimecode(pos.seconds);
 
     ImGui::SameLine(0.0f, 14.0f);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.045f, 0.052f, 0.068f, 1.0f));
-    ImGui::BeginChild("##LCD", ImVec2(195.0f, 26.0f), true, ImGuiWindowFlags_NoScrollbar);
-    ImGui::SetCursorPosY((ImGui::GetWindowHeight() - ImGui::GetFontSize()) * 0.5f);
-    ImGui::TextColored(ImVec4(0.36f, 0.92f, 0.84f, 1.0f), " %s", bbt.c_str());
-    ImGui::SameLine(0.0f, 10.0f);
-    ImGui::TextColored(ImVec4(0.76f, 0.82f, 0.92f, 1.0f), "%s", tc.c_str());
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
+    {
+        // The readout: as wide as its longest text, so that nothing moves while it counts.
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImGui::PushFont(melovio::app::codeFont(), style.FontSizeBase * 1.08f);
+        const float line = ImGui::GetFontSize();
+        const float w1 = ImGui::CalcTextSize("000.0.000").x, w2 = ImGui::CalcTextSize("00:00.000").x;
+        const ImVec2 size(w1 + w2 + em * 2.2f, ImGui::GetFrameHeight());
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), skin32(11, 13, 17, 255), style.FrameRounding);
+        const float y = at.y + (size.y - line) * 0.5f;
+        dl->AddText(ImVec2(at.x + em * 0.7f, y), ImGui::ColorConvertFloat4ToU32(melovio::app::palette::kAccentPrimary), bbt.c_str());
+        dl->AddText(ImVec2(at.x + em * 1.5f + w1, y), ImGui::GetColorU32(ImGuiCol_Text), tc.c_str());
+        ImGui::PopFont();
+        ImGui::Dummy(size);
+        hint("Bar, beat and ticks; then minutes and seconds");
+    }
 
     // ---- BPM & Time Signature ----
     ImGui::SameLine(0.0f, 14.0f);
@@ -159,31 +210,29 @@ bool TransportBar::render() {
         project_.markDirty();
     }
 
-    // ---- Metronome & Test Sine ----
-    ImGui::SameLine(0.0f, 14.0f);
-    if (ImGui::Checkbox("Click", &metronome_enabled_)) engine_.setMetronomeEnabled(metronome_enabled_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(58.0f);
-    if (melovio::ui::sliderFloat("##ClickVol", &metronome_gain_, 0.0f, 1.2f, "%.2f")) engine_.setMetronomeGain(metronome_gain_);
-
-    ImGui::SameLine(0.0f, 10.0f);
-    if (ImGui::Checkbox("Test tone", &test_tone_enabled_)) engine_.setTestToneEnabled(test_tone_enabled_);
-
-    // ---- Stereo dB Meter + CPU + Audio Settings ----
-    ImGui::SameLine(0.0f, 14.0f);
+    // ---- At the right edge: the device and the loudness ----
     const float pk_l = linearToMeterNorm(tel.master_peak_l.load(std::memory_order_relaxed));
     const float pk_r = linearToMeterNorm(tel.master_peak_r.load(std::memory_order_relaxed));
     const bool clip = tel.master_clip_l.load(std::memory_order_relaxed) ||
                       tel.master_clip_r.load(std::memory_order_relaxed);
-    drawStereoBarMeter(pk_l, pk_r, clip, 96.0f, 22.0f);
+    char device[48];
+    std::snprintf(device, sizeof(device), "%.1f kHz   %.0f%%", static_cast<double>(sr) / 1000.0, static_cast<double>(tel.cpu_load_pct.load(std::memory_order_relaxed)));
+    const float meter = em * 9.0f, device_w = ImGui::CalcTextSize("192.0 kHz   100%").x + style.FramePadding.x * 2.0f;
+    ImGui::SameLine(0.0f, 14.0f);
+    const float room = ImGui::GetContentRegionAvail().x;
+    const bool both = room >= meter + device_w + 10.0f;
+    if (const float used = both ? meter + device_w + 10.0f : meter; room > used) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + room - used);
+    if (both) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        if (ImGui::Button((std::string(device) + "###device").c_str(), ImVec2(device_w, 0.0f))) open_audio_settings = true;
+        ImGui::PopStyleColor(2);
+        hint("Audio devices. The percentage is how busy the sound engine is.");
+        ImGui::SameLine(0.0f, 10.0f);
+    }
+    drawStereoBarMeter(pk_l, pk_r, clip, meter, ImGui::GetFrameHeight());
     if (clip && ImGui::IsItemClicked()) engine_.resetClipFlags();
-
-    ImGui::SameLine(0.0f, 10.0f);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%.1f%% | %u Hz", tel.cpu_load_pct.load(std::memory_order_relaxed), sr);
-
-    ImGui::SameLine(0.0f, 10.0f);
-    if (ImGui::Button("Audio...")) open_audio_settings = true;
+    hint(clip ? "Too loud: it was clipped. Click to clear the mark." : "Loudness of the song, left above right");
 
     ImGui::End();
     return open_audio_settings;

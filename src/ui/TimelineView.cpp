@@ -1,10 +1,15 @@
 #include "TimelineView.hpp"
+#include "../app/Skin.hpp"
 #include "SliderWidgets.hpp"
+#include "Widgets.hpp"
+
+#include "../app/Theme.hpp"
 
 #include "../engine/AudioImporter.hpp"
 #include "../state/ProjectCommands.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cmath>
@@ -15,8 +20,8 @@ namespace melovio::ui {
 
 namespace {
 constexpr const char* kSnapLabels[5] = {"1/1 (Bar)", "1/4 (Beat)", "1/8", "1/16", "Off"};
-constexpr float kHeaderWidth = 264.0f;
-constexpr float kRulerHeight = 28.0f;
+float headerWidth() { return 264.0f * melovio::app::themeScale(); }
+float rulerHeight() { return 28.0f * melovio::app::themeScale(); }
 
 ImU32 toImU32(const std::array<float, 4>& c, float alpha_override = -1.0f) {
     return ImGui::ColorConvertFloat4ToU32(
@@ -106,7 +111,7 @@ void TimelineView::deleteSelectedClip() {
 
 TimelineActions TimelineView::render() {
     TimelineActions actions{};
-    if (!ImGui::Begin("Timeline / Arrangement")) {
+    if (!ImGui::Begin("Timeline###Timeline / Arrangement")) {
         ImGui::End();
         return actions;
     }
@@ -154,16 +159,20 @@ TimelineActions TimelineView::render() {
     ImGui::SameLine(0.0f, 10.0f);
     const bool has_clip = (project_.selected_clip_id != 0u);
     ImGui::BeginDisabled(!has_clip);
-    if (ImGui::Button("Split (S)")) splitSelectedClipAtPlayhead();
+    if (ImGui::Button("Split")) splitSelectedClipAtPlayhead();
+    hint("Cuts the selected clip at the playing position (S)");
     ImGui::SameLine();
-    if (ImGui::Button("Dup (Ctrl+D)")) duplicateSelectedClip();
+    if (ImGui::Button("Duplicate")) duplicateSelectedClip();
+    hint("Ctrl+D");
     ImGui::SameLine();
-    if (ImGui::Button("Del")) deleteSelectedClip();
+    if (ImGui::Button("Delete")) deleteSelectedClip();
+    hint("Deletes the selected clip (Delete)");
     ImGui::EndDisabled();
 
     ImGui::SameLine(0.0f, 12.0f);
     ImGui::SetNextItemWidth(72.0f);
-    melovio::ui::sliderFloat("Track H", &track_height_, 48.0f, 140.0f, "%.0fpx");
+    melovio::ui::sliderFloat("##TrackHeight", &track_height_, 52.0f, 140.0f, "%.0f");
+    hint("Height of the tracks");
 
     if (!status_msg_.empty()) {
         ImGui::SameLine(0.0f, 12.0f);
@@ -174,19 +183,19 @@ TimelineActions TimelineView::render() {
 
     // ---- Main Split Region: Track Headers (left) + Arrangement Canvas (right) ----
     const ImVec2 avail = ImGui::GetContentRegionAvail();
-    const float canvas_w = std::max(120.0f, avail.x - kHeaderWidth - 6.0f);
+    const float canvas_w = std::max(120.0f, avail.x - headerWidth() - 6.0f);
     const float total_h = std::max(160.0f, avail.y);
-    const float lanes_view_h = std::max(60.0f, total_h - kRulerHeight - 10.0f);
+    const float lanes_view_h = std::max(60.0f, total_h - rulerHeight() - 10.0f);
     const float total_tracks_h = static_cast<float>(project_.tracks.size()) * track_height_;
     const float max_scroll_y = std::max(0.0f, total_tracks_h - lanes_view_h);
     scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll_y);
 
     // Left Track Header Column (fixed ruler spacer + scrollable track list synchronized with canvas)
-    ImGui::BeginChild("##TrackHeadersOuter", ImVec2(kHeaderWidth, total_h), true,
+    ImGui::BeginChild("##TrackHeadersOuter", ImVec2(headerWidth(), total_h), true,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
-    ImGui::TextDisabled("Tracks (%zu)  [Wheel: Scroll]", project_.tracks.size());
-    ImGui::SetCursorPosY(kRulerHeight);
+    ImGui::TextDisabled("%zu %s", project_.tracks.size(), project_.tracks.size() == 1u ? "track" : "tracks");
+    ImGui::SetCursorPosY(rulerHeight());
 
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 0.0f));
     ImGui::BeginChild("##TrackHeadersList", ImVec2(0.0f, 0.0f), false,
@@ -203,87 +212,79 @@ TimelineActions TimelineView::render() {
 
         const bool is_sel = (project_.selected_track_id == tr.id);
         ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                              is_sel ? ImVec4(0.17f, 0.21f, 0.28f, 1.0f)
-                                     : ImVec4(0.12f, 0.13f, 0.17f, 1.0f));
+                              is_sel ? skin4(0.17f, 0.21f, 0.28f, 1.0f)
+                                     : skin4(0.12f, 0.13f, 0.17f, 1.0f));
         ImGui::BeginChild("##TrRow", ImVec2(-2.0f, track_height_ - 2.0f), true,
                           ImGuiWindowFlags_NoScrollbar);
 
-        if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            project_.selected_track_id = tr.id;
-        }
+        const bool is_audio = tr.type == melovio::state::TrackType::Audio;
+        const auto openTrack = [&] {
+            if (tr.type == melovio::state::TrackType::VocalSynth) actions.open_vocal_track_id = tr.id;
+            else if (!is_audio) actions.open_midi_track_id = tr.id;
+        };
+        const bool row_hovered = ImGui::IsWindowHovered();
+        if (row_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) project_.selected_track_id = tr.id;
+        if (row_hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openTrack();
 
-        if (ImGui::ColorButton("##Color", ImVec4(tr.color[0], tr.color[1], tr.color[2], 1.0f),
-                               ImGuiColorEditFlags_NoTooltip, ImVec2(14.0f, 14.0f))) {
+        const ImVec2 row0 = ImGui::GetWindowPos();
+        const float row_w = ImGui::GetWindowWidth();
+        ImGui::GetWindowDrawList()->AddRectFilled(row0, ImVec2(row0.x + 4.0f, row0.y + ImGui::GetWindowHeight()), toImU32(tr.color, 1.0f), 2.0f);
+
+        const char* kind = is_audio ? "Audio" : tr.type == melovio::state::TrackType::VocalSynth ? "Voice" : "MIDI";
+        const float kind_w = ImGui::CalcTextSize(kind).x;
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        const float name_end = row0.x + row_w - kind_w - 18.0f;
+        ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), at, ImVec2(name_end, at.y + ImGui::GetFontSize()), name_end, tr.name.c_str(), nullptr, nullptr);
+        ImGui::SetCursorPosX(row_w - kind_w - 10.0f);
+        ImGui::TextDisabled("%s", kind);
+
+        // Mute, solo and record as squares of one size.
+        const auto toggle = [&](const char* letter, const char* help, bool& on, ImVec4 tint) {
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, tint);
+            const float side = ImGui::GetTextLineHeight() + 3.0f;
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+            const bool pressed = ImGui::Button(letter, ImVec2(side * 1.2f, side));
+            ImGui::PopStyleVar();
+            if (on) ImGui::PopStyleColor();
+            hint(help);
+            if (pressed) { on = !on; project_.markDirty(); }
+            ImGui::SameLine();
+        };
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+        toggle("M", "Mute", tr.mute, skin4(0.74f, 0.28f, 0.24f, 1.0f));
+        toggle("S", "Solo: hear only this and other solo tracks", tr.solo, skin4(0.80f, 0.64f, 0.18f, 1.0f));
+        toggle("R", "Ready to record", tr.record_arm, skin4(0.82f, 0.18f, 0.22f, 1.0f));
+        if (!is_audio) {
+            if (ImGui::SmallButton("Open")) openTrack();
+            hint("Edit the notes. A double-click on the track does the same.");
+            ImGui::SameLine();
+        }
+        const bool menu = ImGui::SmallButton("...") || (row_hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right));
+        hint("Name, color and more");
+        if (menu) {
+            project_.selected_track_id = tr.id;
             editing_track_id_ = tr.id;
-            std::strncpy(rename_buf_, tr.name.c_str(), sizeof(rename_buf_) - 1u);
-            rename_buf_[sizeof(rename_buf_) - 1u] = '\0';
+            std::snprintf(rename_buf_, sizeof(rename_buf_), "%s", tr.name.c_str());
             for (int k = 0; k < 4; ++k) color_buf_[k] = tr.color[static_cast<std::size_t>(k)];
             ImGui::OpenPopup("##EditTrackPopup");
         }
-        ImGui::SameLine();
-        const char* badge = (tr.type == melovio::state::TrackType::Audio) ? "AUD"
-                          : (tr.type == melovio::state::TrackType::VocalSynth) ? "VOC" : "MID";
-        ImGui::TextDisabled("[%s]", badge);
-        ImGui::SameLine();
-        ImGui::TextUnformatted(tr.name.c_str());
-
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 6.0f));
         if (ImGui::BeginPopup("##EditTrackPopup")) {
-            ImGui::InputText("Name", rename_buf_, sizeof(rename_buf_));
-            ImGui::ColorEdit3("Color", color_buf_);
-            if (ImGui::Button("Apply")) {
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
+            const bool enter = ImGui::InputText("Name", rename_buf_, sizeof(rename_buf_), ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
+            ImGui::ColorEdit3("Color", color_buf_, ImGuiColorEditFlags_NoInputs);
+            if (primaryButton("Apply") || enter) {
                 std::array<float, 4> col = {color_buf_[0], color_buf_[1], color_buf_[2], 1.0f};
                 undo_stack_.pushAndExecute(std::make_unique<melovio::state::RenameRecolorTrackCommand>(
                     project_, tr.id, std::string(rename_buf_), col));
                 ImGui::CloseCurrentPopup();
             }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Delete the track")) track_to_delete = tr.id;
             ImGui::EndPopup();
         }
-
-        // M / S / R / Edit / Roll / Delete buttons
-        {
-            const bool pushed_m = tr.mute;
-            if (pushed_m) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.74f, 0.28f, 0.24f, 1.0f));
-            if (ImGui::SmallButton("M")) { tr.mute = !tr.mute; project_.markDirty(); }
-            if (pushed_m) ImGui::PopStyleColor();
-        }
-
-        ImGui::SameLine();
-        {
-            const bool pushed_s = tr.solo;
-            if (pushed_s) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.64f, 0.18f, 1.0f));
-            if (ImGui::SmallButton("S")) { tr.solo = !tr.solo; project_.markDirty(); }
-            if (pushed_s) ImGui::PopStyleColor();
-        }
-
-        ImGui::SameLine();
-        {
-            const bool pushed_r = tr.record_arm;
-            if (pushed_r) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.18f, 0.22f, 1.0f));
-            if (ImGui::SmallButton("R")) { tr.record_arm = !tr.record_arm; project_.markDirty(); }
-            if (pushed_r) ImGui::PopStyleColor();
-        }
-
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Edit")) {
-            editing_track_id_ = tr.id;
-            std::strncpy(rename_buf_, tr.name.c_str(), sizeof(rename_buf_) - 1u);
-            rename_buf_[sizeof(rename_buf_) - 1u] = '\0';
-            for (int k = 0; k < 4; ++k) color_buf_[k] = tr.color[static_cast<std::size_t>(k)];
-            ImGui::OpenPopup("##EditTrackPopup");
-        }
-
-        if (tr.type == melovio::state::TrackType::VocalSynth) {
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Roll")) actions.open_vocal_track_id = tr.id;
-        } else if (tr.type == melovio::state::TrackType::Midi) {
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Roll")) actions.open_midi_track_id = tr.id;
-        }
-
-        ImGui::SameLine();
-        if (ImGui::SmallButton("X")) {
-            track_to_delete = tr.id;
-        }
+        ImGui::PopStyleVar();
 
         ImGui::EndChild();
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
@@ -381,8 +382,8 @@ TimelineActions TimelineView::render() {
     dl->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
 
     // Background & Ruler bar
-    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), IM_COL32(20, 22, 27, 255));
-    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + kRulerHeight), IM_COL32(28, 31, 39, 255));
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), skin32(20, 22, 27, 255));
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + rulerHeight()), skin32(28, 31, 39, 255));
 
     // Beat & Bar Grid Lines
     const double beat_sec = secondsPerBeat(bpm, sig_den);
@@ -394,14 +395,14 @@ TimelineActions TimelineView::render() {
         const double sec = static_cast<double>(b) * beat_sec;
         const float x = secToX(sec);
         const bool is_bar = (b % std::max(1, sig_num) == 0);
-        const ImU32 line_col = is_bar ? IM_COL32(78, 86, 108, 255) : IM_COL32(42, 46, 58, 255);
-        dl->AddLine(ImVec2(x, origin.y + (is_bar ? 0.0f : kRulerHeight * 0.5f)),
+        const ImU32 line_col = is_bar ? skin32(78, 86, 108, 255) : skin32(42, 46, 58, 255);
+        dl->AddLine(ImVec2(x, origin.y + (is_bar ? 0.0f : rulerHeight() * 0.5f)),
                     ImVec2(x, origin.y + size.y), line_col, is_bar ? 1.3f : 1.0f);
         if (is_bar) {
             char bar_lbl[32];
             std::snprintf(bar_lbl, sizeof(bar_lbl), "%lld",
                           static_cast<long long>(b / std::max(1, sig_num) + 1));
-            dl->AddText(ImVec2(x + 4.0f, origin.y + 6.0f), IM_COL32(205, 214, 232, 255), bar_lbl);
+            dl->AddText(ImVec2(x + 4.0f, origin.y + 6.0f), skin32(205, 214, 232, 255), bar_lbl);
         }
     }
     // Loop region indicator bar on the top of the ruler when Loop is enabled
@@ -411,15 +412,15 @@ TimelineActions TimelineView::render() {
         const float lx0 = std::max(origin.x, secToX(l0_sec));
         const float lx1 = std::min(origin.x + size.x, secToX(l1_sec));
         if (lx1 > lx0) {
-            dl->AddRectFilled(ImVec2(lx0, origin.y), ImVec2(lx1, origin.y + 4.0f), IM_COL32(72, 188, 245, 220));
-            dl->AddRectFilled(ImVec2(lx0, origin.y + 4.0f), ImVec2(lx1, origin.y + kRulerHeight), IM_COL32(72, 188, 245, 28));
+            dl->AddRectFilled(ImVec2(lx0, origin.y), ImVec2(lx1, origin.y + 4.0f), skin32(72, 188, 245, 220));
+            dl->AddRectFilled(ImVec2(lx0, origin.y + 4.0f), ImVec2(lx1, origin.y + rulerHeight()), skin32(72, 188, 245, 28));
         }
     }
-    dl->AddLine(ImVec2(origin.x, origin.y + kRulerHeight),
-                ImVec2(origin.x + size.x, origin.y + kRulerHeight), IM_COL32(78, 86, 106, 255), 1.0f);
+    dl->AddLine(ImVec2(origin.x, origin.y + rulerHeight()),
+                ImVec2(origin.x + size.x, origin.y + rulerHeight()), skin32(78, 86, 106, 255), 1.0f);
 
     // Click / Drag Ruler to Scrub Playhead
-    const bool in_ruler = hovered && (mouse.y >= origin.y && mouse.y <= origin.y + kRulerHeight);
+    const bool in_ruler = hovered && (mouse.y >= origin.y && mouse.y <= origin.y + rulerHeight());
     if (in_ruler && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
                      ImGui::IsMouseDragging(ImGuiMouseButton_Left))) {
         const double target_sec = snapTime(xToSec(mouse.x), bpm, sig_num, sig_den);
@@ -427,24 +428,28 @@ TimelineActions TimelineView::render() {
     }
 
     // Track Lanes & Clips (clipped strictly below the top bar/beat ruler!)
-    dl->PushClipRect(ImVec2(origin.x, origin.y + kRulerHeight),
+    dl->PushClipRect(ImVec2(origin.x, origin.y + rulerHeight()),
                      ImVec2(origin.x + size.x, origin.y + size.y), true);
+
+    if (std::all_of(project_.tracks.begin(), project_.tracks.end(), [](const auto& t) { return t.clips.empty(); }))
+        emptyState(ImVec2(origin.x, origin.y + rulerHeight()), ImVec2(origin.x + size.x, origin.y + size.y), "Nothing here yet",
+                   "Drop audio or MIDI files here, drag a sound from the browser, or double-click a voice or MIDI track to write notes.");
 
     bool clicked_any_clip = false;
     bool hovered_clip_resize = false;
     bool hovered_clip_body = false;
     for (std::size_t ti = 0u; ti < project_.tracks.size(); ++ti) {
         auto& tr = project_.tracks[ti];
-        const float lane_y0 = origin.y + kRulerHeight + static_cast<float>(ti) * track_height_ - scroll_y_;
+        const float lane_y0 = origin.y + rulerHeight() + static_cast<float>(ti) * track_height_ - scroll_y_;
         const float lane_y1 = lane_y0 + track_height_;
-        if (lane_y1 < origin.y + kRulerHeight || lane_y0 > origin.y + size.y) continue;
+        if (lane_y1 < origin.y + rulerHeight() || lane_y0 > origin.y + size.y) continue;
 
         if (ti % 2u == 1u) {
             dl->AddRectFilled(ImVec2(origin.x, lane_y0), ImVec2(origin.x + size.x, lane_y1),
-                              IM_COL32(25, 28, 35, 180));
+                              skin32(25, 28, 35, 180));
         }
         dl->AddLine(ImVec2(origin.x, lane_y1), ImVec2(origin.x + size.x, lane_y1),
-                    IM_COL32(42, 46, 58, 255), 1.0f);
+                    skin32(42, 46, 58, 255), 1.0f);
 
         for (auto& clip : tr.clips) {
             const float x0 = secToX(clip.start_sec);
@@ -473,7 +478,7 @@ TimelineActions TimelineView::render() {
 
                     const int px_start = static_cast<int>(std::floor(p0.x));
                     const int px_end = static_cast<int>(std::ceil(p1.x));
-                    const ImU32 wave_col = IM_COL32(226, 240, 252, 220);
+                    const ImU32 wave_col = skin32(226, 240, 252, 220);
 
                     for (int px = px_start; px < px_end; ++px) {
                         const double rel_sec = xToSec(static_cast<float>(px)) - clip.start_sec;
@@ -493,32 +498,32 @@ TimelineActions TimelineView::render() {
                     }
                 } else {
                     dl->AddText(ImVec2(p0.x + 6.0f, y0 + 22.0f),
-                                IM_COL32(200, 210, 225, 180), "Analyzing waveform...");
+                                skin32(200, 210, 225, 180), "Analyzing waveform...");
                 }
             }
 
             if (clip.fade_in_sec > 0.0) {
                 const float fx = std::min(x1, secToX(clip.start_sec + clip.fade_in_sec));
                 dl->AddTriangleFilled(ImVec2(x0, y0 + 18.0f), ImVec2(fx, y0 + 18.0f),
-                                      ImVec2(x0, y1), IM_COL32(10, 12, 16, 130));
-                dl->AddLine(ImVec2(x0, y1), ImVec2(fx, y0 + 18.0f), IM_COL32(255, 255, 255, 210), 1.5f);
+                                      ImVec2(x0, y1), skin32(10, 12, 16, 130));
+                dl->AddLine(ImVec2(x0, y1), ImVec2(fx, y0 + 18.0f), skin32(255, 255, 255, 210), 1.5f);
             }
             if (clip.fade_out_sec > 0.0) {
                 const float fx = std::max(x0, secToX(clip.start_sec + clip.duration_sec - clip.fade_out_sec));
                 dl->AddTriangleFilled(ImVec2(fx, y0 + 18.0f), ImVec2(x1, y0 + 18.0f),
-                                      ImVec2(x1, y1), IM_COL32(10, 12, 16, 130));
-                dl->AddLine(ImVec2(fx, y0 + 18.0f), ImVec2(x1, y1), IM_COL32(255, 255, 255, 210), 1.5f);
+                                      ImVec2(x1, y1), skin32(10, 12, 16, 130));
+                dl->AddLine(ImVec2(fx, y0 + 18.0f), ImVec2(x1, y1), skin32(255, 255, 255, 210), 1.5f);
             }
 
             const float fin_x = std::clamp(secToX(clip.start_sec + clip.fade_in_sec), x0, x1);
             const float fout_x = std::clamp(secToX(clip.start_sec + clip.duration_sec - clip.fade_out_sec), x0, x1);
-            dl->AddCircleFilled(ImVec2(fin_x, y0 + 20.0f), 4.0f, IM_COL32(250, 250, 255, 210));
-            dl->AddCircleFilled(ImVec2(fout_x, y0 + 20.0f), 4.0f, IM_COL32(250, 250, 255, 210));
+            dl->AddCircleFilled(ImVec2(fin_x, y0 + 20.0f), 4.0f, skin32(250, 250, 255, 210));
+            dl->AddCircleFilled(ImVec2(fout_x, y0 + 20.0f), 4.0f, skin32(250, 250, 255, 210));
 
             dl->AddRect(p0, p1,
-                        clip.selected ? IM_COL32(255, 255, 255, 235) : toImU32(tr.color, 0.9f),
+                        clip.selected ? skin32(255, 255, 255, 235) : toImU32(tr.color, 0.9f),
                         4.0f, 0, clip.selected ? 2.0f : 1.0f);
-            dl->AddText(ImVec2(p0.x + 6.0f, y0 + 2.0f), IM_COL32(245, 248, 255, 255), clip.name.c_str());
+            dl->AddText(ImVec2(p0.x + 6.0f, y0 + 2.0f), skin32(245, 248, 255, 255), clip.name.c_str());
 
             if (hovered && !in_ruler && mouse.x >= x0 && mouse.x <= x1 && mouse.y >= y0 && mouse.y <= y1) {
                 const bool near_edge = (mouse.x <= x0 + 8.0f) || (mouse.x >= x1 - 8.0f) ||
@@ -653,11 +658,11 @@ TimelineActions TimelineView::render() {
     const float ph_x = secToX(playhead_sec);
     if (ph_x >= origin.x && ph_x <= origin.x + size.x) {
         dl->AddLine(ImVec2(ph_x, origin.y), ImVec2(ph_x, origin.y + size.y),
-                    IM_COL32(72, 232, 210, 240), 2.0f);
+                    skin32(72, 232, 210, 240), 2.0f);
         dl->AddTriangleFilled(ImVec2(ph_x - 6.0f, origin.y),
                               ImVec2(ph_x + 6.0f, origin.y),
                               ImVec2(ph_x, origin.y + 10.0f),
-                              IM_COL32(72, 232, 210, 255));
+                              skin32(72, 232, 210, 255));
     }
 
     dl->PopClipRect();

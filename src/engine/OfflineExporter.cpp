@@ -234,15 +234,20 @@ bool writeWavMetadata(const std::string& wav_path,
 
     writeLe32(out.data() + 4u, static_cast<std::uint32_t>(out.size() - 8u));
 
-    std::ofstream ofs(wav_path, std::ios::binary | std::ios::trunc);
+    // A full disk must not cost the audio that is already there.
+    const std::string next = wav_path + ".tags";
+    std::ofstream ofs(next, std::ios::binary | std::ios::trunc);
     if (!ofs) {
         if (err_out) *err_out = "Cannot write WAV metadata: " + wav_path;
         return false;
     }
     ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
     ofs.close();
-    if (!ofs) {
+    std::error_code ec;
+    if (ofs) std::filesystem::rename(next, wav_path, ec);
+    if (!ofs || ec) {
         if (err_out) *err_out = "Failed flushing WAV metadata: " + wav_path;
+        std::filesystem::remove(next, ec);
         return false;
     }
     return true;

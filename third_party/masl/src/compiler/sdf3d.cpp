@@ -91,7 +91,7 @@ std::string vec3_lit(const float v[3]) {
 enum class Tok {
     End, Ident, Number, String, Color,
     LBrace, RBrace, LParen, RParen, Comma, Colon, Semicolon,
-    Plus, Minus, Star, Slash, Percent
+    Plus, Minus, Star, Slash, Percent, Dot
 };
 
 struct Token {
@@ -178,6 +178,7 @@ std::vector<Token> tokenize(std::string_view src) {
             case '-': out.push_back({Tok::Minus, "-", line}); break;
             case '*': out.push_back({Tok::Star, "*", line}); break;
             case '/': out.push_back({Tok::Slash, "/", line}); break;
+            case '.': out.push_back({Tok::Dot, ".", line}); break;
             case '%': out.push_back({Tok::Percent, "%", line}); break;
             default:
                 throw SdfError("Line " + std::to_string(line) + ": Unexpected character '" + std::string(1, c) + "'");
@@ -218,27 +219,32 @@ struct ObjectDef {
     std::vector<std::unique_ptr<SdfNode>> roots;
 };
 
-struct PlaceDef {
-    std::string object_name;
+struct TransformDef {
     std::string pos[3] = {"0.0", "0.0", "0.0"};
     std::string rot[3] = {"0.0", "0.0", "0.0"}; // degrees
     std::string scale[3] = {"1.0", "1.0", "1.0"};
     bool        has_pos = false;
     bool        has_rot = false;
     bool        has_scale = false;
-    int         mat_override = -1;
+};
+
+struct PlaceDef {
+    std::string               object_name;
+    std::vector<TransformDef> transforms; // from the outermost group to the place itself
+    int                       mat_override = -1;
 };
 
 struct SceneData {
     std::string name;
-    float sky_top[3]{0.043f, 0.047f, 0.059f};
-    float sky_bottom[3]{0.102f, 0.110f, 0.133f};
-    float fog_color[3]{0.075f, 0.078f, 0.094f};
+    float sky_top[3]{0.0010f, 0.0012f, 0.0020f};     // colors are linear: #0B0C0F
+    float sky_bottom[3]{0.0066f, 0.0078f, 0.0118f};  // #1A1C22
+    float fog_color[3]{0.0034f, 0.0037f, 0.0055f};   // #131418
     float fog_density = 0.045f;
     bool  has_camera = false;
-    float cam_pos[3]{0.0f, 1.5f, 4.4f};
-    float cam_target[3]{0.0f, 0.35f, 0.0f};
-    float cam_fov = 50.0f;
+    std::string cam_pos[3] = {"0.0", "1.5", "4.4"};
+    std::string cam_target[3] = {"0.0", "0.35", "0.0"};
+    std::string cam_fov = "50.0";
+    bool  aces = false;
     std::vector<MaterialDef> materials;
     std::vector<LightDef>    lights;
     std::vector<ObjectDef>   objects;
@@ -309,6 +315,11 @@ public:
                 throw error_at("Expected 'import', 'object', or 'scene'");
             }
         }
+        if (data_.places.empty() && data_.inline_nodes.empty() && !data_.objects.empty()) {
+            PlaceDef pl{};                      // a scene that places nothing shows its first object
+            pl.object_name = data_.objects.front().name;
+            data_.places.push_back(std::move(pl));
+        }
     }
 
 private:
@@ -365,9 +376,27 @@ private:
         if (!resolved.empty() && fs::path(resolved).has_parent_path()) {
             sub_dir = fs::path(resolved).parent_path().string();
         }
-        Parser sub(tokenize(content), data_, sub_dir, resolver_);
-        sub.parse_file(false);
+        try {
+            Parser sub(tokenize(content), data_, sub_dir, resolver_);
+            const size_t placed = data_.places.size();
+            sub.parse_file(false);
+            data_.places.resize(placed);        // the scene says where its objects go
+        } catch (const SdfError& e) {
+            // "Line 12: ..." becomes "tree.msobj:12: ..."; errors from files further in already name their own.
+            const std::string what = e.what();
+            if (what.rfind("Line ", 0) != 0) throw;
+            throw SdfError(fs::path(resolved.empty() ? rel_path : resolved).filename().string() + ":" + what.substr(5));
+        }
     }
+
+    // Files may come from anywhere, so nesting has an end before the stack does.
+    struct DepthGuard {
+        explicit DepthGuard(Parser& p) : parser(p) {
+            if (++parser.depth_ > 100) throw parser.error_at("Nested too deeply");
+        }
+        ~DepthGuard() { --parser.depth_; }
+        Parser& parser;
+    };
 
     // Parses float expression -> valid GLSL float expression string
     std::string parse_expr_glsl() { return parse_add(); }
@@ -390,6 +419,7 @@ private:
         return lhs;
     }
     std::string parse_unary() {
+        const DepthGuard guard(*this);
         if (match(Tok::Minus)) return "(-" + parse_unary() + ")";
         if (match(Tok::Plus)) return parse_unary();
         return parse_primary();
@@ -406,12 +436,14 @@ private:
             if (match(Tok::LParen)) {
                 static const std::unordered_set<std::string> kAllowed = {
                     "sin", "cos", "tan", "abs", "sqrt", "pow", "min", "max",
-                    "clamp", "mix", "smoothstep", "fract", "floor", "ceil", "mod", "exp", "sign"
+                    "clamp", "mix", "smoothstep", "fract", "floor", "ceil", "mod", "exp", "sign",
+                    "hash", "noise"
                 };
                 if (!kAllowed.count(id)) {
                     throw error_at("Unsupported function '" + id + "' in 3D SDF expression");
                 }
-                std::string call = id + "(";
+                // hash(x) is a fixed random number for x; noise(x) runs smoothly through such numbers.
+                std::string call = (id == "hash" ? "sdfHash" : id == "noise" ? "sdfNoise1" : id) + "(";
                 if (!check(Tok::RParen)) {
                     call += parse_expr_glsl();
                     while (match(Tok::Comma)) call += ", " + parse_expr_glsl();
@@ -426,6 +458,12 @@ private:
             if (id == "mid")   return "uAudio.z";
             if (id == "high")  return "uAudio.w";
             if (id == "pi")    return "3.14159265";
+            if (id == "id") { // the cell of the repeat { } around this
+                expect(Tok::Dot, "Expected id.x, id.y or id.z");
+                const std::string c = expect(Tok::Ident, "Expected id.x, id.y or id.z").text;
+                if (c != "x" && c != "y" && c != "z") throw error_at("Expected id.x, id.y or id.z");
+                return "gCell." + c;
+            }
             throw error_at("Unknown identifier '" + id + "' in 3D SDF expression");
         }
         throw error_at("Expected numeric expression");
@@ -469,7 +507,8 @@ private:
         const Token& tok = expect(Tok::Color, "Expected #hex color");
         float rgba[4]{1, 1, 1, 1};
         if (!parse_hex_color(tok.text, rgba)) throw error_at("Invalid hex color '" + tok.text + "'");
-        rgb[0] = rgba[0]; rgb[1] = rgba[1]; rgb[2] = rgba[2];
+        // #hex is sRGB. The shader adds light linearly and encodes at the end, so that the color looks as written.
+        for (int c = 0; c < 3; ++c) rgb[c] = std::pow(rgba[c], 2.2f);
     }
 
     int parse_material(ObjectDef* obj) {
@@ -518,7 +557,21 @@ private:
         register_object(std::move(obj));
     }
 
+    /// Whether "(1, 2, 3)" comes next, and not a calculation that begins with a parenthesis.
+    bool vector_ahead() const {
+        if (!check(Tok::LParen)) return false;
+        int level = 0;
+        for (size_t i = idx_; i < toks_.size(); ++i) {
+            const Tok k = toks_[i].kind;
+            if (k == Tok::LParen) ++level;
+            else if (k == Tok::RParen && --level == 0) return false;
+            else if (k == Tok::Comma && level == 1) return true;
+        }
+        return false;
+    }
+
     std::unique_ptr<SdfNode> parse_sdf_node(ObjectDef& obj) {
+        const DepthGuard guard(*this);
         const std::string kind = expect(Tok::Ident, "Expected SDF primitive or CSG op").text;
         auto node = std::make_unique<SdfNode>();
         node->kind = kind;
@@ -544,7 +597,7 @@ private:
                     cm.name = "_inline";
                     parse_color_rgb(cm.color);
                     node->mat_id = register_material(std::move(cm));
-                } else if (check(Tok::LParen)) {
+                } else if (vector_ahead()) {
                     std::string v[3];
                     parse_expr_vec3(v);
                     node->args[key + ".x"] = v[0];
@@ -590,6 +643,11 @@ private:
                     expect(Tok::Colon, "Expected ':'");
                     if (k == "top") parse_color_rgb(data_.sky_top);
                     else if (k == "bottom") parse_color_rgb(data_.sky_bottom);
+                    else if (k == "tonemap") {
+                        const std::string tm = to_lower(expect(Tok::Ident, "Expected none or aces").text);
+                        if (tm != "none" && tm != "aces") throw error_at("Unknown tonemap '" + tm + "' (none or aces)");
+                        data_.aces = tm == "aces";
+                    }
                     else throw error_at("Unknown sky property '" + k + "'");
                     match(Tok::Comma); match(Tok::Semicolon);
                 }
@@ -614,9 +672,9 @@ private:
                 while (!check(Tok::RBrace) && !check(Tok::End)) {
                     const std::string k = expect(Tok::Ident, "Expected camera3d property").text;
                     expect(Tok::Colon, "Expected ':'");
-                    if (k == "pos") parse_const_vec3(data_.cam_pos);
-                    else if (k == "target") parse_const_vec3(data_.cam_target);
-                    else if (k == "fov") data_.cam_fov = std::clamp(parse_const_float(), 15.0f, 120.0f);
+                    if (k == "pos") parse_expr_vec3(data_.cam_pos);
+                    else if (k == "target") parse_expr_vec3(data_.cam_target);
+                    else if (k == "fov") data_.cam_fov = parse_expr_glsl();
                     else throw error_at("Unknown camera3d property '" + k + "'");
                     match(Tok::Comma); match(Tok::Semicolon);
                 }
@@ -654,19 +712,19 @@ private:
         expect(Tok::RBrace, "Expected '}' closing scene block");
     }
 
-    void parse_place(const PlaceDef* parent) {
+    bool parse_transform_property(const std::string& k, TransformDef& t) {
+        if (k == "pos") { parse_expr_vec3(t.pos); t.has_pos = true; }
+        else if (k == "rot") { parse_expr_vec3(t.rot); t.has_rot = true; }
+        else if (k == "scale") { parse_expr_vec3(t.scale); t.has_scale = true; }
+        else return false;
+        return true;
+    }
+
+    void parse_place(const std::vector<TransformDef>* groups) {
         expect(Tok::Ident, "Expected 'place'");
         PlaceDef pl{};
-        if (parent) {
-            pl.has_pos = parent->has_pos;
-            pl.has_rot = parent->has_rot;
-            pl.has_scale = parent->has_scale;
-            for (int c = 0; c < 3; ++c) {
-                pl.pos[c] = parent->pos[c];
-                pl.rot[c] = parent->rot[c];
-                pl.scale[c] = parent->scale[c];
-            }
-        }
+        if (groups) pl.transforms = *groups;
+        TransformDef own{};
         if (check(Tok::String)) pl.object_name = advance().text;
         else pl.object_name = expect(Tok::Ident, "Expected object name in place").text;
         if (!data_.obj_index.count(pl.object_name)) {
@@ -676,51 +734,49 @@ private:
             while (!check(Tok::RBrace) && !check(Tok::End)) {
                 const std::string k = expect(Tok::Ident, "Expected place property").text;
                 expect(Tok::Colon, "Expected ':'");
-                if (k == "pos") { parse_expr_vec3(pl.pos); pl.has_pos = true; }
-                else if (k == "rot") { parse_expr_vec3(pl.rot); pl.has_rot = true; }
-                else if (k == "scale") { parse_expr_vec3(pl.scale); pl.has_scale = true; }
-                else if (k == "color") {
+                if (k == "color") {
                     MaterialDef cm{};
                     cm.name = "_place_col";
                     parse_color_rgb(cm.color);
                     pl.mat_override = register_material(std::move(cm));
-                } else {
+                } else if (!parse_transform_property(k, own)) {
                     throw error_at("Unknown place property '" + k + "'");
                 }
                 match(Tok::Comma); match(Tok::Semicolon);
             }
             expect(Tok::RBrace, "Expected '}' closing place block");
         }
+        pl.transforms.push_back(std::move(own));
         data_.places.push_back(std::move(pl));
     }
 
-    void parse_group(const PlaceDef* parent) {
+    // What is inside a group moves, turns and grows with it. The group's own properties count for everything in it,
+    // also for what stands above them.
+    void parse_group(const std::vector<TransformDef>* groups) {
+        const DepthGuard guard(*this);
         expect(Tok::Ident, "Expected 'group'");
         if (check(Tok::Ident) || check(Tok::String)) advance();
         expect(Tok::LBrace, "Expected '{' starting group block");
-        PlaceDef grp{};
-        if (parent) {
-            grp.has_pos = parent->has_pos; grp.has_rot = parent->has_rot; grp.has_scale = parent->has_scale;
-            for (int c = 0; c < 3; ++c) { grp.pos[c] = parent->pos[c]; grp.rot[c] = parent->rot[c]; grp.scale[c] = parent->scale[c]; }
-        }
+        std::vector<TransformDef> chain;
+        if (groups) chain = *groups;
+        chain.emplace_back();
+        const size_t level = chain.size() - 1;
+        const size_t first_place = data_.places.size();
         while (!check(Tok::RBrace) && !check(Tok::End)) {
             const std::string k = peek().text;
-            if (k == "pos" || k == "rot" || k == "scale") {
-                advance();
-                expect(Tok::Colon, "Expected ':'");
-                if (k == "pos") { parse_expr_vec3(grp.pos); grp.has_pos = true; }
-                else if (k == "rot") { parse_expr_vec3(grp.rot); grp.has_rot = true; }
-                else if (k == "scale") { parse_expr_vec3(grp.scale); grp.has_scale = true; }
-                match(Tok::Comma); match(Tok::Semicolon);
-            } else if (k == "place") {
-                parse_place(&grp);
+            if (k == "place") {
+                parse_place(&chain);
             } else if (k == "group") {
-                parse_group(&grp);
+                parse_group(&chain);
             } else {
-                throw error_at("Unexpected '" + k + "' inside group block");
+                advance();
+                expect(Tok::Colon, "Expected ':', 'place' or 'group' inside group block");
+                if (!parse_transform_property(k, chain[level])) throw error_at("Unexpected '" + k + "' inside group block");
+                match(Tok::Comma); match(Tok::Semicolon);
             }
         }
         expect(Tok::RBrace, "Expected '}' closing group block");
+        for (size_t i = first_place; i < data_.places.size(); ++i) data_.places[i].transforms[level] = chain[level];
     }
 
     std::vector<Token>       toks_;
@@ -728,6 +784,7 @@ private:
     SceneData&               data_;
     std::string              base_dir_;
     const Sdf3DFileResolver& resolver_;
+    int                      depth_ = 0;
 };
 
 // ==================== GLSL Codegen ====================
@@ -813,6 +870,42 @@ void emit_node_glsl(std::ostringstream& os, const SdfNode& n, const std::string&
         const std::string r = arg_or(n, "r", "_0", "0.6");
         os << "    vec2 " << out_var << " = vec2(sdOctahedron(" << pvar << ", " << r << "), " << mid << ");\n";
     }
+    else if (k == "hex_prism" || k == "tri_prism") {
+        const std::string r = arg_or(n, "r", "_0", "0.5");
+        const std::string h = arg_or(n, "h", "_1", "0.6");
+        os << "    vec2 " << out_var << " = vec2(" << (k == "hex_prism" ? "sdHexPrism" : "sdTriPrism") << "(" << pvar << ", " << r << ", (" << h << ") * 0.5), " << mid << ");\n";
+    } else if (k == "capped_cone" || k == "round_cone") {
+        const std::string r1 = arg_or(n, "r1", "_0", "0.5");
+        const std::string r2 = arg_or(n, "r2", "_1", "0.25");
+        const std::string h  = arg_or(n, "h", "_2", "1.0");
+        os << "    vec2 " << out_var << " = vec2(" << (k == "capped_cone" ? "sdCappedCone" : "sdRoundCone") << "(" << pvar << ", " << r1 << ", " << r2 << ", " << h << "), " << mid << ");\n";
+    } else if (k == "link") {
+        const std::string len = arg_or(n, "length", "_0", "0.5");
+        const std::string maj = arg_or(n, "major", "_1", "0.35");
+        const std::string mn  = arg_or(n, "minor", "_2", "0.1");
+        os << "    vec2 " << out_var << " = vec2(sdLink(" << pvar << ", (" << len << ") * 0.5, " << maj << ", " << mn << "), " << mid << ");\n";
+    }
+    // Flat shapes for extrude { } and revolve { }
+    else if (k == "circle") {
+        os << "    vec2 " << out_var << " = vec2(length(" << pvar << ".xy) - (" << arg_or(n, "r", "_0", "0.5") << "), " << mid << ");\n";
+    } else if (k == "rect") {
+        const std::string w = arg_or(n, "w", "_0", "0.8"), h = arg_or(n, "h", "_1", "0.5"), rd = arg_or(n, "round", "r", "0.0");
+        os << "    vec2 " << out_var << " = vec2(sdRect2(" << pvar << ".xy, vec2(" << w << ", " << h << ") * 0.5 - vec2(" << rd << ")) - (" << rd << "), " << mid << ");\n";
+    } else if (k == "polygon" || k == "star") {
+        const std::string r = arg_or(n, "r", "_0", "0.5"), sides = arg_or(n, k == "star" ? "points" : "sides", "_1", k == "star" ? "5.0" : "6.0");
+        const std::string in = k == "star" ? arg_or(n, "inner", "_2", "0.45") : std::string("-1.0");
+        os << "    vec2 " << out_var << " = vec2(sdStar2(" << pvar << ".xy, " << r << ", " << sides << ", " << in << "), " << mid << ");\n";
+    } else if (k == "extrude") {
+        const std::string rv = "r" + std::to_string(id_gen++);
+        const std::string wv = "w" + std::to_string(id_gen++);
+        emit_children_union(pvar, rv);
+        os << "    vec2 " << wv << " = vec2(" << rv << ".x, abs(" << pvar << ".z) - (" << arg_or(n, "h", "_0", "0.4") << ") * 0.5);\n";
+        os << "    vec2 " << out_var << " = vec2(min(max(" << wv << ".x, " << wv << ".y), 0.0) + length(max(" << wv << ", vec2(0.0))), " << rv << ".y);\n";
+    } else if (k == "revolve") {
+        const std::string np = "p" + std::to_string(id_gen++);
+        os << "    vec3 " << np << " = vec3(length(" << pvar << ".xz) - (" << arg_or(n, "offset", "_0", "0.8") << "), " << pvar << ".y, 0.0);\n";
+        emit_children_union(np, out_var);
+    }
     // CSG Boolean blocks
     else if (k == "union" || k == "smooth_union" || k == "subtract" ||
              k == "smooth_subtract" || k == "intersect" || k == "smooth_intersect") {
@@ -864,7 +957,16 @@ void emit_node_glsl(std::ostringstream& os, const SdfNode& n, const std::string&
         os << "    if (" << rv << ".x > 0.001) " << np << ".x = mod(" << np << ".x + 0.5 * " << rv << ".x, " << rv << ".x) - 0.5 * " << rv << ".x;\n";
         os << "    if (" << rv << ".y > 0.001) " << np << ".y = mod(" << np << ".y + 0.5 * " << rv << ".y, " << rv << ".y) - 0.5 * " << rv << ".y;\n";
         os << "    if (" << rv << ".z > 0.001) " << np << ".z = mod(" << np << ".z + 0.5 * " << rv << ".z, " << rv << ".z) - 0.5 * " << rv << ".z;\n";
+        const std::string ov = "o" + std::to_string(id_gen++);
+        os << "    vec3 " << ov << " = gCell;\n";
+        os << "    gCell = vec3(" << rv << ".x > 0.001 ? floor(" << pvar << ".x / " << rv << ".x + 0.5) : 0.0, "
+           << rv << ".y > 0.001 ? floor(" << pvar << ".y / " << rv << ".y + 0.5) : 0.0, "
+           << rv << ".z > 0.001 ? floor(" << pvar << ".z / " << rv << ".z + 0.5) : 0.0);\n";
         emit_children_union(np, out_var);
+        // Neighbours may be larger than this cell's copy, so no step goes further than to the edge of the cell.
+        os << "    " << out_var << ".x = min(" << out_var << ".x, max(0.04, 0.5 * min("
+           << rv << ".x > 0.001 ? " << rv << ".x : 1e5, min(" << rv << ".y > 0.001 ? " << rv << ".y : 1e5, " << rv << ".z > 0.001 ? " << rv << ".z : 1e5))));\n";
+        os << "    gCell = " << ov << ";\n";
     } else if (k == "mirror") {
         const std::string mv = vec3_arg(n, "axis", "1.0", "0.0", "0.0", true);
         const std::string av = "m" + std::to_string(id_gen++);
@@ -885,14 +987,15 @@ void emit_node_glsl(std::ostringstream& os, const SdfNode& n, const std::string&
         const std::string np = "p" + std::to_string(id_gen++);
         os << "    vec3 " << np << " = opBend(" << pvar << ", " << bk << ");\n";
         emit_children_union(np, out_var);
-    } else if (k == "displace") {
+    } else if (k == "displace" || k == "noise") {
         const std::string amp = arg_or(n, "amp", "_0", "0.08");
         const std::string frq = arg_or(n, "freq", "_1", "6.0");
         const std::string rv = "r" + std::to_string(id_gen++);
         emit_children_union(pvar, rv);
-        os << "    float d" << id_gen << " = (" << amp << ") * sin((" << frq << ") * " << pvar << ".x) * sin((" << frq << ") * " << pvar << ".y) * sin((" << frq << ") * " << pvar << ".z);\n";
-        os << "    vec2 " << out_var << " = vec2(" << rv << ".x + d" << id_gen << ", " << rv << ".y);\n";
-        ++id_gen;
+        const std::string wave = "w" + std::to_string(id_gen++);
+        if (k == "noise") os << "    float " << wave << " = (" << amp << ") * sdfNoise3(" << pvar << " * (" << frq << "));\n";
+        else os << "    float " << wave << " = (" << amp << ") * sin((" << frq << ") * " << pvar << ".x) * sin((" << frq << ") * " << pvar << ".y) * sin((" << frq << ") * " << pvar << ".z);\n";
+        os << "    vec2 " << out_var << " = vec2(" << rv << ".x + " << wave << ", " << rv << ".y);\n";
     } else {
         throw SdfError("Unknown SDF primitive/op '" + k + "'");
     }
@@ -954,7 +1057,7 @@ float sdCone(vec3 p, float r, float h) {
     vec2 w = q - tip;
     vec2 d1 = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-5), 0.0, 1.0);
     vec2 d2 = vec2(q.x - clamp(q.x, 0.0, r), q.y);
-    float s = (q.x * e.y - q.y * e.x >= 0.0 && q.y >= 0.0 && q.y <= h) ? -1.0 : 1.0;
+    float s = (w.x * e.y - w.y * e.x >= 0.0 && q.y >= 0.0 && q.y <= h) ? -1.0 : 1.0;
     return s * min(length(d1), length(d2));
 }
 float sdEllipsoid(vec3 p, vec3 r) {
@@ -966,6 +1069,72 @@ float sdEllipsoid(vec3 p, vec3 r) {
 float sdOctahedron(vec3 p, float s) {
     p = abs(p);
     return (p.x + p.y + p.z - s) * 0.57735027;
+}
+float sdHexPrism(vec3 p, float r, float h) {
+    const vec3 k = vec3(-0.8660254, 0.5, 0.57735);
+    vec3 q = abs(p.xzy);
+    q.xy -= 2.0 * min(dot(k.xy, q.xy), 0.0) * k.xy;
+    vec2 d = vec2(length(q.xy - vec2(clamp(q.x, -k.z * r, k.z * r), r)) * sign(q.y - r), q.z - h);
+    return min(max(d.x, d.y), 0.0) + length(max(d, vec2(0.0)));
+}
+float sdTriPrism(vec3 p, float r, float h) {
+    vec3 q = abs(p);
+    return max(q.y - h, max(q.x * 0.8660254 + p.z * 0.5, -p.z) - r * 0.5);
+}
+float sdCappedCone(vec3 p, float r1, float r2, float hh) {
+    float h = max(hh * 0.5, 1e-3);
+    vec2 q = vec2(length(p.xz), p.y);
+    vec2 k1 = vec2(r2, h);
+    vec2 k2 = vec2(r2 - r1, 2.0 * h);
+    vec2 ca = vec2(q.x - min(q.x, q.y < 0.0 ? r1 : r2), abs(q.y) - h);
+    vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
+    float s = (cb.x < 0.0 && ca.y < 0.0) ? -1.0 : 1.0;
+    return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
+}
+float sdRoundCone(vec3 p, float r1, float r2, float hh) {
+    float h = max(hh, 1e-3);
+    vec2 q = vec2(length(p.xz), p.y + h * 0.5);
+    float b = clamp((r1 - r2) / h, -0.999, 0.999);
+    float a = sqrt(1.0 - b * b);
+    float k = dot(q, vec2(-b, a));
+    if (k < 0.0) return length(q) - r1;
+    if (k > a * h) return length(q - vec2(0.0, h)) - r2;
+    return dot(q, vec2(a, b)) - r1;
+}
+float sdLink(vec3 p, float le, float r1, float r2) {
+    vec3 q = vec3(p.x, max(abs(p.y) - le, 0.0), p.z);
+    return length(vec2(length(q.xy) - r1, q.z)) - r2;
+}
+float sdRect2(vec2 p, vec2 b) {
+    vec2 q = abs(p) - b;
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
+}
+// A star with its inner radius as a share of the outer one. A negative share gives a regular polygon.
+float sdStar2(vec2 p, float r, float n, float inner) {
+    float seg = 3.14159265 / max(floor(n + 0.5), 3.0);
+    float ang = mod(atan(p.x, p.y) + seg, 2.0 * seg) - seg;
+    vec2 q = length(p) * vec2(abs(sin(ang)), cos(ang));
+    vec2 tip = vec2(0.0, r);
+    float ri = inner < 0.0 ? r * cos(seg) : r * clamp(inner, 0.05, 1.0);
+    vec2 dent = ri * vec2(sin(seg), cos(seg));
+    vec2 e = dent - tip, w = q - tip;
+    float d = length(w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0));
+    return (e.x * w.y - e.y * w.x) > 0.0 ? d : -d;
+}
+vec3 gCell = vec3(0.0);
+float sdfHash(float n) { return fract(sin(n * 127.1 + 11.7) * 43758.5453); }
+float sdfNoise1(float x) {
+    float i = floor(x), f = fract(x);
+    return mix(sdfHash(i), sdfHash(i + 1.0), f * f * (3.0 - 2.0 * f));
+}
+float sdfHash3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453) * 2.0 - 1.0; }
+float sdfNoise3(vec3 x) {
+    vec3 i = floor(x), f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(sdfHash3(i), sdfHash3(i + vec3(1.0, 0.0, 0.0)), f.x),
+                   mix(sdfHash3(i + vec3(0.0, 1.0, 0.0)), sdfHash3(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+               mix(mix(sdfHash3(i + vec3(0.0, 0.0, 1.0)), sdfHash3(i + vec3(1.0, 0.0, 1.0)), f.x),
+                   mix(sdfHash3(i + vec3(0.0, 1.0, 1.0)), sdfHash3(i + vec3(1.0, 1.0, 1.0)), f.x), f.y), f.z);
 }
 vec2 opU(vec2 a, vec2 b) { return a.x < b.x ? a : b; }
 vec2 opSub(vec2 a, vec2 b) { return a.x > -b.x ? a : vec2(-b.x, b.y); }
@@ -1012,21 +1181,25 @@ vec2 opSmoothInt(vec2 a, vec2 b, float k) {
         const std::string pv = "q" + std::to_string(pi);
         const std::string dv = "d" + std::to_string(pi);
         os << "    vec3 " << pv << " = p;\n";
-        if (pl.has_pos) {
-            os << "    " << pv << " -= vec3(" << pl.pos[0] << ", " << pl.pos[1] << ", " << pl.pos[2] << ");\n";
+        std::string shrink; // distances inside a scaled space have to be scaled back
+        for (size_t ti = 0; ti < pl.transforms.size(); ++ti) {
+            const auto& t = pl.transforms[ti];
+            if (t.has_pos) {
+                os << "    " << pv << " -= vec3(" << t.pos[0] << ", " << t.pos[1] << ", " << t.pos[2] << ");\n";
+            }
+            if (t.has_rot) {
+                os << "    " << pv << " = invRotEuler(" << pv << ", radians(vec3("
+                   << t.rot[0] << ", " << t.rot[1] << ", " << t.rot[2] << ")));\n";
+            }
+            if (t.has_scale) {
+                const std::string sv = "sc" + std::to_string(pi) + "_" + std::to_string(ti);
+                os << "    vec3 " << sv << " = max(abs(vec3(" << t.scale[0] << ", " << t.scale[1] << ", " << t.scale[2] << ")), vec3(0.001));\n";
+                os << "    " << pv << " /= " << sv << ";\n";
+                shrink += " * min(" + sv + ".x, min(" + sv + ".y, " + sv + ".z))";
+            }
         }
-        if (pl.has_rot) {
-            os << "    " << pv << " = invRotEuler(" << pv << ", radians(vec3("
-               << pl.rot[0] << ", " << pl.rot[1] << ", " << pl.rot[2] << ")));\n";
-        }
-        if (pl.has_scale) {
-            const std::string sv = "sc" + std::to_string(pi);
-            os << "    vec3 " << sv << " = max(abs(vec3(" << pl.scale[0] << ", " << pl.scale[1] << ", " << pl.scale[2] << ")), vec3(0.001));\n";
-            os << "    vec2 " << dv << " = sdf_obj_" << oi << "(" << pv << " / " << sv << ");\n";
-            os << "    " << dv << ".x *= min(" << sv << ".x, min(" << sv << ".y, " << sv << ".z));\n";
-        } else {
-            os << "    vec2 " << dv << " = sdf_obj_" << oi << "(" << pv << ");\n";
-        }
+        os << "    vec2 " << dv << " = sdf_obj_" << oi << "(" << pv << ");\n";
+        if (!shrink.empty()) os << "    " << dv << ".x = " << dv << ".x" << shrink << ";\n";
         if (pl.mat_override >= 0) {
             os << "    " << dv << ".y = " << fmt_f(double(pl.mat_override)) << ";\n";
         }
@@ -1101,9 +1274,9 @@ void main() {
     vec2 ndc = vec2(vUV.x * 2.0 - 1.0, 1.0 - vUV.y * 2.0);
     ndc.x *= uResolution.x / max(uResolution.y, 1.0);
 
-    vec3 ro = )GLSL" << vec3_lit(data.cam_pos) << R"GLSL(;
-    vec3 ta = )GLSL" << vec3_lit(data.cam_target) << R"GLSL(;
-    float fov = )GLSL" << fmt_f(data.cam_fov) << R"GLSL(;
+    vec3 ro = vec3()GLSL" << data.cam_pos[0] << ", " << data.cam_pos[1] << ", " << data.cam_pos[2] << R"GLSL();
+    vec3 ta = vec3()GLSL" << data.cam_target[0] << ", " << data.cam_target[1] << ", " << data.cam_target[2] << R"GLSL();
+    float fov = clamp()GLSL" << data.cam_fov << R"GLSL(, 15.0, 120.0);
     if (uParams[0].w > 0.5) {
         ro = uParams[0].xyz;
         ta = uParams[1].xyz;
@@ -1113,7 +1286,8 @@ void main() {
     int shadingMode = int(floor(uParams[2].y + 0.5));
 
     vec3 fwd = normalize(ta - ro);
-    vec3 rgt = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+    // Looking straight down has no "right" of its own.
+    vec3 rgt = normalize(cross(fwd, abs(fwd.y) > 0.999 ? vec3(0.0, 0.0, -1.0) : vec3(0.0, 1.0, 0.0)));
     vec3 upv = cross(rgt, fwd);
     float focal = 1.0 / tan(radians(fov) * 0.5);
     vec3 rd = normalize(fwd * focal + rgt * ndc.x + upv * ndc.y);
@@ -1143,7 +1317,7 @@ void main() {
         vec3 n = calcNormal(p);
         vec3 v = -rd;
         if (shadingMode == 1) {
-            col = n * 0.5 + 0.5;
+            col = pow(n * 0.5 + 0.5, vec3(2.2));
         } else {
             vec3 baseCol; int style; float glow; float rough; float metal;
             get_material(int(floor(hitMat + 0.5)), baseCol, style, glow, rough, metal);
@@ -1194,6 +1368,9 @@ void main() {
         }
     }
 
+)GLSL";
+    if (data.aces) os << "    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);\n";
+    os << R"GLSL(
     // Optional XZ reference grid (for interactive 3D viewport)
     if (showGrid && abs(rd.y) > 1e-4) {
         float tg = -ro.y / rd.y;
@@ -1239,7 +1416,7 @@ Sdf3DCompileResult compile_sdf3d(std::string_view src,
         // Default material slot 0 so unstyled primitives always shade nicely
         MaterialDef def_mat{};
         def_mat.name = "_default";
-        def_mat.color[0] = 0.22f; def_mat.color[1] = 0.85f; def_mat.color[2] = 0.78f;
+        def_mat.color[0] = 0.036f; def_mat.color[1] = 0.70f; def_mat.color[2] = 0.58f;
         data.materials.push_back(std::move(def_mat));
 
         Parser parser(tokenize(src), data, base_dir, resolver);

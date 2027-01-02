@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -113,6 +114,13 @@ std::string nodeOutExpr(std::uint32_t node_id, std::uint32_t pin_idx, const Node
     return pinVar(node_id, def->outputs[pin_idx].name);
 }
 
+/// How an input that has no wire is filled in: with the node's own value of that name, where it has one.
+std::string ownInput(const GraphNode& node, std::string_view pin, const char* fallback) {
+    const GraphParam* p = findParam(node, pin);
+    if (!p) return fallback;
+    return p->kind == kParamColor ? fmtHex(p->num) : fmtFloat(p->num[0]);
+}
+
 } // namespace
 
 const std::vector<NodeDef>& allVisualNodeDefs() {
@@ -127,7 +135,7 @@ const std::vector<NodeDef>& allVisualNodeDefs() {
           {"high", PinType::Float}, {"beat", PinType::Float}}, {}},
         {"float_const", "Float / Param", NodeCategory::Input, {},
          {{"val", PinType::Float}},
-         {makeStrP("name", ""), makeFloatP("value", 1.0f)}},
+         {makeStrP("name", ""), makeFloatP("value", 1.0f), makeFloatP("min", 0.0f), makeFloatP("max", 0.0f)}},
         {"color_const", "Color", NodeCategory::Input, {},
          {{"col", PinType::Color}},
          {makeStrP("name", ""), makeColorP("rgba", 0.22f, 0.85f, 0.78f, 1.0f)}},
@@ -139,40 +147,190 @@ const std::vector<NodeDef>& allVisualNodeDefs() {
         {"math", "Math Op", NodeCategory::Math,
          {{"a", PinType::Float}, {"b", PinType::Float}},
          {{"out", PinType::Float}},
-         {makeStrP("op", "mul")}},
+         {makeStrP("op", "mul"), makeFloatP("a", 0.0f), makeFloatP("b", 1.0f)}},
         {"trig", "Wave / Trig", NodeCategory::Math,
          {{"x", PinType::Float}, {"freq", PinType::Float}, {"phase", PinType::Float}},
          {{"out", PinType::Float}},
-         {makeStrP("op", "sin01")}},
+         {makeStrP("op", "sin01"), makeFloatP("freq", 1.0f), makeFloatP("phase", 0.0f)}},
         {"smoothstep", "Smoothstep", NodeCategory::Math,
          {{"edge0", PinType::Float}, {"edge1", PinType::Float}, {"x", PinType::Float}},
-         {{"out", PinType::Float}}, {}},
+         {{"out", PinType::Float}}, {makeFloatP("edge0", 0.0f), makeFloatP("edge1", 1.0f), makeFloatP("x", 0.5f)}},
         {"vec2_split", "Split Vec2", NodeCategory::Math,
          {{"v", PinType::Vec2}},
          {{"x", PinType::Float}, {"y", PinType::Float}, {"len", PinType::Float}}, {}},
         {"vec2_make", "Make Vec2", NodeCategory::Math,
          {{"x", PinType::Float}, {"y", PinType::Float}},
-         {{"v", PinType::Vec2}}, {}},
+         {{"v", PinType::Vec2}}, {makeFloatP("x", 0.0f), makeFloatP("y", 0.0f)}},
 
         // ---- Pattern / SDF ----
         {"noise", "Noise / FBM", NodeCategory::Pattern,
          {{"p", PinType::Vec2}, {"scale", PinType::Float}},
          {{"val", PinType::Float}},
-         {makeStrP("mode", "fbm")}},
+         {makeStrP("mode", "fbm"), makeFloatP("scale", 6.0f)}},
         {"sdf_shape", "2D SDF Shape", NodeCategory::Pattern,
          {{"p", PinType::Vec2}, {"radius", PinType::Float}, {"width", PinType::Float}},
          {{"dist", PinType::Float}, {"mask", PinType::Float}},
-         {makeStrP("shape", "ring")}},
+         {makeStrP("shape", "ring"), makeFloatP("radius", 0.55f), makeFloatP("width", 0.1f)}},
 
         // ---- Color ----
         {"mix_color", "Mix Color", NodeCategory::Color,
          {{"a", PinType::Color}, {"b", PinType::Color}, {"t", PinType::Float}},
-         {{"col", PinType::Color}}, {}},
+         {{"col", PinType::Color}}, {makeFloatP("t", 0.5f)}},
         {"hsv_color", "HSV Color", NodeCategory::Color,
          {{"h", PinType::Float}, {"s", PinType::Float}, {"v", PinType::Float}},
-         {{"col", PinType::Color}}, {}},
+         {{"col", PinType::Color}}, {makeFloatP("h", 0.5f), makeFloatP("s", 0.8f), makeFloatP("v", 0.95f)}},
+
+        // ---- Music ----
+        {"audio_band", "Audio Band", NodeCategory::Music, {},
+         {{"val", PinType::Float}},
+         {makeStrP("band", "bass"), makeFloatP("floor", 0.05f), makeFloatP("gain", 1.5f)}},
+        {"beat_pulse", "Beat Pulse", NodeCategory::Music,
+         {{"strength", PinType::Float}, {"decay", PinType::Float}},
+         {{"pulse", PinType::Float}, {"scale", PinType::Float}},
+         {makeFloatP("strength", 1.0f), makeFloatP("decay", 2.0f)}},
+        {"bpm_clock", "BPM Clock", NodeCategory::Music,
+         {{"bpm", PinType::Float}},
+         {{"beats", PinType::Float}, {"phase", PinType::Float}, {"pulse", PinType::Float}, {"bar", PinType::Float}},
+         {makeFloatP("bpm", 120.0f), makeFloatP("beats_per_bar", 4.0f)}},
+
+        // ---- More math ----
+        {"remap", "Remap Range", NodeCategory::Math,
+         {{"x", PinType::Float}, {"from_low", PinType::Float}, {"from_high", PinType::Float},
+          {"to_low", PinType::Float}, {"to_high", PinType::Float}},
+         {{"out", PinType::Float}},
+         {makeFloatP("x", 0.5f), makeFloatP("from_low", 0.0f), makeFloatP("from_high", 1.0f),
+          makeFloatP("to_low", 0.0f), makeFloatP("to_high", 1.0f)}},
+        {"mix_float", "Mix Value", NodeCategory::Math,
+         {{"a", PinType::Float}, {"b", PinType::Float}, {"t", PinType::Float}},
+         {{"out", PinType::Float}},
+         {makeFloatP("a", 0.0f), makeFloatP("b", 1.0f), makeFloatP("t", 0.5f)}},
+
+        // ---- Coordinates ----
+        {"uv_polar", "Polar Coords", NodeCategory::Coords,
+         {{"p", PinType::Vec2}},
+         {{"polar", PinType::Vec2}, {"angle", PinType::Float}, {"radius", PinType::Float}}, {}},
+        {"uv_tile", "Tile", NodeCategory::Coords,
+         {{"uv", PinType::Vec2}, {"x", PinType::Float}, {"y", PinType::Float}},
+         {{"uv", PinType::Vec2}, {"cell", PinType::Vec2}, {"random", PinType::Float}},
+         {makeFloatP("x", 4.0f), makeFloatP("y", 4.0f)}},
+        {"uv_rotate", "Rotate", NodeCategory::Coords,
+         {{"uv", PinType::Vec2}, {"degrees", PinType::Float}},
+         {{"uv", PinType::Vec2}},
+         {makeFloatP("degrees", 45.0f), makeFloatP("around", 0.5f)}},
+        {"uv_zoom", "Zoom", NodeCategory::Coords,
+         {{"uv", PinType::Vec2}, {"zoom", PinType::Float}},
+         {{"uv", PinType::Vec2}},
+         {makeFloatP("zoom", 1.5f), makeFloatP("around", 0.5f)}},
+        {"uv_warp", "Warp", NodeCategory::Coords,
+         {{"uv", PinType::Vec2}, {"amount", PinType::Float}, {"scale", PinType::Float}, {"time", PinType::Float}},
+         {{"uv", PinType::Vec2}},
+         {makeFloatP("amount", 0.15f), makeFloatP("scale", 3.0f)}},
+        {"uv_kaleido", "Kaleidoscope", NodeCategory::Coords,
+         {{"p", PinType::Vec2}, {"sides", PinType::Float}, {"turn", PinType::Float}},
+         {{"p", PinType::Vec2}},
+         {makeFloatP("sides", 6.0f), makeFloatP("turn", 0.0f)}},
+        {"uv_pixelate", "Pixelate", NodeCategory::Coords,
+         {{"uv", PinType::Vec2}, {"cells", PinType::Float}},
+         {{"uv", PinType::Vec2}},
+         {makeFloatP("cells", 64.0f)}},
+
+        // ---- More patterns ----
+        {"stripes", "Stripes", NodeCategory::Pattern,
+         {{"uv", PinType::Vec2}, {"count", PinType::Float}, {"shift", PinType::Float}},
+         {{"val", PinType::Float}},
+         {makeFloatP("count", 10.0f), makeFloatP("shift", 0.0f), makeFloatP("softness", 0.1f)}},
+        {"checker", "Checkerboard", NodeCategory::Pattern,
+         {{"uv", PinType::Vec2}, {"count", PinType::Float}},
+         {{"val", PinType::Float}},
+         {makeFloatP("count", 8.0f)}},
+        {"glow", "Glow", NodeCategory::Pattern,
+         {{"dist", PinType::Float}, {"size", PinType::Float}, {"strength", PinType::Float}},
+         {{"val", PinType::Float}},
+         {makeFloatP("size", 0.06f), makeFloatP("strength", 1.0f)}},
+
+        // ---- More color ----
+        {"ramp", "Color Ramp", NodeCategory::Color,
+         {{"t", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeColorP("low", 0.06f, 0.07f, 0.16f), makeColorP("middle", 0.59f, 0.47f, 1.0f), makeColorP("high", 1.0f, 0.84f, 0.55f),
+          makeFloatP("center", 0.5f)}},
+        {"blend", "Blend Colors", NodeCategory::Color,
+         {{"base", PinType::Color}, {"top", PinType::Color}, {"amount", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeStrP("mode", "screen"), makeFloatP("amount", 1.0f)}},
+        {"adjust", "Adjust Color", NodeCategory::Color,
+         {{"col", PinType::Color}, {"brightness", PinType::Float}, {"contrast", PinType::Float}, {"saturation", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeFloatP("brightness", 1.0f), makeFloatP("contrast", 1.0f), makeFloatP("saturation", 1.0f)}},
+        {"posterize", "Posterize", NodeCategory::Color,
+         {{"col", PinType::Color}, {"steps", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeFloatP("steps", 5.0f)}},
+        {"tonemap", "Tone Map", NodeCategory::Color,
+         {{"col", PinType::Color}, {"exposure", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeStrP("mode", "aces"), makeFloatP("exposure", 1.0f)}},
+        {"color_split", "Split Color", NodeCategory::Color,
+         {{"col", PinType::Color}},
+         {{"r", PinType::Float}, {"g", PinType::Float}, {"b", PinType::Float}, {"light", PinType::Float}}, {}},
+
+        // ---- Picture ----
+        {"post_blur", "Blur", NodeCategory::Picture,
+         {{"uv", PinType::Vec2}, {"pixels", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeFloatP("pixels", 6.0f)}},
+        {"post_edge", "Edges", NodeCategory::Picture,
+         {{"uv", PinType::Vec2}, {"strength", PinType::Float}},
+         {{"edge", PinType::Float}},
+         {makeFloatP("strength", 2.0f)}},
+        {"post_chroma", "Chromatic Shift", NodeCategory::Picture,
+         {{"uv", PinType::Vec2}, {"amount", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeFloatP("amount", 0.01f)}},
+        {"post_vignette", "Vignette", NodeCategory::Picture,
+         {{"col", PinType::Color}, {"amount", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeFloatP("amount", 0.6f)}},
+        {"post_grain", "Film Grain", NodeCategory::Picture,
+         {{"col", PinType::Color}, {"amount", PinType::Float}},
+         {{"col", PinType::Color}},
+         {makeFloatP("amount", 0.06f)}},
+
+        // ---- 3D ----
+        {"shape3d", "3D Shape", NodeCategory::Shape3D,
+         {{"size", PinType::Float}, {"height", PinType::Float}, {"detail", PinType::Float}, {"material", PinType::Material}},
+         {{"shape", PinType::Shape}},
+         {makeStrP("shape", "sphere"), makeFloatP("size", 0.5f), makeFloatP("height", 1.0f), makeFloatP("detail", 0.15f)}},
+        {"flat3d", "Extruded Shape", NodeCategory::Shape3D,
+         {{"size", PinType::Float}, {"corners", PinType::Float}, {"depth", PinType::Float}, {"material", PinType::Material}},
+         {{"shape", PinType::Shape}},
+         {makeStrP("shape", "star"), makeFloatP("size", 0.6f), makeFloatP("corners", 5.0f), makeFloatP("depth", 0.3f)}},
+        {"material3d", "3D Material", NodeCategory::Shape3D, {},
+         {{"material", PinType::Material}},
+         {makeStrP("style", "pbr"), makeColorP("color", 0.22f, 0.85f, 0.78f), makeFloatP("glow", 0.0f),
+          makeFloatP("roughness", 0.42f), makeFloatP("metallic", 0.15f)}},
+        {"combine3d", "Combine Shapes", NodeCategory::Shape3D,
+         {{"a", PinType::Shape}, {"b", PinType::Shape}, {"c", PinType::Shape}, {"smooth", PinType::Float}},
+         {{"shape", PinType::Shape}},
+         {makeStrP("how", "smooth_union"), makeFloatP("smooth", 0.2f)}},
+        {"transform3d", "Move, Turn, Scale", NodeCategory::Shape3D,
+         {{"shape", PinType::Shape}, {"x", PinType::Float}, {"y", PinType::Float}, {"z", PinType::Float},
+          {"turn_x", PinType::Float}, {"turn_y", PinType::Float}, {"turn_z", PinType::Float}, {"scale", PinType::Float}},
+         {{"shape", PinType::Shape}},
+         {makeFloatP("x", 0.0f), makeFloatP("y", 0.0f), makeFloatP("z", 0.0f),
+          makeFloatP("turn_x", 0.0f), makeFloatP("turn_y", 0.0f), makeFloatP("turn_z", 0.0f), makeFloatP("scale", 1.0f)}},
+        {"deform3d", "Deform Shape", NodeCategory::Shape3D,
+         {{"shape", PinType::Shape}, {"amount", PinType::Float}, {"detail", PinType::Float}},
+         {{"shape", PinType::Shape}},
+         {makeStrP("how", "noise"), makeFloatP("amount", 0.1f), makeFloatP("detail", 5.0f)}},
+        {"repeat3d", "Repeat Shape", NodeCategory::Shape3D,
+         {{"shape", PinType::Shape}, {"every_x", PinType::Float}, {"every_y", PinType::Float}, {"every_z", PinType::Float}},
+         {{"shape", PinType::Shape}},
+         {makeFloatP("every_x", 2.0f), makeFloatP("every_y", 0.0f), makeFloatP("every_z", 2.0f)}},
 
         // ---- Output ----
+        {"output_object", "3D Output", NodeCategory::Output,
+         {{"shape", PinType::Shape}}, {}, {}},
         {"output_draw", "Draw Output", NodeCategory::Output,
          {{"color", PinType::Color}, {"alpha", PinType::Float}}, {}, {}},
         {"output_post", "Post Output", NodeCategory::Output,
@@ -188,6 +346,26 @@ const NodeDef* findVisualNodeDef(std::string_view type_id) {
     return nullptr;
 }
 
+std::span<const char* const> visualParamChoices(std::string_view type_id, std::string_view param) noexcept {
+    struct Choices { std::string_view type, param; std::vector<const char*> names; };
+    static const std::vector<Choices> kChoices = {
+        {"math", "op", {"add", "sub", "mul", "div", "pow", "min", "max", "mod"}},
+        {"trig", "op", {"sin01", "sin", "cos", "fract", "abs"}},
+        {"noise", "mode", {"fbm", "noise", "voronoi"}},
+        {"sdf_shape", "shape", {"ring", "circle", "box"}},
+        {"audio_band", "band", {"level", "bass", "mid", "high", "beat"}},
+        {"blend", "mode", {"screen", "add", "multiply", "overlay", "lighten", "normal"}},
+        {"tonemap", "mode", {"aces", "reinhard"}},
+        {"shape3d", "shape", {"sphere", "box", "cylinder", "cone", "capsule", "torus", "octahedron", "hex_prism", "link"}},
+        {"flat3d", "shape", {"star", "polygon", "circle", "rect"}},
+        {"material3d", "style", {"pbr", "toon", "emissive", "glass", "matte", "metal"}},
+        {"combine3d", "how", {"smooth_union", "union", "subtract", "smooth_subtract", "intersect", "smooth_intersect"}},
+        {"deform3d", "how", {"noise", "displace", "twist", "bend"}},
+    };
+    for (const auto& c : kChoices) if (c.type == type_id && c.param == param) return c.names;
+    return {};
+}
+
 const char* nodeCategoryName(NodeCategory cat) noexcept {
     switch (cat) {
         case NodeCategory::Input:   return "Input";
@@ -195,6 +373,10 @@ const char* nodeCategoryName(NodeCategory cat) noexcept {
         case NodeCategory::Pattern: return "Pattern / SDF";
         case NodeCategory::Color:   return "Color";
         case NodeCategory::Output:  return "Output";
+        case NodeCategory::Music:   return "Music";
+        case NodeCategory::Coords:  return "Coordinates";
+        case NodeCategory::Picture: return "Picture (post)";
+        case NodeCategory::Shape3D: return "3D";
         default:                    return "Other";
     }
 }
@@ -204,6 +386,8 @@ const char* pinTypeName(PinType t) noexcept {
         case PinType::Float: return "float";
         case PinType::Vec2:  return "vec2";
         case PinType::Color: return "color";
+        case PinType::Shape: return "3D shape";
+        case PinType::Material: return "material";
         default:             return "any";
     }
 }
@@ -253,8 +437,299 @@ std::uint32_t nextVisualLinkId(const VisualGraphDoc& doc) noexcept {
     return m + 1u;
 }
 
+namespace {
+
+/// The music, coordinates, color and picture nodes. False if the node is none of them.
+template <typename In>
+bool emitMoreNodes(std::ostringstream& os, const GraphNode& n, In in) {
+    const std::string& t = n.type_id;
+    const auto v = [&](const char* name) { return pinVar(n.id, name); };
+    const auto let = [&](const char* name, const char* type, const std::string& expr) {
+        os << "    let " << v(name) << ": " << type << " = " << expr << "\n";
+    };
+    const auto own = [&](const char* name, float fallback) { return fmtFloat(paramFloat(n, name, fallback)); };
+
+    if (t == "audio_band") {
+        std::string band = paramStr(n, "band", "bass");
+        if (band == "level" || (band != "bass" && band != "mid" && band != "high" && band != "beat")) band = "audio_level";
+        let("val", "float", "clamp((" + band + " - " + own("floor", 0.05f) + ") * " + own("gain", 1.5f) + ", 0.0, 1.0)");
+    } else if (t == "beat_pulse") {
+        const std::string strength = in(0u, "1.0"), decay = in(1u, "2.0");
+        let("pulse", "float", "pow(clamp(beat, 0.0, 1.0), max(" + decay + ", 0.01)) * " + strength);
+        let("scale", "float", "1.0 + " + v("pulse") + " * 0.25");
+    } else if (t == "bpm_clock") {
+        const float bar = std::max(1.0f, paramFloat(n, "beats_per_bar", 4.0f));
+        let("beats", "float", "time * (" + in(0u, "120.0") + ") / 60.0");
+        let("phase", "float", "fract(" + v("beats") + ")");
+        let("pulse", "float", "exp(-4.0 * " + v("phase") + ")");
+        let("bar", "float", "fract(" + v("beats") + " / " + fmtFloat(bar) + ")");
+    } else if (t == "remap") {
+        const std::string x = in(0u, "0.5"), a = in(1u, "0.0"), b = in(2u, "1.0"), c = in(3u, "0.0"), d = in(4u, "1.0");
+        let("span", "float", b + " - (" + a + ")");
+        let("part", "float", "(" + x + " - (" + a + ")) / (abs(" + v("span") + ") < 0.0001 ? 0.0001 : " + v("span") + ")");
+        let("out", "float", "mix(" + c + ", " + d + ", clamp(" + v("part") + ", 0.0, 1.0))");
+    } else if (t == "mix_float") {
+        let("out", "float", "mix(" + in(0u, "0.0") + ", " + in(1u, "1.0") + ", " + in(2u, "0.5") + ")");
+    } else if (t == "uv_polar") {
+        let("in", "vec2", in(0u, "(uv - vec2(0.5, 0.5)) * 2.0"));
+        let("angle", "float", "atan(" + v("in") + ".y, " + v("in") + ".x + 0.000001)");
+        let("radius", "float", "length(" + v("in") + ")");
+        let("polar", "vec2", "vec2(" + v("angle") + " / 6.2831853 + 0.5, " + v("radius") + ")");
+    } else if (t == "uv_tile") {
+        let("in", "vec2", in(0u, "uv") + " * vec2(" + in(1u, "4.0") + ", " + in(2u, "4.0") + ")");
+        let("uv", "vec2", "fract(" + v("in") + ")");
+        let("cell", "vec2", "floor(" + v("in") + ")");
+        let("random", "float", "hash(" + v("cell") + ")");
+    } else if (t == "uv_rotate") {
+        const std::string mid = own("around", 0.5f);
+        let("in", "vec2", in(0u, "uv") + " - vec2(" + mid + ", " + mid + ")");
+        let("ang", "float", "(" + in(1u, "45.0") + ") * 0.0174532925");
+        let("uv", "vec2", "vec2(" + v("in") + ".x * cos(" + v("ang") + ") - " + v("in") + ".y * sin(" + v("ang") + "), " +
+                          v("in") + ".x * sin(" + v("ang") + ") + " + v("in") + ".y * cos(" + v("ang") + ")) + vec2(" + mid + ", " + mid + ")");
+    } else if (t == "uv_zoom") {
+        const std::string mid = own("around", 0.5f);
+        let("uv", "vec2", "(" + in(0u, "uv") + " - vec2(" + mid + ", " + mid + ")) / max(" + in(1u, "1.5") + ", 0.001) + vec2(" + mid + ", " + mid + ")");
+    } else if (t == "uv_warp") {
+        let("in", "vec2", in(0u, "uv"));
+        let("at", "vec2", v("in") + " * (" + in(2u, "3.0") + ") + vec2(" + in(3u, "time") + " * 0.2, 0.0)");
+        let("uv", "vec2", v("in") + " + (vec2(fbm(" + v("at") + "), fbm(" + v("at") + " + vec2(5.2, 1.3))) - vec2(0.5, 0.5)) * (" + in(1u, "0.15") + ")");
+    } else if (t == "uv_kaleido") {
+        let("in", "vec2", in(0u, "(uv - vec2(0.5, 0.5)) * 2.0"));
+        let("slice", "float", "6.2831853 / max(floor(" + in(1u, "6.0") + "), 1.0)");
+        let("ang", "float", "atan(" + v("in") + ".y, " + v("in") + ".x + 0.000001) + (" + in(2u, "0.0") + ") * 0.0174532925");
+        let("fold", "float", "abs(mod(" + v("ang") + ", " + v("slice") + ") - " + v("slice") + " * 0.5)");
+        let("p", "vec2", "vec2(cos(" + v("fold") + "), sin(" + v("fold") + ")) * length(" + v("in") + ")");
+    } else if (t == "uv_pixelate") {
+        let("n", "vec2", "vec2(max(" + in(1u, "64.0") + ", 1.0), max(" + in(1u, "64.0") + " * resolution.y / max(resolution.x, 1.0), 1.0))");
+        let("uv", "vec2", "(floor(" + in(0u, "uv") + " * " + v("n") + ") + vec2(0.5, 0.5)) / " + v("n"));
+    } else if (t == "stripes") {
+        let("in", "vec2", in(0u, "uv"));
+        let("wave", "float", "abs(fract(" + v("in") + ".x * (" + in(1u, "10.0") + ") + " + in(2u, "0.0") + ") * 2.0 - 1.0)");
+        const std::string soft = fmtFloat(std::clamp(paramFloat(n, "softness", 0.1f), 0.001f, 0.5f));
+        let("val", "float", "smoothstep(0.5 - " + soft + ", 0.5 + " + soft + ", " + v("wave") + ")");
+    } else if (t == "checker") {
+        let("at", "vec2", "floor(" + in(0u, "uv") + " * (" + in(1u, "8.0") + "))");
+        let("val", "float", "mod(" + v("at") + ".x + " + v("at") + ".y, 2.0)");
+    } else if (t == "glow") {
+        let("val", "float", "min((" + in(1u, "0.06") + ") / max(abs(" + in(0u, "0.1") + "), 0.001) * (" + in(2u, "1.0") + "), 4.0)");
+    } else if (t == "ramp") {
+        const std::string mid = fmtFloat(std::clamp(paramFloat(n, "center", 0.5f), 0.01f, 0.99f));
+        const auto color = [&](const char* name) { return fmtHex(paramColor(n, name, {1.0f, 1.0f, 1.0f, 1.0f})); };
+        let("x", "float", "clamp(" + in(0u, "uv.x") + ", 0.0, 1.0)");
+        let("first", "vec4", "mix(" + color("low") + ", " + color("middle") + ", clamp(" + v("x") + " / " + mid + ", 0.0, 1.0))");
+        let("col", "vec4", "mix(" + v("first") + ", " + color("high") + ", clamp((" + v("x") + " - " + mid + ") / (1.0 - " + mid + "), 0.0, 1.0))");
+    } else if (t == "blend") {
+        let("base", "vec4", in(0u, "#0B0C0FFF"));
+        let("top", "vec4", in(1u, "#38D9C8FF"));
+        const std::string a = v("base"), b = v("top"), mode = paramStr(n, "mode", "screen");
+        std::string both = b;
+        if (mode == "add")           both = a + " + " + b;
+        else if (mode == "multiply") both = a + " * " + b;
+        else if (mode == "overlay")  both = "mix(2.0 * " + a + " * " + b + ", vec4(1.0, 1.0, 1.0, 1.0) - 2.0 * (vec4(1.0, 1.0, 1.0, 1.0) - " + a +
+                                            ") * (vec4(1.0, 1.0, 1.0, 1.0) - " + b + "), step(vec4(0.5, 0.5, 0.5, 0.5), " + a + "))";
+        else if (mode == "lighten")  both = "max(" + a + ", " + b + ")";
+        else if (mode == "screen")   both = a + " + " + b + " - " + a + " * " + b;
+        let("both", "vec4", both);
+        let("col", "vec4", "with_alpha(mix(" + a + ", " + v("both") + ", clamp(" + in(2u, "1.0") + ", 0.0, 1.0)), " + a + ".a)");
+    } else if (t == "adjust") {
+        let("in", "vec4", in(0u, "#38D9C8FF"));
+        let("gray", "float", "dot(" + v("in") + ".rgb, vec3(0.2126, 0.7152, 0.0722))");
+        let("sat", "vec4", "mix(vec4(" + v("gray") + ", " + v("gray") + ", " + v("gray") + ", 1.0), " + v("in") + ", " + in(3u, "1.0") + ")");
+        let("con", "vec4", "(" + v("sat") + " - vec4(0.5, 0.5, 0.5, 0.5)) * (" + in(2u, "1.0") + ") + vec4(0.5, 0.5, 0.5, 0.5)");
+        let("col", "vec4", "with_alpha(clamp(" + v("con") + " * (" + in(1u, "1.0") + "), 0.0, 1.0), " + v("in") + ".a)");
+    } else if (t == "posterize") {
+        let("in", "vec4", in(0u, "#38D9C8FF"));
+        let("n", "float", "max(floor(" + in(1u, "5.0") + ") - 1.0, 1.0)");
+        let("col", "vec4", "with_alpha(floor(" + v("in") + " * " + v("n") + " + vec4(0.5, 0.5, 0.5, 0.5)) / " + v("n") + ", " + v("in") + ".a)");
+    } else if (t == "tonemap") {
+        let("in", "vec4", in(0u, "#38D9C8FF"));
+        let("x", "vec4", "max(" + v("in") + " * (" + in(1u, "1.0") + "), 0.0)");
+        const std::string x = v("x");
+        let("col", "vec4", paramStr(n, "mode", "aces") == "reinhard"
+            ? "with_alpha(" + x + " / (" + x + " + 1.0), " + v("in") + ".a)"
+            : "with_alpha(clamp((" + x + " * (2.51 * " + x + " + 0.03)) / (" + x + " * (2.43 * " + x + " + 0.59) + 0.14), 0.0, 1.0), " + v("in") + ".a)");
+    } else if (t == "color_split") {
+        let("in", "vec4", in(0u, "#38D9C8FF"));
+        let("r", "float", v("in") + ".r");
+        let("g", "float", v("in") + ".g");
+        let("b", "float", v("in") + ".b");
+        let("light", "float", "dot(" + v("in") + ".rgb, vec3(0.2126, 0.7152, 0.0722))");
+    } else if (t == "post_blur") {
+        // Two rings of samples, the inner one counting more.
+        let("at", "vec2", in(0u, "uv"));
+        let("d", "vec2", "vec2(" + in(1u, "6.0") + ", " + in(1u, "6.0") + ") / max(resolution, vec2(1.0, 1.0))");
+        std::string sum = "sample(" + v("at") + ") * 4.0";
+        for (int i = 0; i < 8; ++i) {
+            const double a = i * 0.785398163;
+            const std::string dir = "vec2(" + fmtFloat(static_cast<float>(std::cos(a))) + ", " + fmtFloat(static_cast<float>(std::sin(a))) + ")";
+            sum += " + sample(" + v("at") + " + " + v("d") + " * " + dir + " * 0.5) * 2.0 + sample(" + v("at") + " + " + v("d") + " * " + dir + ")";
+        }
+        let("col", "vec4", "(" + sum + ") / 28.0");
+    } else if (t == "post_edge") {
+        let("at", "vec2", in(0u, "uv"));
+        let("d", "vec2", "vec2(1.0, 1.0) / max(resolution, vec2(1.0, 1.0))");
+        let("dx", "vec4", "sample(" + v("at") + " + vec2(" + v("d") + ".x, 0.0)) - sample(" + v("at") + " - vec2(" + v("d") + ".x, 0.0))");
+        let("dy", "vec4", "sample(" + v("at") + " + vec2(0.0, " + v("d") + ".y)) - sample(" + v("at") + " - vec2(0.0, " + v("d") + ".y))");
+        let("edge", "float", "clamp((length(" + v("dx") + ".rgb) + length(" + v("dy") + ".rgb)) * (" + in(1u, "2.0") + "), 0.0, 1.0)");
+    } else if (t == "post_chroma") {
+        let("at", "vec2", in(0u, "uv"));
+        let("d", "vec2", "(" + v("at") + " - vec2(0.5, 0.5)) * (" + in(1u, "0.01") + ") * 2.0");
+        let("mid", "vec4", "sample(" + v("at") + ")");
+        let("col", "vec4", "vec4(sample(" + v("at") + " + " + v("d") + ").r, " + v("mid") + ".g, sample(" + v("at") + " - " + v("d") + ").b, " + v("mid") + ".a)");
+    } else if (t == "post_vignette") {
+        let("in", "vec4", in(0u, "sample(uv)"));
+        let("dark", "float", "1.0 - smoothstep(0.35, 0.85, length(uv - vec2(0.5, 0.5))) * clamp(" + in(1u, "0.6") + ", 0.0, 1.0)");
+        let("col", "vec4", "with_alpha(" + v("in") + " * " + v("dark") + ", " + v("in") + ".a)");
+    } else if (t == "post_grain") {
+        let("in", "vec4", in(0u, "sample(uv)"));
+        let("g", "float", "(hash(floor(uv * resolution) + vec2(fract(time) * 91.7, fract(time * 1.7) * 53.1)) - 0.5) * (" + in(1u, "0.06") + ")");
+        let("col", "vec4", "with_alpha(clamp(" + v("in") + " + vec4(" + v("g") + ", " + v("g") + ", " + v("g") + ", 0.0), 0.0, 1.0), " + v("in") + ".a)");
+    } else {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+VisualGraphCompileResult compileVisualGraphToMsObj(VisualGraphDoc& doc) {
+    VisualGraphCompileResult res;
+    const GraphNode* out = nullptr;
+    for (const auto& n : doc.nodes) if (n.type_id == "output_object") { out = &n; break; }
+    if (!out) { res.error = "The graph has no 3D Output."; return res; }
+    doc.graph_kind = "sdf3d";
+
+    std::string materials;
+    std::unordered_set<std::uint32_t> made;
+    std::size_t written = 0u;       // a shape that is used several times is written several times
+    int depth = 0;
+
+    const auto source = [&](const GraphNode& node, std::uint32_t pin, std::uint32_t& out_pin) -> const GraphNode* {
+        const GraphLink* lk = findInputLink(doc, node.id, pin);
+        if (!lk) return nullptr;
+        out_pin = lk->from_pin;
+        return findNodeById(doc, lk->from_node);
+    };
+
+    // A number as an expression, since 3D files have no variables.
+    const auto number = [&](auto& self, const GraphNode& node, std::uint32_t pin, const char* fallback) -> std::string {
+        std::uint32_t from_pin = 0u;
+        const NodeDef* def = findVisualNodeDef(node.type_id);
+        const GraphNode* src = source(node, pin, from_pin);
+        if (!src) return def && pin < def->inputs.size() ? ownInput(node, def->inputs[pin].name, fallback) : fallback;
+        if (!res.error.empty()) return "0.0";
+        if (++depth > 64 || ++written > 20000u) { res.error = "The graph is too deep."; return "0.0"; }
+        const auto in = [&](std::uint32_t p, const char* f) { return self(self, *src, p, f); };
+        const std::string& t = src->type_id;
+        std::string e;
+        if (t == "float_const") e = fmtFloat(paramFloat(*src, "value", 1.0f));
+        else if (t == "time") e = from_pin == 0u ? "time" : "(sin(time) * 0.5 + 0.5)";
+        else if (t == "audio") e = std::array<const char*, 5>{"audio", "bass", "mid", "high", "beat"}[std::min(from_pin, 4u)];
+        else if (t == "audio_band") {
+            std::string band = paramStr(*src, "band", "bass");
+            if (band == "level") band = "audio";
+            e = "clamp((" + band + " - " + fmtFloat(paramFloat(*src, "floor", 0.05f)) + ") * " + fmtFloat(paramFloat(*src, "gain", 1.5f)) + ", 0.0, 1.0)";
+        } else if (t == "beat_pulse") {
+            e = "(pow(clamp(beat, 0.0, 1.0), max(" + in(1u, "2.0") + ", 0.01)) * " + in(0u, "1.0") + ")";
+            if (from_pin == 1u) e = "(1.0 + " + e + " * 0.25)";
+        } else if (t == "bpm_clock") {
+            const std::string beats = "(time * (" + in(0u, "120.0") + ") / 60.0)";
+            e = from_pin == 0u ? beats : from_pin == 1u ? "fract(" + beats + ")" : from_pin == 2u ? "exp(-4.0 * fract(" + beats + "))"
+              : "fract(" + beats + " / " + fmtFloat(std::max(1.0f, paramFloat(*src, "beats_per_bar", 4.0f))) + ")";
+        } else if (t == "math") {
+            const std::string a = in(0u, "0.0"), b = in(1u, "1.0"), op = paramStr(*src, "op", "mul");
+            e = op == "add" ? "(" + a + " + " + b + ")" : op == "sub" ? "(" + a + " - " + b + ")"
+              : op == "div" ? "(" + a + " / max(" + b + ", 0.0001))" : op == "pow" ? "pow(max(" + a + ", 0.0), " + b + ")"
+              : op == "min" || op == "max" ? op + "(" + a + ", " + b + ")" : op == "mod" ? "mod(" + a + ", max(" + b + ", 0.0001))"
+              : "(" + a + " * " + b + ")";
+        } else if (t == "trig") {
+            const std::string arg = "(" + in(0u, "time") + " * " + in(1u, "1.0") + " + " + in(2u, "0.0") + ")", op = paramStr(*src, "op", "sin01");
+            e = op == "sin" || op == "cos" || op == "fract" || op == "abs" ? op + arg : "(sin" + arg + " * 0.5 + 0.5)";
+        } else if (t == "smoothstep") e = "smoothstep(" + in(0u, "0.0") + ", " + in(1u, "1.0") + ", " + in(2u, "0.5") + ")";
+        else if (t == "mix_float") e = "mix(" + in(0u, "0.0") + ", " + in(1u, "1.0") + ", " + in(2u, "0.5") + ")";
+        else if (t == "remap") {
+            const std::string a = in(1u, "0.0");
+            e = "mix(" + in(3u, "0.0") + ", " + in(4u, "1.0") + ", clamp((" + in(0u, "0.5") + " - (" + a + ")) / (" + in(2u, "1.0") + " - (" + a + ") + 0.00001), 0.0, 1.0))";
+        } else {
+            const NodeDef* sdef = findVisualNodeDef(t);
+            res.error = std::string("\"") + (sdef ? sdef->title : t.c_str()) + "\" works on pixels and cannot be used in a 3D graph.";
+        }
+        --depth;
+        if (e.size() > 4000u) { res.error = "The graph is too deep."; e.clear(); }
+        return e;
+    };
+    const auto material = [&](const GraphNode& node, std::uint32_t pin) -> std::string {
+        std::uint32_t from_pin = 0u;
+        const GraphNode* src = source(node, pin, from_pin);
+        if (!src || src->type_id != "material3d") return {};
+        const std::string name = "m" + std::to_string(src->id);
+        if (made.insert(src->id).second) {
+            auto color = paramColor(*src, "color", {0.22f, 0.85f, 0.78f, 1.0f});
+            color[3] = 1.0f;
+            materials += "  material " + name + " { color: " + fmtHex(color).substr(0u, 7u) + ", style: " + paramStr(*src, "style", "pbr") +
+                         ", glow: " + fmtFloat(paramFloat(*src, "glow", 0.0f)) + ", roughness: " + fmtFloat(paramFloat(*src, "roughness", 0.42f)) +
+                         ", metallic: " + fmtFloat(paramFloat(*src, "metallic", 0.15f)) + " }\n";
+        }
+        return ", mat: " + name;
+    };
+    const auto shape = [&](auto& self, const GraphNode& node, std::uint32_t pin, const std::string& indent) -> std::string {
+        std::uint32_t from_pin = 0u;
+        const GraphNode* src = source(node, pin, from_pin);
+        if (!src || !res.error.empty()) return {};
+        if (++depth > 40 || ++written > 400u) { res.error = "The graph is too deep or uses a shape too many times."; return {}; }
+        const std::string inner = indent + "  ";
+        const std::string& t = src->type_id;
+        const auto num = [&](std::uint32_t p, const char* f) { return number(number, *src, p, f); };
+        const auto wrap = [&](const std::string& head, const std::string& body) { return body.empty() ? std::string{} : indent + head + " {\n" + body + indent + "}\n"; };
+        std::string s;
+        if (t == "shape3d") {
+            const std::string kind = paramStr(*src, "shape", "sphere"), r = num(0u, "0.5"), h = num(1u, "1.0"), d = num(2u, "0.15"), m = material(*src, 3u);
+            const std::string wide = "(" + r + ") * 2.0";
+            s = kind == "box" ? "rounded_box(size: (" + wide + ", " + h + ", " + wide + "), round: " + d + m + ")"
+              : kind == "cylinder" || kind == "cone" || kind == "capsule" || kind == "hex_prism" ? kind + "(r: " + r + ", h: " + h + m + ")"
+              : kind == "torus" ? "torus(major: " + r + ", minor: " + d + m + ")"
+              : kind == "link" ? "link(length: " + h + ", major: " + r + ", minor: " + d + m + ")"
+              : kind == "octahedron" ? "octahedron(r: " + r + m + ")" : "sphere(r: " + r + m + ")";
+            s = indent + s + "\n";
+        } else if (t == "flat3d") {
+            const std::string kind = paramStr(*src, "shape", "star"), r = num(0u, "0.6"), c = num(1u, "5.0"), h = num(2u, "0.3"), m = material(*src, 3u);
+            s = kind == "circle" ? "circle(r: " + r + m + ")" : kind == "rect" ? "rect(w: (" + r + ") * 2.0, h: " + r + m + ")"
+              : kind == "polygon" ? "polygon(r: " + r + ", sides: " + c + m + ")" : "star(r: " + r + ", points: " + c + ", inner: 0.45" + m + ")";
+            s = indent + "extrude(h: " + h + ") { " + s + " }\n";
+        } else if (t == "combine3d") {
+            const std::string how = paramStr(*src, "how", "smooth_union");
+            const std::string parts = self(self, *src, 0u, inner) + self(self, *src, 1u, inner) + self(self, *src, 2u, inner);
+            s = wrap(how.rfind("smooth", 0) == 0 ? how + "(k: " + num(3u, "0.2") + ")" : how, parts);
+        } else if (t == "transform3d") {
+            const std::string body = self(self, *src, 0u, inner + "    ");
+            if (!body.empty())
+                s = indent + "translate(pos: (" + num(1u, "0.0") + ", " + num(2u, "0.0") + ", " + num(3u, "0.0") + ")) {\n" +
+                    inner + "rotate(rot: (" + num(4u, "0.0") + ", " + num(5u, "0.0") + ", " + num(6u, "0.0") + ")) {\n" +
+                    inner + "  scale(s: " + num(7u, "1.0") + ") {\n" + body + inner + "  }\n" + inner + "}\n" + indent + "}\n";
+        } else if (t == "deform3d") {
+            const std::string how = paramStr(*src, "how", "noise"), a = num(1u, "0.1");
+            s = wrap(how == "twist" || how == "bend" ? how + "(k: " + a + ")" : how + "(amp: " + a + ", freq: " + num(2u, "5.0") + ")", self(self, *src, 0u, inner));
+        } else if (t == "repeat3d") {
+            s = wrap("repeat(period: (" + num(1u, "2.0") + ", " + num(2u, "0.0") + ", " + num(3u, "2.0") + "))", self(self, *src, 0u, inner));
+        }
+        --depth;
+        return s;
+    };
+
+    const std::string body = shape(shape, *out, 0u, "  ");
+    if (!res.error.empty()) return res;
+    if (body.empty()) { res.error = "Connect a shape to the 3D Output."; return res; }
+    res.mssl = "// Generated from Melovio Visual Graph (.msvsm)\nobject \"" + (doc.name.empty() ? std::string("visual_object") : doc.name) + "\" {\n" + materials + body + "}\n";
+    doc.compiled_mssl = res.mssl;
+    res.ok = true;
+    return res;
+}
+
 VisualGraphCompileResult compileVisualGraphToMssl(VisualGraphDoc& doc) {
     VisualGraphCompileResult res;
+
+    for (const auto& n : doc.nodes)
+        if (n.type_id == "output_object") return compileVisualGraphToMsObj(doc);
 
     // Locate output node (prefer output_draw or output_post matching doc.graph_kind)
     const GraphNode* out_node = nullptr;
@@ -307,7 +782,8 @@ VisualGraphCompileResult compileVisualGraphToMssl(VisualGraphDoc& doc) {
 
     auto readIn = [&](const GraphNode& node, std::uint32_t pin_idx, const char* fallback) -> std::string {
         const GraphLink* lk = findInputLink(doc, node.id, pin_idx);
-        if (!lk) return fallback;
+        const NodeDef* own = findVisualNodeDef(node.type_id);
+        if (!lk) return own && pin_idx < own->inputs.size() ? ownInput(node, own->inputs[pin_idx].name, fallback) : fallback;
         const GraphNode* src = findNodeById(doc, lk->from_node);
         if (!src) return fallback;
         const NodeDef* sdef = findVisualNodeDef(src->type_id);
@@ -327,7 +803,11 @@ VisualGraphCompileResult compileVisualGraphToMssl(VisualGraphDoc& doc) {
         if (n->type_id == "float_const" && param_count < max_params) {
             std::string pname = sanitizeIdent(paramStr(*n, "name", ""));
             if (!pname.empty() && used_names.insert(pname).second) {
-                decls << "  param " << pname << ": " << fmtFloat(paramFloat(*n, "value", 1.0f)) << "\n";
+                decls << "  param " << pname << ": " << fmtFloat(paramFloat(*n, "value", 1.0f));
+                // The Inspector makes a slider of it.
+                const float low = paramFloat(*n, "min", 0.0f), high = paramFloat(*n, "max", 0.0f);
+                if (high > low) decls << " // " << fmtFloat(low) << ".." << fmtFloat(high);
+                decls << "\n";
                 exported_param_names[n->id] = pname;
                 ++param_count;
             }
@@ -450,6 +930,8 @@ VisualGraphCompileResult compileVisualGraphToMssl(VisualGraphDoc& doc) {
             const std::string s = readIn(*n, 1u, "0.8");
             const std::string v = readIn(*n, 2u, "0.95");
             mssl << "    let " << pinVar(id, "col") << ": vec4 = hsv(" << h << ", " << s << ", " << v << ")\n";
+        } else if (emitMoreNodes(mssl, *n, [&](std::uint32_t pin, const char* fallback) { return readIn(*n, pin, fallback); })) {
+            // one of the later packs
         } else if (t == "output_draw" || t == "output_post") {
             const std::string col = readIn(*n, 0u, is_post ? "sample(uv)" : "#0B0C0FFF");
             const bool has_alpha = (findInputLink(doc, id, 1u) != nullptr);
@@ -467,6 +949,55 @@ VisualGraphCompileResult compileVisualGraphToMssl(VisualGraphDoc& doc) {
     res.ok = true;
     res.mssl = doc.compiled_mssl;
     return res;
+}
+
+VisualGraphDoc copyVisualNodes(const VisualGraphDoc& doc, const std::set<std::uint32_t>& ids) {
+    VisualGraphDoc out;
+    out.graph_kind = doc.graph_kind;
+    std::unordered_set<std::uint32_t> taken;
+    for (const auto& n : doc.nodes) {
+        const NodeDef* def = findVisualNodeDef(n.type_id);
+        if (!ids.count(n.id) || !def || def->category == NodeCategory::Output) continue;
+        out.nodes.push_back(n);
+        taken.insert(n.id);
+    }
+    for (const auto& lk : doc.links) if (taken.count(lk.from_node) && taken.count(lk.to_node)) out.links.push_back(lk);
+    return out;
+}
+
+std::set<std::uint32_t> pasteVisualNodes(VisualGraphDoc& doc, const VisualGraphDoc& copied, float dx, float dy) {
+    std::set<std::uint32_t> made;
+    std::unordered_map<std::uint32_t, std::uint32_t> ids;
+    std::unordered_set<std::string> names;      // a value can be exported under a name only once
+    for (const auto& n : doc.nodes) if (const auto name = paramStr(n, "name", ""); !name.empty()) names.insert(name);
+    for (GraphNode n : copied.nodes) {
+        const std::uint32_t id = nextVisualNodeId(doc);
+        ids[n.id] = id;
+        n.id = id;
+        n.x += dx;
+        n.y += dy;
+        for (auto& p : n.params) {
+            if (p.name != "name" || p.str.empty()) continue;
+            std::string stem = p.str;
+            while (stem.size() > 1u && std::isdigit(static_cast<unsigned char>(stem.back()))) stem.pop_back();
+            for (int i = 2; !names.insert(p.str).second; ++i) p.str = stem + std::to_string(i);
+        }
+        doc.nodes.push_back(std::move(n));
+        made.insert(id);
+    }
+    for (const auto& lk : copied.links)
+        if (ids.count(lk.from_node) && ids.count(lk.to_node))
+            doc.links.push_back({nextVisualLinkId(doc), ids[lk.from_node], lk.from_pin, ids[lk.to_node], lk.to_pin});
+    return made;
+}
+
+bool visualNodeFits(const NodeDef& def, std::string_view graph_kind) noexcept {
+    const std::string_view t = def.type_id;
+    if (def.category == NodeCategory::Output) return false;     // a graph has its output from the start
+    if (graph_kind != "sdf3d") return def.category != NodeCategory::Shape3D && (def.category != NodeCategory::Picture || graph_kind == "shader_post") &&
+                                      (t != "sample_post" || graph_kind == "shader_post");
+    return def.category == NodeCategory::Shape3D || def.category == NodeCategory::Music ||
+           (def.category == NodeCategory::Math && t != "vec2_split" && t != "vec2_make") || t == "time" || t == "audio" || t == "float_const";
 }
 
 VisualGraphDoc makeStarterDrawGraph() {
@@ -554,6 +1085,43 @@ VisualGraphDoc makeStarterPostGraph() {
     return doc;
 }
 
+VisualGraphDoc makeStarterObjectGraph() {
+    VisualGraphDoc doc;
+    doc.name = "pulsing_gem";
+    doc.graph_kind = "sdf3d";
+    const auto add = [&](std::uint32_t id, const char* type_id, float x, float y) -> GraphNode& {
+        doc.nodes.push_back(makeVisualNode(id, type_id, x, y));
+        return doc.nodes.back();
+    };
+    const auto set = [](GraphNode& n, std::string_view name, float v) { for (auto& p : n.params) if (p.name == name) p.num[0] = v; };
+    const auto choose = [](GraphNode& n, std::string_view name, const char* v) { for (auto& p : n.params) if (p.name == name) p.str = v; };
+    const auto link = [&](std::uint32_t fn, std::uint32_t fp, std::uint32_t tn, std::uint32_t tp) {
+        doc.links.push_back({nextVisualLinkId(doc), fn, fp, tn, tp});
+    };
+    add(1, "beat_pulse", 40.0f, 40.0f);
+    add(2, "material3d", 40.0f, 170.0f);
+    auto& gold = add(3, "material3d", 40.0f, 270.0f);
+    choose(gold, "style", "metal");
+    for (auto& p : gold.params) if (p.name == "color") p.num = {1.0f, 0.78f, 0.42f, 1.0f};
+    auto& gem = add(4, "shape3d", 280.0f, 90.0f);
+    choose(gem, "shape", "octahedron");
+    set(gem, "size", 0.7f);
+    auto& ring = add(5, "shape3d", 280.0f, 260.0f);
+    choose(ring, "shape", "torus");
+    set(ring, "size", 1.0f);
+    set(ring, "detail", 0.07f);
+    add(6, "time", 280.0f, 420.0f);
+    set(add(7, "math", 510.0f, 420.0f), "b", 40.0f);
+    auto& both = add(8, "combine3d", 520.0f, 140.0f);
+    choose(both, "how", "union");
+    add(9, "transform3d", 760.0f, 140.0f);
+    add(10, "output_object", 1000.0f, 180.0f);
+    link(2, 0, 4, 3); link(3, 0, 5, 3); link(4, 0, 8, 0); link(5, 0, 8, 1); link(8, 0, 9, 0);
+    link(1, 1, 9, 7); link(6, 0, 7, 0); link(7, 0, 9, 5); link(9, 0, 10, 0);
+    compileVisualGraphToMssl(doc);
+    return doc;
+}
+
 bool saveVisualGraphCask(const std::string& path, VisualGraphDoc& doc, std::string& err) {
     if (doc.compiled_mssl.empty()) {
         const auto cr = compileVisualGraphToMssl(doc);
@@ -577,6 +1145,11 @@ bool loadVisualGraphCask(const std::string& path, VisualGraphDoc& out_doc, std::
         return false;
     }
     out_doc = std::move(r.value());
+    // Nodes have got more settings since. They start at what was used before.
+    for (auto& n : out_doc.nodes)
+        if (const NodeDef* def = findVisualNodeDef(n.type_id))
+            for (const auto& p : def->default_params)
+                if (!findParam(n, p.name)) n.params.push_back(p);
     return true;
 }
 

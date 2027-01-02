@@ -40,6 +40,7 @@ private:
     void voiceChoice(melovio::state::Track& t, VocalEditorActions& actions);
     void personaSettings(melovio::state::Track& t);
     void voiceControls(melovio::state::Track& t);
+    void retuneSettings(melovio::state::Track& t);
     void soundSettings(melovio::state::Track& t);
     void ensembleSettings(melovio::state::Track& t);
     void noteSettings(melovio::state::Track& t);

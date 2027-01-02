@@ -1,4 +1,5 @@
 #include "DslDocs.hpp"
+#include "../app/Skin.hpp"
 
 #include "Widgets.hpp"
 #include "../app/Theme.hpp"
@@ -146,9 +147,11 @@ const std::vector<DocSection>& maslSections() {
             {"Envelopes & event timing", "Envelopes: audio_level, bass, audio_mid, audio_high, beat. pulse() / since_last() run in O(log N).",
              "audio \"track.mp3\"\nlet kicks  = load_csv(\"data/kicks.csv\", col: \"t\")\nlet lyrics = load_srt(\"subs.srt\", col: \"text\")\nlet k  = pulse(global_time, kicks, 0.14)\nlet dt = since_last(global_time, kicks)"},
         }},
-        {"11. Math, Easing, Springs & Keyframes", "17 easing curves plus damped spring physics and keyframe timelines.", {
+        {"11. Math, Easing, Springs & Keyframes", "17 easing curves, curves of your own, damped spring physics and keyframe timelines.", {
             {"Easing & keyframes", "Eases: linear, sine_*, quad_*, cubic_*, quint_*, back_out/inout, elastic_out, bounce_out.",
              "let p = spring(time - 0.15, 3.0, 0.48)\nlet e = ease(clamp(time / 1.2, 0.0, 1.0), quint_out)\nlet v = keyframes(0.0: 0, 0.5: 120 ease cubic_out, 1.0: 100)"},
+            {"Curves of your own", "ease bezier(x1, y1, x2, y2) works wherever an easing does, like CSS's cubic-bezier(). x1 and x2 are from 0 to 1. In the Timeline's Curves view, choose the keyframe and drag the two handles.",
+             "let x = keyframes(0s: 0, 1.2s: 640 ease bezier(0.34, 1.4, 0.64, 1), 2s: 600)\nlet y = 0 -> 200 over 0s..1s ease bezier(0.4, 0, 0.2, 1)"},
         }},
         {"12. Post-Processing & Custom GLSL (v0.7)", "In MASL 0.7+, post {} inside a layer {} affects only that layer! trail() is shot-only.", {
             {"Built-in post passes", "bloom, vignette, grain, contrast, zoom_blur, glitch, grade, halftone_post, trail, refract, chromatic_shift, blur, posterize, threshold, letterbox.",
@@ -174,8 +177,12 @@ const std::vector<DocSection>& msslSections() {
             {"Audio-reactive values", "audio_level, bass, mid, high, and beat envelope bindings from MASL/Melovio.",
              "let pulse = 0.5 + 0.5 * clamp(bass, 0.0, 1.0)"},
         }},
+        {"Values in the Inspector", "Every param and color of a shader has a control in the Inspector.", {
+            {"Sliders", "A range in a comment after a param makes a slider of it.",
+             "param speed: 1.8    // 0..5\nparam zoom: 1.0     // 0.5..4\ncolor glow: #38D9C8"},
+        }},
         {"3. Helper Functions & Palette", "MASL-compatible math, color, and 2D SDF helpers.", {
-            {"Colors & SDF helpers", "rgb(), rgba(), hsv(), with_alpha(), sdf_circle(), sdf_box(), sdf_ring(), ease(), noise(), fbm().",
+            {"Colors & SDF helpers", "rgb(), rgba(), hsv(), with_alpha(), sdf_circle(), sdf_box(), sdf_ring(), sdf_line(), hash(), noise(), fbm(), voronoi(). GLSL's own functions work as well.",
              "let ring = sdf_ring(uv - vec2(0.5, 0.5), r: 0.25, width: 0.02)\nlet col = with_alpha(#9678FF, smoothstep(0.02, 0.0, ring))"},
         }},
     };
@@ -189,10 +196,14 @@ const std::vector<DocSection>& msObj3DSections() {
              "object \"crystal_totem\" {\n  material accent { color: #9678FF, style: toon, glow: 0.45 }\n\n  smooth_union(k: 0.18) {\n    box(size: (0.8, 1.2, 0.8), round: 0.12)\n    translate(0.0, 0.85, 0.0) {\n      sphere(r: 0.45)\n    }\n  }\n}"},
         }},
         {"2. Primitives & Booleans", "Exact and smooth SDF operations inspired by MASL block syntax.", {
-            {"Primitives", "box, rounded_box, sphere, cylinder, torus, cone, capsule, plane, ellipsoid, octahedron, extrude, revolve.",
-             "torus(major: 1.0, minor: 0.22)\ncapsule(h: 1.2, r: 0.25)"},
-            {"CSG & domain ops", "union, smooth_union, subtract, smooth_subtract, intersect, repeat, mirror, twist, bend, displace.",
+            {"Primitives", "box, rounded_box, sphere, cylinder, torus, cone, capsule, plane, ellipsoid, octahedron, hex_prism, tri_prism, capped_cone, round_cone, link.",
+             "torus(major: 1.0, minor: 0.22)\ncapsule(h: 1.2, r: 0.25)\nround_cone(r1: 0.4, r2: 0.15, h: 0.7)\nlink(length: 0.5, major: 0.3, minor: 0.1)"},
+            {"Flat shapes made solid", "circle, rect, polygon and star inside extrude (pulled along z) or revolve (turned around y).",
+             "extrude(h: 0.3) {\n  star(r: 0.6, points: 5, inner: 0.45)\n}\nrevolve(offset: 0.5) {\n  rect(w: 0.1, h: 0.6, round: 0.03)\n}"},
+            {"CSG & domain ops", "union, smooth_union, subtract, smooth_subtract, intersect, repeat, mirror, twist, bend, displace, noise.",
              "subtract {\n  sphere(r: 0.9)\n  box(size: (0.7, 0.7, 1.6))\n}\nrotate(0, time * 45, 0) {\n  octahedron(r: 0.6)\n}"},
+            {"Numbers that differ", "Inside repeat, id.x, id.y and id.z count the copies. hash(n) is a fixed random number for n, noise(t) moves smoothly. Values: time, beat, audio, bass, mid, high, pi.",
+             "repeat(period: (1.2, 0, 1.2)) {\n  box(size: (0.8, 0.4 + hash(id.x * 7 + id.z) + bass, 0.8), round: 0.05)\n}"},
         }},
     };
     return kSections;
@@ -201,8 +212,12 @@ const std::vector<DocSection>& msObj3DSections() {
 const std::vector<DocSection>& msScene3DSections() {
     static const std::vector<DocSection> kSections = {
         {"1. 3D SDF Scenes (.msscene)", "Compose .msobj objects, camera3d, lights, sky, and fog using MASL-style syntax.", {
-            {"Scene template", "Import .msobj modules and place animated instances driven by time, beat, or keyframes().",
+            {"Scene template", "Import .msobj modules and place animated instances driven by time, beat or the song's loudness. In the 3D view, click the dot of an object and drag its arrows to move it.",
              "import \"crystal_totem.msobj\"\n\nscene \"stage_01\" {\n  sky { top: #0B0C0F, bottom: #1A1C22 }\n  fog { color: #131418, density: 0.06 }\n\n  camera3d main { pos: (0, 1.6, 4.5), target: (0, 0.4, 0), fov: 50 }\n  light key { kind: directional, dir: (-0.5, 0.8, 0.4), color: #ECEFF5 }\n  light rim { kind: point, pos: (2.2, 1.4, -1.8), color: #38D9C8 }\n\n  place crystal_totem {\n    pos: (0, sin(time * 2.0) * 0.15, 0)\n    rot: (0, time * 30, 0)\n  }\n}"},
+        }},
+        {"Camera and sky", "Any number may be a calculation with time or beat.", {
+            {"Moving camera, tone mapping", "tonemap: aces keeps bright light from burning out.",
+             "sky { top: #30405A, bottom: #C8B8A8, tonemap: aces }\ncamera3d main { pos: (sin(time * 0.3) * 5, 1.6, cos(time * 0.3) * 5), target: (0, 0.4, 0), fov: 50 - beat * 3 }"},
         }},
         {"2. Using in .masl", "Composite any .msscene inside a MASL 1.0 layer with normal blend modes, clip {}, and post {}.", {
             {"scene3d() layer call", "Renders the raymarched SDF scene directly inside the shot pipeline.",
@@ -212,15 +227,35 @@ const std::vector<DocSection>& msScene3DSections() {
     return kSections;
 }
 
+const std::vector<DocSection>& themeSections() {
+    static const std::vector<DocSection> kSections = {
+        {"1. Themes (.mstyle, .mtheme)", "A .mstyle file is a theme as text. The theme editor packs it with its fonts, images and shader into one .mtheme file for others. While a .mstyle file is chosen, saving it changes the window at once.", {
+            {"A whole theme", "Everything may be left out. background, text and accent are enough, the other colors follow from them.", "theme \"Night Fair\" {\n  author = \"You\"\n  about = \"Lanterns in the dark\"\n}\npalette { lamp = #FF9A5A }\ncolors {\n  background = #160C22\n  text = #FFF0E4\n  accent = lamp\n  violet = turn(lamp, -90)\n}\nshape { rounding = 12  field_rounding = 9  window_opacity = 80% }\nfonts { ui = \"Rounded.ttf\", 16 }\nimages {\n  background = \"fair.png\", fit: cover, opacity: 60%\n  shader = \"stars.mssl\", opacity: 40%\n  logo = \"logo.png\"\n}"},
+        }},
+        {"2. Making colors", "Colors may be calculated from others.", {
+            {"Functions", "mix, lighten, darken, saturate, desaturate, turn (the hue, in degrees), alpha, contrast, rgb, hsl.", "palette {\n  sea = #0E7C86\n  foam = mix(sea, #FFFFFF, 70%)\n  deep = darken(sea, 25%)\n  other = turn(sea, 180)\n  veil = alpha(sea, 40%)\n  on_sea = contrast(sea)\n}"},
+        }},
+        {"3. From the command line", "For checking and packing without the window.", {
+            {"Check and pack", "Mistakes are shown with their line. --safe-theme starts with the built-in theme, and Ctrl+Shift+F12 goes back to it in the app.",
+             "melovio_studio --check-theme my.mstyle\nmelovio_studio --pack-theme my.mstyle my.mtheme\nmelovio_studio --safe-theme"},
+        }},
+    };
+    return kSections;
+}
+
 const std::vector<DocSection>& msVsmSections() {
     static const std::vector<DocSection> kSections = {
         {"1. Visual Node Graph Format (.msvsm)", "Saved as forward-compatible Cask v1 binary data (atomic writes, CRC-32 checksum, LZ77 compression).", {
             {"Schema (stable across future node packs)", "Generic Node/Param/Link records let Melovio Studio add new node types without breaking existing .msvsm files.",
-             "// Logical Cask v1 schema stored inside .msvsm:\nstruct VisualGraph {\n  uint32_t version = 1;\n  string   graph_kind;    // \"shader_draw\", \"shader_post\", \"audio_mod\", \"sdf3d\"\n  vector<Node> nodes;     // id, type_id, x, y, vector<Param>\n  vector<Link> links;     // from_node, from_pin, to_node, to_pin\n  string   compiled_mssl; // ready-to-compile MASL-style shader output\n}"},
+             "// Logical Cask v1 schema stored inside .msvsm:\nstruct VisualGraph {\n  uint32_t version = 1;\n  string   graph_kind;    // \"shader_draw\", \"shader_post\", \"sdf3d\"\n  vector<Node> nodes;     // id, type_id, x, y, vector<Param>\n  vector<Link> links;     // from_node, from_pin, to_node, to_pin\n  string   compiled_mssl; // ready-to-compile MASL-style shader output\n}"},
         }},
-        {"2. Why Cask + compiled_mssl?", "Fast binary persistence for node layouts plus instant text shader interop.", {
-            {"Eject to .mssl", "Visual graphs compile straight to plain-text .mssl (Git-friendly). Edit the graph visually in the Node Graph panel or eject to .mssl code anytime.",
-             "// .msvsm -> compiles to .mssl -> transpiles to GLSL 330\n// Phase 2 adds interactive pin wiring, search palette & live preview."},
+        {"2. Working with nodes", "New makes a shader, an effect on the whole picture, or a 3D object.", {
+            {"Mouse and keys", "Space, a double click or a right click on the empty area lists the nodes: type to search. A wire that is dropped on the empty area lists only what fits and connects it. A right click on an input takes its wire off.",
+             "Drag on empty area    choose several nodes\nShift or Ctrl+click   add to the choice\nCtrl+C, X, V, D       copy, cut, paste, duplicate\nDelete                remove\nF                     show the whole graph\nMiddle button, Alt    move the view\nWheel                 zoom"},
+            {"Sliders for others", "Give a Float / Param node a name and a range from min to max. In the finished shader it is a param with a slider in the Inspector.",
+             "param wave_speed: 2.2 // 0.0..5.0"},
+            {"From graph to text", "Make .mssl or Make .msobj opens the code that the graph stands for. Changes there do not go back into the graph.",
+             "// .msvsm -> .mssl (shaders) or .msobj (3D)"},
         }},
     };
     return kSections;
@@ -242,6 +277,7 @@ const std::vector<DocSection>& sectionsForLang(DslDocLang lang) {
         case DslDocLang::MsObj3D:     return msObj3DSections();
         case DslDocLang::MsScene3D:   return msScene3DSections();
         case DslDocLang::MsVsm:       return msVsmSections();
+        case DslDocLang::Theme:       return themeSections();
         case DslDocLang::Masl:
         default:                      return maslSections();
     }
@@ -253,6 +289,7 @@ const char* titleForLang(DslDocLang lang) {
         case DslDocLang::Mssl:        return "MSSL Shader Reference (.mssl)";
         case DslDocLang::MsObj3D:     return "3D SDF Object Reference (.msobj)";
         case DslDocLang::MsScene3D:   return "3D SDF Scene Reference (.msscene)";
+        case DslDocLang::Theme:       return "Theme Reference (.mstyle, .mtheme)";
         case DslDocLang::MsVsm:       return "Visual Graph Reference (.msvsm · Cask)";
         case DslDocLang::Masl:
         default:                      return "MASL v1.0 Reference (.masl)";
@@ -280,7 +317,9 @@ void renderDocEntries(DslDocLang lang,
             : ImGuiTreeNodeFlags_DefaultOpen;
         if (ImGui::CollapsingHeader(sec.title, tflags)) {
             if (sec.note && sec.note[0]) {
-                ImGui::TextDisabled("%s", sec.note);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::TextWrapped("%s", sec.note);
+                ImGui::PopStyleColor();
             }
             for (const auto& e : sec.entries) {
                 if (!entryMatches(sec, e, search_filter)) continue;
@@ -289,7 +328,7 @@ void renderDocEntries(DslDocLang lang,
                 ImGui::TextColored(melovio::app::palette::kAccentKeyframe, "%s", e.heading);
                 if (e.summary && e.summary[0]) ImGui::TextWrapped("%s", e.summary);
 
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.059f, 0.075f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, skin4(0.055f, 0.059f, 0.075f, 1.0f));
                 ImGui::BeginChild("##code", ImVec2(-1.0f, 0.0f),
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
                                   ImGuiWindowFlags_HorizontalScrollbar);
@@ -344,6 +383,7 @@ void renderUnifiedDslDocs(const char* id,
         {DslDocLang::MsScene3D,   ".msscene"},
         {DslDocLang::MsVsm,       ".msvsm"},
         {DslDocLang::WauvioScore, "Score"},
+        {DslDocLang::Theme,       "Themes"},
     };
 
     ImGui::BeginChild(id, size, ImGuiChildFlags_Borders);
@@ -353,9 +393,9 @@ void renderUnifiedDslDocs(const char* id,
         const ImVec4 acc = (kPills[i].lang == DslDocLang::WauvioScore)
             ? melovio::app::palette::kAccentPrimary
             : melovio::app::palette::kAccentAnimate;
-        ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImVec4(acc.x * 0.35f, acc.y * 0.35f, acc.z * 0.35f, 1.0f)
-                                                   : ImVec4(0.137f, 0.149f, 0.184f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.95f, 0.96f, 0.98f, 1.0f)
+        ImGui::PushStyleColor(ImGuiCol_Button, sel ? melovio::app::accentFill(acc)
+                                                   : skin4(0.137f, 0.149f, 0.184f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, sel ? skin4(0.95f, 0.96f, 0.98f, 1.0f)
                                                  : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         if (ImGui::SmallButton(kPills[i].label)) active_lang = kPills[i].lang;
         ImGui::PopStyleColor(2);

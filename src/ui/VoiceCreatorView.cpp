@@ -1,4 +1,5 @@
 #include "VoiceCreatorView.hpp"
+#include "../app/Skin.hpp"
 #include "VoicebankEulaModal.hpp"
 #include "Widgets.hpp"
 
@@ -28,7 +29,8 @@ VoiceCreatorView::VoiceCreatorView(melovio::app::Studio& studio, melovio::engine
     : studio_(studio)
     , vocal_worker_(vocal_worker)
     , apply_(std::move(apply))
-    , voice_(melovio::format::makeMvcFromBase("yune")) {
+    , voice_(melovio::format::makeMvcFromBase("yune"))
+    , retune_(studio) {
     syncBuffersFromVoice();
 }
 
@@ -126,7 +128,7 @@ void VoiceCreatorView::applyToTrack() {
 
 void VoiceCreatorView::render() {
     namespace files = melovio::app::files;
-    if (!ImGui::Begin("Melovio Voice Creator (.mvc)")) {
+    if (!ImGui::Begin("Voice Creator###Melovio Voice Creator (.mvc)")) {
         ImGui::End();
         return;
     }
@@ -174,7 +176,7 @@ void VoiceCreatorView::render() {
 
     if (!status_msg_.empty()) {
         const bool is_err = (status_msg_.find("failed") != std::string::npos);
-        const ImVec4 col = is_err ? ImVec4(0.95f, 0.38f, 0.38f, 1.0f) : ImVec4(0.45f, 0.86f, 0.72f, 1.0f);
+        const ImVec4 col = is_err ? skin4(0.95f, 0.38f, 0.38f, 1.0f) : skin4(0.45f, 0.86f, 0.72f, 1.0f);
         ImGui::TextColored(col, "%s", status_msg_.c_str());
     }
 
@@ -197,11 +199,11 @@ void VoiceCreatorView::render() {
     ImGui::EndDisabled();
     ImGui::SameLine(0.0f, 12.0f);
     if (voice_.base_voice_id.empty() && voice_.embedded_base_wvc.empty()) {
-        ImGui::TextColored(ImVec4(0.48f, 0.85f, 0.65f, 1.0f),
+        ImGui::TextColored(skin4(0.48f, 0.85f, 0.65f, 1.0f),
                            "Mode: Scratch-Built Clean .mvc (%zu style overrides)",
                            voice_.style_overrides.size());
     } else if (!voice_.embedded_base_wvc.empty()) {
-        ImGui::TextColored(ImVec4(0.55f, 0.78f, 0.96f, 1.0f),
+        ImGui::TextColored(skin4(0.55f, 0.78f, 0.96f, 1.0f),
                            "Mode: Converted from .wvc (%zu style overrides)",
                            voice_.style_overrides.size());
     } else {
@@ -214,6 +216,12 @@ void VoiceCreatorView::render() {
     // ---- Two-Column Sculptor Layout ----
     if (ImGui::BeginTable("##MvcLayout", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableNextColumn();
+
+        if (ImGui::CollapsingHeader("Retune", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::PushID("retune");
+            if (retune_.render(voice_)) syncBuffersFromVoice();
+            ImGui::PopID();
+        }
 
         if (ImGui::CollapsingHeader("1. Identity & Metadata", ImGuiTreeNodeFlags_DefaultOpen)) {
             if (ImGui::InputText("Voice ID", id_buf_, sizeof(id_buf_))) voice_.id = id_buf_;
@@ -252,8 +260,8 @@ void VoiceCreatorView::render() {
         const ImVec2 plot_sz(ImGui::GetContentRegionAvail().x, 190.0f);
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p0, ImVec2(p0.x + plot_sz.x, p0.y + plot_sz.y), IM_COL32(16, 19, 25, 255), 4.0f);
-        dl->AddRect(p0, ImVec2(p0.x + plot_sz.x, p0.y + plot_sz.y), IM_COL32(55, 62, 78, 255), 4.0f);
+        dl->AddRectFilled(p0, ImVec2(p0.x + plot_sz.x, p0.y + plot_sz.y), skin32(16, 19, 25, 255), 4.0f);
+        dl->AddRect(p0, ImVec2(p0.x + plot_sz.x, p0.y + plot_sz.y), skin32(55, 62, 78, 255), 4.0f);
 
         auto toPlot = [&](float f1, float f2) -> ImVec2 {
             const float nx = 1.0f - std::clamp((f2 - 600.f) / 2400.f, 0.0f, 1.0f);
@@ -268,16 +276,16 @@ void VoiceCreatorView::render() {
         // Connect vowel polygon i-e-a-o-u-i
         static constexpr int kOrder[6] = {1, 3, 0, 4, 2, 1};
         for (int k = 0; k < 5; ++k) {
-            dl->AddLine(pts[kOrder[k]], pts[kOrder[k + 1]], IM_COL32(82, 188, 212, 180), 1.8f);
+            dl->AddLine(pts[kOrder[k]], pts[kOrder[k + 1]], skin32(82, 188, 212, 180), 1.8f);
         }
         for (int v = 0; v < 5; ++v) {
-            dl->AddCircleFilled(pts[v], 6.0f, IM_COL32(236, 102, 158, 255));
+            dl->AddCircleFilled(pts[v], 6.0f, skin32(236, 102, 158, 255));
             char lbl[48];
             std::snprintf(lbl, sizeof(lbl), "%s %.0f/%.0f", kVowelNames[v],
                           resolved.model.vowel[v].f1, resolved.model.vowel[v].f2);
             const float label_w = ImGui::CalcTextSize(lbl).x;
             const float label_x = pts[v].x + 8.f + label_w > p0.x + plot_sz.x ? pts[v].x - 8.f - label_w : pts[v].x + 8.f;
-            dl->AddText(ImVec2(label_x, pts[v].y - 7.f), IM_COL32(230, 238, 250, 255), lbl);
+            dl->AddText(ImVec2(label_x, pts[v].y - 7.f), skin32(230, 238, 250, 255), lbl);
         }
         ImGui::Dummy(plot_sz);
 

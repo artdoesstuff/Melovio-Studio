@@ -12,9 +12,9 @@ C++20 Digital Audio Workstation built with **Wauvio-CPP**, **SDL3**, **Dear ImGu
 | **Sound** | Sound designer with editable `.wsfx` recipes, the emoji sounds, and scenes made from a sentence ("rainy street at night") |
 | **Mix** | Effects with undo for every knob, sidechain, vocoder, and smart ducking that makes room for the voice |
 | **Master** | Audio editor, spectrogram, live meters, mastering, analysis (loudness, tempo, key, chords), and the check for Wauvio's watermark |
-| **Animate** | MASL animation in time with the music |
+| **Animate** | MASL animation in time with the music: scripts, shaders, 3D scenes and node graphs, with a keyframe timeline and video export |
 
-Ctrl+1 to Ctrl+8 change the tab. Exports go through the same mixer as playback.
+Ctrl+1 to Ctrl+8 change the tab, Ctrl+K finds any command by name, and F1 lists the shortcuts. Exports go through the same mixer as playback.
 
 ## Files
 | File | |
@@ -22,9 +22,41 @@ Ctrl+1 to Ctrl+8 change the tab. Exports go through the same mixer as playback.
 | `.mvp` | Projects. Studio also opens those of older versions and of Wauvio, and leaves such files as they are: saving asks for a new name. File > Export for Wauvio writes a `.mvp` for Wauvio and lists what does not fit into it |
 | `.wscore`, `.mid` | Open, or export the project as one |
 | `.wav`, `.flac`, `.mp3`, `.ogg` | Export, with stems and mastering. Everything but WAV needs FFmpeg |
+| `.masl`, `.mssl`, `.msobj`, `.msscene`, `.msvsm` | Animations, shaders, 3D objects, 3D scenes and node graphs. Video export (`.mp4`, `.webm`) needs FFmpeg |
+| `.mstyle`, `.mtheme` | Themes as text, and packed with their fonts and images |
 | `.wsfx`, `.wscene`, `.winst`, `.wcp`, `.wgp`, `.sf2` | Wauvio's sound, scene, instrument, chord and genre files, and SoundFonts |
 
 Most of them can also be dropped onto the window.
+
+## Themes
+A theme is a text file, `.mstyle`. View > Theme makes one and opens an editor for it, and while it is chosen, saving the file changes the window at once.
+
+```
+theme "Night Fair" { author = "You" }
+palette { lamp = #FF9A5A }
+colors {
+  background = #160C22
+  text = #FFF0E4
+  accent = lamp
+  violet = turn(lamp, -90)
+}
+shape { rounding = 12  window_opacity = 80% }
+fonts { ui = "Rounded.ttf", 16 }
+images { background = "fair.png", fit: cover, opacity: 60% }
+```
+
+Colors that are left out follow from those that are there. A shader (`.mssl`) can be the background, too. To give a theme to others, the editor packs it with its fonts and images into one `.mtheme` file, which opens by being dropped onto the window. The reference in the Animate tab, under Themes, explains the rest.
+
+```bash
+melovio_studio --check-theme my.mstyle             # shows mistakes with their line
+melovio_studio --pack-theme my.mstyle my.mtheme
+melovio_studio --safe-theme                        # starts with the built-in theme
+```
+
+Ctrl+Shift+F12 goes back to the built-in theme if one cannot be read.
+
+## Discord
+Edit > Preferences has a switch that shows in your Discord status which tab you work in and for how long. It is off at first, needs Discord's desktop app, and leaves out the name of the project unless you turn that on, too.
 
 ## Repository layout
 - `src/engine`, `src/dsp`: audio engine, mixer, renderers, export
@@ -32,7 +64,7 @@ Most of them can also be dropped onto the window.
 - `src/app`, `src/ui`: window and screens
 - `src/voice`: `.mvc` voices, and where voices are looked for
 - `tests/`: tests that need no window
-- `third_party/`: Wauvio 2.22.0, Cask and MASL v0.7.1 (vendored). SDL3, Dear ImGui, `stb` and `miniaudio` are fetched by CMake
+- `third_party/`: Wauvio 2.23.0, Cask and MASL 1.0 (vendored). SDL3, Dear ImGui, `stb` and `miniaudio` are fetched by CMake
 
 ## Building
 

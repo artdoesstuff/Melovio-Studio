@@ -10,6 +10,7 @@ public:
 
     /// A bar at the top edge of the window. True when the audio settings are asked for.
     bool render();
+    void toggleMetronome();
 
 private:
     melovio::app::Studio& studio_;
@@ -18,7 +19,6 @@ private:
     bool loop_enabled_ = false;
     bool metronome_enabled_ = true;
     float metronome_gain_ = 0.7f;
-    bool test_tone_enabled_ = false;
 };
 
 } // namespace melovio::ui

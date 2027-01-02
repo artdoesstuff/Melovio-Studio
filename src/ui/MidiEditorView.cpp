@@ -1,4 +1,5 @@
 #include "MidiEditorView.hpp"
+#include "../app/Skin.hpp"
 
 #include "Widgets.hpp"
 
@@ -82,7 +83,7 @@ void MidiEditorView::deleteSelectedNote() {
 
 MidiEditorActions MidiEditorView::render() {
     MidiEditorActions actions{};
-    if (!ImGui::Begin("MIDI Piano Roll")) {
+    if (!ImGui::Begin("Piano Roll###MIDI Piano Roll")) {
         ImGui::End();
         return actions;
     }
@@ -174,9 +175,9 @@ MidiEditorActions MidiEditorView::render() {
 
     ImGui::SameLine();
     if (midi_worker_.isTrackRendering(tr->id)) {
-        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.28f, 1.0f), "Rendering...");
+        ImGui::TextColored(skin4(0.95f, 0.78f, 0.28f, 1.0f), "Rendering...");
     } else {
-        ImGui::TextColored(ImVec4(0.36f, 0.86f, 0.65f, 1.0f), "Ready | %zu notes", tr->midi.notes.size());
+        ImGui::TextColored(skin4(0.36f, 0.86f, 0.65f, 1.0f), "%zu notes", tr->midi.notes.size());
     }
 
     ImGui::Separator();
@@ -257,7 +258,7 @@ MidiEditorActions MidiEditorView::render() {
     const int hover_midi = (hovered && mouse.y >= origin.y + kRulerH) ? yToMidi(mouse.y) : -1;
 
     dl->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
-    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), IM_COL32(17, 19, 25, 255));
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), skin32(17, 19, 25, 255));
 
     // Piano rows
     for (int m = top_midi_; m >= bottom_midi_; --m) {
@@ -267,16 +268,16 @@ MidiEditorActions MidiEditorView::render() {
         const bool bk = isBlackKey(m);
         const bool is_hov_row = (m == hover_midi);
         dl->AddRectFilled(ImVec2(origin.x + kKeyW, y0), ImVec2(origin.x + size.x, y1),
-                          is_hov_row ? IM_COL32(42, 48, 64, 255)
-                                     : (bk ? IM_COL32(20, 22, 29, 255) : IM_COL32(28, 31, 40, 255)));
+                          is_hov_row ? skin32(42, 48, 64, 255)
+                                     : (bk ? skin32(20, 22, 29, 255) : skin32(28, 31, 40, 255)));
         dl->AddLine(ImVec2(origin.x + kKeyW, y1), ImVec2(origin.x + size.x, y1),
-                    (m % 12 == 0) ? IM_COL32(66, 74, 96, 255) : IM_COL32(36, 40, 52, 255), 1.0f);
+                    (m % 12 == 0) ? skin32(66, 74, 96, 255) : skin32(36, 40, 52, 255), 1.0f);
 
         const ImU32 key_col = is_hov_row
             ? (bk ? IM_COL32(68, 84, 114, 255) : IM_COL32(172, 222, 240, 255))
             : (bk ? IM_COL32(26, 28, 36, 255) : IM_COL32(222, 226, 236, 255));
         dl->AddRectFilled(ImVec2(origin.x, y0), ImVec2(origin.x + kKeyW - 1.0f, y1), key_col);
-        dl->AddLine(ImVec2(origin.x, y1), ImVec2(origin.x + kKeyW, y1), IM_COL32(70, 76, 90, 255), 1.0f);
+        dl->AddLine(ImVec2(origin.x, y1), ImVec2(origin.x + kKeyW, y1), skin32(70, 76, 90, 255), 1.0f);
         if (m % 12 == 0 || is_hov_row) {
             const std::string lbl = midiNoteName(m);
             dl->AddText(ImVec2(origin.x + 6.0f, y0 + 1.0f),
@@ -297,15 +298,15 @@ MidiEditorActions MidiEditorView::render() {
             const float bx1 = std::min(origin.x + size.x, secToX(static_cast<double>(bar + 1) * bar_sec));
             if (bx1 > bx0) {
                 dl->AddRectFilled(ImVec2(bx0, origin.y + kRulerH), ImVec2(bx1, origin.y + size.y),
-                                  IM_COL32(255, 255, 255, 7));
+                                  skin32(255, 255, 255, 7));
             }
         }
     }
 
-    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + kRulerH), IM_COL32(26, 30, 40, 255));
+    dl->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + kRulerH), skin32(26, 30, 40, 255));
     if (hover_midi >= 0) {
         const std::string hl = midiNoteName(hover_midi);
-        dl->AddText(ImVec2(origin.x + 8.0f, origin.y + 5.0f), IM_COL32(118, 224, 214, 240), hl.c_str());
+        dl->AddText(ImVec2(origin.x + 8.0f, origin.y + 5.0f), skin32(118, 224, 214, 240), hl.c_str());
     }
 
     const int subdivs = (snap_idx_ == 2) ? 4 : (snap_idx_ == 1 || snap_idx_ == 3) ? 2 : 1;
@@ -322,19 +323,19 @@ MidiEditorActions MidiEditorView::render() {
         if (x >= origin.x + kKeyW - 1.0f) {
             if (is_bar) {
                 dl->AddLine(ImVec2(x, origin.y), ImVec2(x, origin.y + size.y),
-                            IM_COL32(106, 120, 152, 255), 1.6f);
+                            skin32(106, 120, 152, 255), 1.6f);
                 char lbl[32];
                 std::snprintf(lbl, sizeof(lbl), "%lld", static_cast<long long>(b / sig_num + 1));
-                dl->AddText(ImVec2(x + 5.0f, origin.y + 4.0f), IM_COL32(226, 234, 248, 255), lbl);
+                dl->AddText(ImVec2(x + 5.0f, origin.y + 4.0f), skin32(226, 234, 248, 255), lbl);
             } else {
                 dl->AddLine(ImVec2(x, origin.y + kRulerH * 0.55f), ImVec2(x, origin.y + size.y),
-                            IM_COL32(60, 68, 86, 255), 1.0f);
+                            skin32(60, 68, 86, 255), 1.0f);
                 if (beat_px >= 38.0f) {
                     char blbl[32];
                     std::snprintf(blbl, sizeof(blbl), "%lld.%lld",
                                   static_cast<long long>(b / sig_num + 1),
                                   static_cast<long long>(b % sig_num + 1));
-                    dl->AddText(ImVec2(x + 3.0f, origin.y + 6.0f), IM_COL32(138, 148, 170, 210), blbl);
+                    dl->AddText(ImVec2(x + 3.0f, origin.y + 6.0f), skin32(138, 148, 170, 210), blbl);
                 }
             }
         }
@@ -345,13 +346,13 @@ MidiEditorActions MidiEditorView::render() {
                 if (sx >= origin.x + kKeyW && sx <= origin.x + size.x) {
                     const bool is_half = (subdivs == 4 && s == 2);
                     dl->AddLine(ImVec2(sx, origin.y + kRulerH), ImVec2(sx, origin.y + size.y),
-                                is_half ? IM_COL32(46, 52, 66, 255) : IM_COL32(34, 38, 50, 255), 1.0f);
+                                is_half ? skin32(46, 52, 66, 255) : skin32(34, 38, 50, 255), 1.0f);
                 }
             }
         }
     }
     dl->AddLine(ImVec2(origin.x, origin.y + kRulerH),
-                ImVec2(origin.x + size.x, origin.y + kRulerH), IM_COL32(84, 92, 114, 255), 1.0f);
+                ImVec2(origin.x + size.x, origin.y + kRulerH), skin32(84, 92, 114, 255), 1.0f);
 
     // Ruler scrub
     if (hovered && mouse.x >= origin.x + kKeyW && mouse.y >= origin.y && mouse.y <= origin.y + kRulerH &&
@@ -380,29 +381,29 @@ MidiEditorActions MidiEditorView::render() {
         const bool on_resize_edge = is_mouse_over && (mouse.x >= resize_x0);
 
         const bool sel = (n.id == selected_note_id_);
-        const ImU32 fill = sel ? IM_COL32(246, 166, 56, 240)
-                         : is_mouse_over ? IM_COL32(226, 152, 54, 230)
-                                         : IM_COL32(204, 134, 44, 215);
-        dl->AddRectFilled(ImVec2(x0 + 1.0f, y0 + 2.0f), ImVec2(x1 + 1.0f, y1 + 2.0f), IM_COL32(6, 7, 10, 90), 4.0f);
+        const ImU32 fill = sel ? skin32(246, 166, 56, 240)
+                         : is_mouse_over ? skin32(226, 152, 54, 230)
+                                         : skin32(204, 134, 44, 215);
+        dl->AddRectFilled(ImVec2(x0 + 1.0f, y0 + 2.0f), ImVec2(x1 + 1.0f, y1 + 2.0f), skin32(6, 7, 10, 90), 4.0f);
         dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), fill, 4.0f);
         dl->AddRectFilled(ImVec2(x0, y0 + 1.0f), ImVec2(std::min(x1, x0 + 3.5f), y1 - 1.0f),
-                          IM_COL32(255, 236, 178, 220), 2.0f);
+                          skin32(255, 236, 178, 220), 2.0f);
         dl->AddLine(ImVec2(x0 + 3.0f, y0 + 1.0f), ImVec2(std::max(x0 + 3.0f, x1 - 3.0f), y0 + 1.0f),
-                    IM_COL32(255, 244, 210, 95), 1.0f);
+                    skin32(255, 244, 210, 95), 1.0f);
         dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1),
-                    sel ? IM_COL32(255, 250, 232, 255) : IM_COL32(245, 190, 96, 200), 4.0f, 0,
+                    sel ? skin32(255, 250, 232, 255) : skin32(245, 190, 96, 200), 4.0f, 0,
                     sel ? 1.8f : 1.0f);
 
         // Highlight right-edge extend handle when hovered or actively resizing this note
         const bool show_handle = on_resize_edge || (drag_ == Drag::Resize && drag_note_id_ == n.id);
         if (show_handle) {
             dl->AddRectFilled(ImVec2(std::max(x0, x1 - 4.0f), y0 + 1.0f),
-                              ImVec2(x1, y1 - 1.0f), IM_COL32(255, 252, 235, 245), 2.0f);
+                              ImVec2(x1, y1 - 1.0f), skin32(255, 252, 235, 245), 2.0f);
         }
 
         const std::string nn = midiNoteName(n.midi_note);
         if (x1 - x0 > 26.0f) {
-            dl->AddText(ImVec2(x0 + 5.0f, y0 + 1.0f), IM_COL32(24, 18, 10, 255), nn.c_str());
+            dl->AddText(ImVec2(x0 + 5.0f, y0 + 1.0f), skin32(24, 18, 10, 255), nn.c_str());
         }
 
         if (is_mouse_over) {
@@ -426,6 +427,10 @@ MidiEditorActions MidiEditorView::render() {
             }
         }
     }
+
+    if (tr->midi.notes.empty())
+        emptyState(ImVec2(origin.x + kKeyW, origin.y + kRulerH), ImVec2(origin.x + size.x, origin.y + size.y), "No notes yet",
+                   "Click to add a note and drag its right edge to make it longer. Or drop a MIDI file here.");
 
     dl->PopClipRect(); // end grid notes clip rect
 
@@ -498,11 +503,11 @@ MidiEditorActions MidiEditorView::render() {
     const float ph_x = secToX(playhead_sec);
     if (ph_x >= origin.x + kKeyW && ph_x <= origin.x + size.x) {
         dl->AddLine(ImVec2(ph_x, origin.y), ImVec2(ph_x, origin.y + size.y),
-                    IM_COL32(72, 232, 210, 240), 2.0f);
+                    skin32(72, 232, 210, 240), 2.0f);
         dl->AddTriangleFilled(ImVec2(ph_x - 5.5f, origin.y),
                               ImVec2(ph_x + 5.5f, origin.y),
                               ImVec2(ph_x, origin.y + 9.0f),
-                              IM_COL32(72, 232, 210, 255));
+                              skin32(72, 232, 210, 255));
     }
 
     dl->PopClipRect();

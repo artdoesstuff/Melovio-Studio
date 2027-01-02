@@ -7,7 +7,7 @@
 
 namespace melovio::ui {
 
-enum class DslDocLang { WauvioScore, Masl, Mssl, MsObj3D, MsScene3D, MsVsm };
+enum class DslDocLang { WauvioScore, Masl, Mssl, MsObj3D, MsScene3D, MsVsm, Theme };
 
 /// Renders searchable in-app documentation for a single DSL format with Copy & Insert buttons.
 void renderDslDocs(const char* id,

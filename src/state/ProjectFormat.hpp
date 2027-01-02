@@ -79,6 +79,37 @@ struct Track {
     state::MidiTrackData midi;
 };
 
+/// What came after Studio 1.3, by name, so that new settings no longer need a new layout. Names that a version doesn't know
+/// are left alone.
+struct Extra {
+    std::int32_t track = -1;            ///< index in Document::tracks; -1 = the whole project
+    std::string name;                   ///< for example "retune.intensity"
+    double number = 0.0;
+    std::string text;
+};
+
+struct Document {
+    std::uint32_t schema_version = 8u;
+    std::string name;
+    double bpm = 120.0;
+    std::int32_t time_sig_num = 4;
+    std::int32_t time_sig_den = 4;
+    std::uint32_t sample_rate = 48000u;
+    float master_gain = 0.85f;
+    float smart_duck = 0.0f;
+    std::vector<Asset> assets;
+    std::vector<Track> tracks;
+    std::vector<state::FxSlotState> master_fx_chain;
+    state::MasterData mastering;
+    std::string score_text;
+    std::string score_dir;
+    state::MaslAnimationState masl;
+    state::ExportMetadata export_metadata;
+    std::vector<Extra> extras;
+};
+
+/// Studio 1.2.1's to 1.3.1's layout (schema v7).
+namespace studio_v7 {
 struct Document {
     std::uint32_t schema_version = 7u;
     std::string name;
@@ -97,6 +128,7 @@ struct Document {
     state::MaslAnimationState masl;
     state::ExportMetadata export_metadata;
 };
+} // namespace studio_v7
 
 /// Studio 1.2's layout (schema v6), kept for seamless upgrades.
 namespace studio_v6 {
@@ -239,7 +271,11 @@ MELOVIO_CASK_STRUCT(melovio::project::Asset, "melovio.Asset",
 MELOVIO_CASK_STRUCT(melovio::project::Track, "melovio.Track",
                     name, type, color, gain, pan, mute, solo, record_arm, in_front, send_reverb, send_delay, clips, fx_chain,
                     vocoder_voice, vocoder, sidechain_key, sidechain, vocal, midi)
+MELOVIO_CASK_STRUCT(melovio::project::Extra, "melovio.Extra", track, name, number, text)
 MELOVIO_CASK_STRUCT(melovio::project::Document, "melovio.Project",
+                    schema_version, name, bpm, time_sig_num, time_sig_den, sample_rate, master_gain, smart_duck, assets, tracks,
+                    master_fx_chain, mastering, score_text, score_dir, masl, export_metadata, extras)
+MELOVIO_CASK_STRUCT(melovio::project::studio_v7::Document, "melovio.Project",
                     schema_version, name, bpm, time_sig_num, time_sig_den, sample_rate, master_gain, smart_duck, assets, tracks,
                     master_fx_chain, mastering, score_text, score_dir, masl, export_metadata)
 

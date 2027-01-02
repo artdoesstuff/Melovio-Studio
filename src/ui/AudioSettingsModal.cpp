@@ -1,4 +1,5 @@
 #include "AudioSettingsModal.hpp"
+#include "../app/Skin.hpp"
 
 #include <imgui.h>
 
@@ -11,8 +12,8 @@ constexpr int kBufferSizes[5] = {64, 128, 256, 512, 1024};
 constexpr const char* kBufferSizeLabels[5] = {"64 frames", "128 frames", "256 frames", "512 frames", "1024 frames"};
 } // namespace
 
-AudioSettingsModal::AudioSettingsModal(melovio::engine::AudioDeviceSDL3& audio)
-    : audio_(audio) {}
+AudioSettingsModal::AudioSettingsModal(melovio::engine::AudioDeviceSDL3& audio, melovio::engine::EngineBridge& engine)
+    : audio_(audio), engine_(engine) {}
 
 void AudioSettingsModal::open() {
     audio_.refreshDeviceLists();
@@ -102,7 +103,7 @@ void AudioSettingsModal::render() {
                     active.sample_rate, active.buffer_frames, latency_ms);
 
         if (!audio_.lastError().empty()) {
-            ImGui::TextColored(ImVec4(0.95f, 0.38f, 0.38f, 1.0f),
+            ImGui::TextColored(skin4(0.95f, 0.38f, 0.38f, 1.0f),
                                "Error: %s", audio_.lastError().c_str());
         }
 
@@ -129,7 +130,10 @@ void AudioSettingsModal::render() {
             audio_.open(cfg);
         }
         ImGui::SameLine();
+        if (ImGui::Button(test_tone_ ? "Stop the test tone" : "Play a test tone")) engine_.setTestToneEnabled(test_tone_ = !test_tone_);
+        ImGui::SameLine();
         if (ImGui::Button("Close")) {
+            if (test_tone_) engine_.setTestToneEnabled(test_tone_ = false);
             ImGui::CloseCurrentPopup();
         }
 

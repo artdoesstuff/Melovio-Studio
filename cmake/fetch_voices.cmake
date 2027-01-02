@@ -1,7 +1,7 @@
 # Downloads Yune's voices from the Wauvio repository to where Studio looks for them:
 #   cmake -P cmake/fetch_voices.cmake
 # They are not part of this repository because VOICEBANK_EULA.md covers them, not the GPL.
-set(WAUVIO_COMMIT c3b123ebe67dffdd24e94efaf7b56b7c0a0f3603) # Wauvio 2.22.0
+set(WAUVIO_COMMIT 54a435a6f18da9ca02a8e4223f061b2194c28e57) # Wauvio 2.23.0
 set(BASE "https://raw.githubusercontent.com/artdoesstuff/Wauvio-CPP/${WAUVIO_COMMIT}/wauvio/vocal")
 set(TARGET "${CMAKE_CURRENT_LIST_DIR}/../third_party/wauvio/wauvio/vocal")
 set(V2 itsuki koharu reiha yune yune-old)

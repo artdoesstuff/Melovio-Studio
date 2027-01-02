@@ -15,6 +15,7 @@
 #include <vector>
 
 struct masl_engine {
+    float live_audio = -1.0f;   // below 0: the levels of the audio file
     std::vector<uint8_t>                         arena_storage;
     masl::FrameArena                             arena;
     masl::FontAtlas                              font_atlas;
@@ -86,6 +87,10 @@ bool masl_set_audio(masl_engine_t* engine, const char* file_path, float offset_s
     engine->audio_override.has_offset = true;
     engine->audio_override.offset_sec = offset_sec;
     return true;
+}
+
+void masl_set_audio_levels(masl_engine_t* engine, float level) {
+    if (engine) engine->live_audio = std::clamp(level, 0.0f, 1.0f);
 }
 
 bool masl_set_audio_offset(masl_engine_t* engine, float offset_sec) {
@@ -230,6 +235,10 @@ const void* masl_eval_frame(masl_engine_t* engine, float time_sec) {
                                     engine->last_error,
                                     &engine->layer_cache)) {
         return nullptr;
+    }
+    if (engine->live_audio >= 0.0f) {
+        auto& p = engine->packet;
+        p.audio_level = p.audio_bass = p.audio_mid = p.audio_high = p.audio_beat = engine->live_audio;
     }
     return &engine->packet;
 }
@@ -785,6 +794,16 @@ void masl_set_sdf3d_preview_camera(masl_engine_t* engine,
     pool[base + 7u] = std::clamp(fov_deg, 15.0f, 120.0f);
     pool[base + 8u] = show_grid ? 1.0f : 0.0f;
     pool[base + 9u] = static_cast<float>(std::clamp(shading_mode, 0, 2));
+}
+
+void masl_set_sdf3d_preview_size(masl_engine_t* engine, uint32_t width, uint32_t height) {
+    if (!engine || engine->sdf3d_p0_pool_base == SIZE_MAX || width == 0u || height == 0u) return;
+    const size_t base = engine->sdf3d_p0_pool_base;
+    if (base < 6u || base > engine->program.f32_pool.size()) return;
+    engine->program.width  = width;
+    engine->program.height = height;
+    engine->program.f32_pool[base - 6u] = float(width);     // the rectangle that the scene is drawn in
+    engine->program.f32_pool[base - 5u] = float(height);
 }
 
 } // extern "C"

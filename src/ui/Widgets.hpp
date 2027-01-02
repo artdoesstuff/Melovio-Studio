@@ -4,6 +4,7 @@
 
 #include <imgui.h>
 #include "SliderWidgets.hpp"
+#include "../app/Skin.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,9 +15,10 @@
 
 namespace melovio::ui {
 
-inline constexpr ImVec4 kGood{0.42f, 0.86f, 0.68f, 1.0f};
-inline constexpr ImVec4 kWarn{0.95f, 0.76f, 0.32f, 1.0f};
-inline constexpr ImVec4 kBad{0.96f, 0.42f, 0.40f, 1.0f};
+// These change with the theme.
+inline ImVec4 kGood{0.42f, 0.86f, 0.68f, 1.0f};
+inline ImVec4 kWarn{0.95f, 0.76f, 0.32f, 1.0f};
+inline ImVec4 kBad{0.96f, 0.42f, 0.40f, 1.0f};
 
 inline void hint(const char* text) {
     if (text && text[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -29,11 +31,23 @@ inline void hint(const char* text) {
 }
 
 inline bool primaryButton(const char* label, ImVec2 size = {}) {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.122f, 0.431f, 0.416f, 1.0f));        // #1F6E6A
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.157f, 0.537f, 0.518f, 1.0f)); // #288984
+    ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.122f, 0.431f, 0.416f, 1.0f));        // #1F6E6A
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.157f, 0.537f, 0.518f, 1.0f)); // #288984
     const bool pressed = ImGui::Button(label, size);
     ImGui::PopStyleColor(2);
     return pressed;
+}
+
+/// What to do in a place that is still empty, in its middle. Lets clicks through.
+inline void emptyState(ImVec2 from, ImVec2 to, const char* title, const char* text) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float wrap = std::min(ImGui::GetFontSize() * 26.0f, to.x - from.x - 20.0f);
+    if (wrap < 60.0f) return;
+    const ImVec2 a = ImGui::CalcTextSize(title), b = ImGui::CalcTextSize(text, nullptr, false, wrap);
+    const float y = (from.y + to.y - a.y - b.y - 6.0f) * 0.5f, x = (from.x + to.x) * 0.5f;
+    if (y < from.y) return;
+    dl->AddText({x - a.x * 0.5f, y}, ImGui::GetColorU32(ImGuiCol_Text, 0.8f), title);
+    dl->AddText(nullptr, 0.0f, {x - b.x * 0.5f, y + a.y + 6.0f}, ImGui::GetColorU32(ImGuiCol_TextDisabled), text, nullptr, wrap);
 }
 
 /// A button on the same line, or on the next one when there is no room for it.

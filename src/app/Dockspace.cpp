@@ -1,7 +1,10 @@
 #include "Dockspace.hpp"
+#include "Skin.hpp"
 #include "Theme.hpp"
 
 #include <imgui_internal.h>
+
+#include <cstdio>
 
 namespace melovio::app {
 
@@ -25,24 +28,67 @@ void Dockspace::setAnimateLayout(AnimateLayout layout) {
     if (tab_ == Tab::Animate) build_ = true;
 }
 
+void Dockspace::keepLayout() {
+    if (build_) return;
+    auto& left = layouts_[static_cast<std::size_t>(tab_)];
+    std::size_t size = 0u;
+    const char* ini = ImGui::SaveIniSettingsToMemory(&size);
+    left.ini.assign(ini, size);
+    left.front.clear();
+    for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows)
+        if (w->DockIsActive && w->DockTabIsVisible && w->DockNode && w->DockNode->Windows.Size > 1) left.front.push_back(w->Name);
+}
+
+// One line of sizes before each text, as in "ini 1234 2", then the texts themselves.
+std::string Dockspace::layouts() {
+    keepLayout();
+    std::string out = "animate " + std::to_string(static_cast<int>(animate_layout_)) + "\n";
+    for (const auto& l : layouts_) {
+        out += std::to_string(l.ini.size()) + " " + std::to_string(l.front.size()) + "\n" + l.ini;
+        for (const auto& w : l.front) out += w + "\n";
+    }
+    return out;
+}
+
+void Dockspace::setLayouts(const std::string& text) {
+    std::array<Layout, kTabs> read;
+    int animate = 0;
+    std::size_t at = text.find('\n');
+    if (at == std::string::npos || std::sscanf(text.c_str(), "animate %d", &animate) != 1 || animate < 0 || animate > 3) return;
+    ++at;
+    for (auto& l : read) {
+        unsigned size = 0u, front = 0u;
+        const auto end = text.find('\n', at);
+        if (end == std::string::npos || std::sscanf(text.c_str() + at, "%u %u", &size, &front) != 2 || size > text.size() - end - 1u || front > 64u) return;
+        l.ini = text.substr(end + 1u, size);
+        at = end + 1u + size;
+        for (unsigned i = 0u; i < front; ++i) {
+            const auto stop = text.find('\n', at);
+            if (stop == std::string::npos) return;
+            l.front.push_back(text.substr(at, stop - at));
+            at = stop + 1u;
+        }
+    }
+    layouts_ = std::move(read);
+    animate_layout_ = static_cast<AnimateLayout>(animate);
+    const auto& now = layouts_[static_cast<std::size_t>(tab_)];
+    if (now.ini.empty()) return;
+    build_ = false;
+    ImGui::LoadIniSettingsFromMemory(now.ini.data(), now.ini.size());
+    front_ = now.front;
+    raise_ = 2 + static_cast<int>(front_.size());
+}
+
 void Dockspace::beginFrame() {
     if (next_ == tab_) return;
-    if (!build_) {
-        auto& left = layouts_[static_cast<std::size_t>(tab_)];
-        std::size_t size = 0u;
-        const char* ini = ImGui::SaveIniSettingsToMemory(&size);
-        left.ini.assign(ini, size);
-        left.front.clear();
-        for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows)
-            if (w->DockIsActive && w->DockTabIsVisible && w->DockNode && w->DockNode->Windows.Size > 1) left.front.push_back(w->Name);
-    }
+    keepLayout();
     tab_ = next_;
     const auto& kept = layouts_[static_cast<std::size_t>(tab_)];
     build_ = kept.ini.empty();
     if (build_) return;
     ImGui::LoadIniSettingsFromMemory(kept.ini.data(), kept.ini.size());
     front_ = kept.front;
-    raise_ = 2;
+    raise_ = 2 + static_cast<int>(front_.size());
 }
 
 Command Dockspace::renderBars(const std::string& file, bool unsaved) {
@@ -53,7 +99,8 @@ Command Dockspace::renderBars(const std::string& file, bool unsaved) {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
             item("New project", "Ctrl+N", Command::New);
-            item("Open project...", "Ctrl+O", Command::Open);
+            item("Open...", "Ctrl+O", Command::Open);
+            if (recent_menu && ImGui::BeginMenu("Open recent")) { recent_menu(); ImGui::EndMenu(); }
             item("Save", "Ctrl+S", Command::Save);
             item("Save as...", "Ctrl+Shift+S", Command::SaveAs);
             ImGui::Separator();
@@ -75,6 +122,9 @@ Command Dockspace::renderBars(const std::string& file, bool unsaved) {
             item(("Redo " + u.redoLabel()).c_str(), "Ctrl+Y", Command::Redo, u.canRedo());
             ImGui::Separator();
             item("Write the tracks as a score", nullptr, Command::SongToScore);
+            ImGui::Separator();
+            item("Find a command...", "Ctrl+K", Command::Palette);
+            item("Preferences...", "Ctrl+,", Command::Preferences);
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
@@ -82,9 +132,7 @@ Command Dockspace::renderBars(const std::string& file, bool unsaved) {
                 if (ImGui::MenuItem(kTabNames[i], ("Ctrl+" + std::to_string(i + 1)).c_str(), static_cast<int>(tab_) == i)) go(static_cast<Tab>(i));
             ImGui::Separator();
             if (ImGui::BeginMenu("Theme")) {
-                const StudioTheme cur = currentStudioTheme();
-                if (ImGui::MenuItem("Obsidian Studio (1.3)", nullptr, cur == StudioTheme::Obsidian)) applyStudioTheme(StudioTheme::Obsidian);
-                if (ImGui::MenuItem("Classic Navy (1.2)", nullptr, cur == StudioTheme::ClassicNavy)) applyStudioTheme(StudioTheme::ClassicNavy);
+                if (theme_menu) theme_menu();
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("Animate Layout")) {
@@ -100,6 +148,13 @@ Command Dockspace::renderBars(const std::string& file, bool unsaved) {
         }
         if (ImGui::BeginMenu("Audio")) {
             item("Audio devices...", nullptr, Command::AudioSettings);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Help")) {
+            item("Welcome", nullptr, Command::Welcome);
+            item("Shortcuts", "F1", Command::Shortcuts);
+            ImGui::Separator();
+            item("About Melovio Studio", nullptr, Command::About);
             ImGui::EndMenu();
         }
         const std::string name = file + (unsaved ? " (unsaved)" : "");
@@ -125,11 +180,11 @@ void Dockspace::renderTabs() {
             const bool active = static_cast<int>(tab_) == i;
             const bool is_animate = static_cast<Tab>(i) == Tab::Animate;
             const ImVec4 accent = is_animate ? palette::kAccentAnimate : palette::kAccentPrimary;
-            ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.114f, 0.125f, 0.165f, 1.0f) : ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.175f, 0.225f, 0.85f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.19f, 0.21f, 0.27f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, active ? ImVec4(0.95f, 0.96f, 0.98f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::PushStyleColor(ImGuiCol_Button, active ? skin4(0.114f, 0.125f, 0.165f, 1.0f) : skin4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, skin4(0.16f, 0.175f, 0.225f, 0.85f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, skin4(0.19f, 0.21f, 0.27f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, skin4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, active ? skin4(0.95f, 0.96f, 0.98f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             if (ImGui::Button(kTabNames[i])) go(static_cast<Tab>(i));
             const ImVec2 rmin = ImGui::GetItemRectMin();
             const ImVec2 rmax = ImGui::GetItemRectMax();
@@ -145,7 +200,7 @@ void Dockspace::renderTabs() {
         // To the right: what is running, or what was just said.
         const bool previewing = studio_.engine.telemetry().preview_playing.load(std::memory_order_relaxed);
         std::string text = studio_.message();
-        ImVec4 color = studio_.messageIsError() ? ImVec4(0.96f, 0.42f, 0.40f, 1.0f) : ImVec4(0.42f, 0.86f, 0.68f, 1.0f);
+        ImVec4 color = studio_.messageIsError() ? skin4(0.96f, 0.42f, 0.40f, 1.0f) : skin4(0.42f, 0.86f, 0.68f, 1.0f);
         if (text.empty() && !studio_.jobs.idle()) {
             static constexpr const char* kDots[4] = {"", ".", "..", "..."};
             text = studio_.jobs.summary() + kDots[static_cast<int>(ImGui::GetTime() * 2.5) % 4];
@@ -183,14 +238,13 @@ void Dockspace::renderSpace() {
     if (build_) buildLayout(space, tab_);
     build_ = false;
     // Screens come to the front as they appear, so the ones that belong there wait until all have appeared.
-    if (raise_ > 0 && --raise_ == 0)
-        for (const auto& w : front_) ImGui::SetWindowFocus(w.c_str());
+    // One in a frame, as ImGui brings forward only the last one that got the focus.
+    if (raise_ > 0 && --raise_ < static_cast<int>(front_.size())) ImGui::SetWindowFocus(front_[front_.size() - 1u - static_cast<std::size_t>(raise_)].c_str());
 }
 
 void Dockspace::buildLayout(ImGuiID space, Tab tab) {
     using namespace ImGui;
     front_.clear();
-    raise_ = 2;
     DockBuilderRemoveNode(space);
     DockBuilderAddNode(space, ImGuiDockNodeFlags_DockSpace);
     DockBuilderSetNodeSize(space, GetMainViewport()->WorkSize);
@@ -206,7 +260,7 @@ void Dockspace::buildLayout(ImGuiID space, Tab tab) {
         case Tab::Arrange:
             DockBuilderDockWindow("Browser", split(ImGuiDir_Left, 0.19f));
             DockBuilderDockWindow("Mixer", split(ImGuiDir_Down, 0.36f));
-            DockBuilderDockWindow("Timeline / Arrangement", main);
+            DockBuilderDockWindow("###Timeline / Arrangement", main);
             break;
         case Tab::Write:
             stack(main, {"Score", "Composer", "Hum"});
@@ -214,13 +268,13 @@ void Dockspace::buildLayout(ImGuiID space, Tab tab) {
         case Tab::Notes:
             DockBuilderDockWindow("Browser", split(ImGuiDir_Left, 0.19f));
             DockBuilderDockWindow("Sound & Note", split(ImGuiDir_Right, 0.30f));
-            DockBuilderDockWindow("MIDI Piano Roll", main);
+            DockBuilderDockWindow("###MIDI Piano Roll", main);
             break;
         case Tab::Voice: {
             DockBuilderDockWindow("Voice Settings", split(ImGuiDir_Right, 0.27f));
             const ImGuiID lanes = split(ImGuiDir_Down, 0.27f);
-            DockBuilderDockWindow("Vocal Expression Lanes", lanes);
-            stack(main, {"Vocal Synth Editor (Yune)", "Melovio Voice Creator (.mvc)"});
+            DockBuilderDockWindow("###Vocal Expression Lanes", lanes);
+            stack(main, {"###Vocal Synth Editor (Yune)", "###Melovio Voice Creator (.mvc)"});
             break;
         }
         case Tab::Sound:
@@ -235,8 +289,8 @@ void Dockspace::buildLayout(ImGuiID space, Tab tab) {
         case Tab::Master: {
             const ImGuiID right = split(ImGuiDir_Right, 0.30f);
             stack(right, {"Mastering", "Analysis", "Watermark"});
-            DockBuilderDockWindow("Real-Time Analyzers", split(ImGuiDir_Down, 0.29f));
-            DockBuilderDockWindow("Spectrogram & Waveform Editor", main);
+            DockBuilderDockWindow("###Real-Time Analyzers", split(ImGuiDir_Down, 0.29f));
+            DockBuilderDockWindow("###Spectrogram & Waveform Editor", main);
             break;
         }
         case Tab::Animate:
@@ -245,20 +299,20 @@ void Dockspace::buildLayout(ImGuiID space, Tab tab) {
                     const ImGuiID left = split(ImGuiDir_Left, 0.18f);
                     const ImGuiID right = split(ImGuiDir_Right, 0.24f);
                     const ImGuiID bottom = split(ImGuiDir_Down, 0.27f);
-                    DockBuilderDockWindow("MASL Presets & Assets", left);
-                    stack(right, {"MASL Inspector", "MASL Reference Docs"});
-                    DockBuilderDockWindow("MASL Timeline", bottom);
-                    stack(main, {"MASL Live Viewport", "MASL Script Editor", "MASL 3D Viewport", "MASL Node Graph"});
+                    DockBuilderDockWindow("###MASL Presets & Assets", left);
+                    stack(right, {"###MASL Inspector", "###MASL Reference Docs"});
+                    DockBuilderDockWindow("###MASL Timeline", bottom);
+                    stack(main, {"###MASL Live Viewport", "###MASL Script Editor", "###MASL 3D Viewport", "###MASL Node Graph"});
                     break;
                 }
                 case AnimateLayout::Code: {
                     const ImGuiID bottom = split(ImGuiDir_Down, 0.25f);
                     const ImGuiID right = split(ImGuiDir_Right, 0.22f);
                     const ImGuiID left = split(ImGuiDir_Left, 0.48f);
-                    DockBuilderDockWindow("MASL Timeline", bottom);
-                    stack(right, {"MASL Reference Docs", "MASL Inspector", "MASL Presets & Assets"});
-                    DockBuilderDockWindow("MASL Script Editor", left);
-                    stack(main, {"MASL Live Viewport", "MASL 3D Viewport", "MASL Node Graph"});
+                    DockBuilderDockWindow("###MASL Timeline", bottom);
+                    stack(right, {"###MASL Reference Docs", "###MASL Inspector", "###MASL Presets & Assets"});
+                    DockBuilderDockWindow("###MASL Script Editor", left);
+                    stack(main, {"###MASL Live Viewport", "###MASL 3D Viewport", "###MASL Node Graph"});
                     break;
                 }
                 case AnimateLayout::Nodes: {
@@ -267,26 +321,27 @@ void Dockspace::buildLayout(ImGuiID space, Tab tab) {
                     ImGuiID right = split(ImGuiDir_Right, 0.28f);
                     ImGuiID right_top = 0;
                     right_top = DockBuilderSplitNode(right, ImGuiDir_Up, 0.42f, nullptr, &right);
-                    DockBuilderDockWindow("MASL Presets & Assets", left);
-                    DockBuilderDockWindow("MASL Timeline", bottom);
-                    DockBuilderDockWindow("MASL Live Viewport", right_top);
-                    stack(right, {"MASL Inspector", "MASL Reference Docs"});
-                    stack(main, {"MASL Node Graph", "MASL Script Editor", "MASL 3D Viewport"});
+                    DockBuilderDockWindow("###MASL Presets & Assets", left);
+                    DockBuilderDockWindow("###MASL Timeline", bottom);
+                    DockBuilderDockWindow("###MASL Live Viewport", right_top);
+                    stack(right, {"###MASL Inspector", "###MASL Reference Docs"});
+                    stack(main, {"###MASL Node Graph", "###MASL Script Editor", "###MASL 3D Viewport"});
                     break;
                 }
                 case AnimateLayout::Scene3D: {
                     const ImGuiID left = split(ImGuiDir_Left, 0.18f);
                     const ImGuiID bottom = split(ImGuiDir_Down, 0.25f);
                     const ImGuiID right = split(ImGuiDir_Right, 0.26f);
-                    DockBuilderDockWindow("MASL Presets & Assets", left);
-                    DockBuilderDockWindow("MASL Timeline", bottom);
-                    stack(right, {"MASL Inspector", "MASL Script Editor", "MASL Reference Docs"});
-                    stack(main, {"MASL 3D Viewport", "MASL Live Viewport", "MASL Node Graph"});
+                    DockBuilderDockWindow("###MASL Presets & Assets", left);
+                    DockBuilderDockWindow("###MASL Timeline", bottom);
+                    stack(right, {"###MASL Inspector", "###MASL Script Editor", "###MASL Reference Docs"});
+                    stack(main, {"###MASL 3D Viewport", "###MASL Live Viewport", "###MASL Node Graph"});
                     break;
                 }
             }
             break;
     }
+    raise_ = 3 + static_cast<int>(front_.size());        // new screens need a frame more than known ones
     DockBuilderFinish(space);
 }
 

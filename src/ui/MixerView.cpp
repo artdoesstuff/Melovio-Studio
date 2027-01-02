@@ -1,9 +1,11 @@
 #include "MixerView.hpp"
+#include "../app/Skin.hpp"
 
 #include <imgui.h>
 #include <imgui_internal.h>
 
 #include "Widgets.hpp"
+#include "../app/Theme.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -64,13 +66,13 @@ bool MixerView::drawPanKnob(const char* id, float* pan_val) {
     if (changed) ImGui::MarkItemEdited(item);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddCircleFilled(center, radius, IM_COL32(36, 40, 52, 255));
-    dl->AddCircle(center, radius, IM_COL32(90, 102, 128, 255), 0, 1.5f);
+    dl->AddCircleFilled(center, radius, skin32(36, 40, 52, 255));
+    dl->AddCircle(center, radius, skin32(90, 102, 128, 255), 0, 1.5f);
     const float angle = (*pan_val) * 2.2f - 1.5707963f;
     dl->AddLine(center,
                 ImVec2(center.x + std::cos(angle) * (radius - 3.0f),
                        center.y + std::sin(angle) * (radius - 3.0f)),
-                IM_COL32(72, 224, 210, 255), 2.2f);
+                skin32(72, 224, 210, 255), 2.2f);
     return changed;
 }
 
@@ -82,8 +84,8 @@ void MixerView::renderMixer() {
 
     const auto& tel = engine_.telemetry();
     const ImVec2 avail = ImGui::GetContentRegionAvail();
-    constexpr float strip_w = 122.0f;
-    constexpr float master_w = 116.0f;
+    const float strip_w = 122.0f * melovio::app::themeScale();
+    const float master_w = 116.0f * melovio::app::themeScale();
     const float total_h = std::max(140.0f, avail.y - 2.0f);
     const float tracks_region_w = std::max(120.0f, avail.x - master_w - 8.0f);
 
@@ -113,20 +115,28 @@ void MixerView::renderMixer() {
 
         const bool selected = (!inspecting_master_ && project_.selected_track_id == tr.id);
         ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                              selected ? ImVec4(0.16f, 0.20f, 0.27f, 1.0f)
-                                       : ImVec4(0.11f, 0.12f, 0.16f, 1.0f));
+                              selected ? skin4(0.16f, 0.20f, 0.27f, 1.0f)
+                                       : skin4(0.11f, 0.12f, 0.16f, 1.0f));
         ImGui::BeginChild("##Strip", ImVec2(strip_w, strip_h), true, ImGuiWindowFlags_NoScrollbar);
 
-        if (ImGui::Selectable((tr.name + "##name").c_str(), selected, 0, ImVec2(strip_w - 16.0f, 18.0f))) {
-            inspecting_master_ = false;
-            project_.selected_track_id = tr.id;
+        {
+            const ImVec2 corner = ImGui::GetWindowPos();
+            ImGui::GetWindowDrawList()->AddRectFilled(corner, ImVec2(corner.x + strip_w, corner.y + 3.0f), ImGui::ColorConvertFloat4ToU32({tr.color[0], tr.color[1], tr.color[2], 1.0f}));
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            const float line = ImGui::GetTextLineHeight(), right = corner.x + strip_w - 6.0f;
+            if (ImGui::Selectable("##name", selected, 0, ImVec2(0.0f, line + 2.0f))) {
+                inspecting_master_ = false;
+                project_.selected_track_id = tr.id;
+            }
+            hint(tr.name.c_str());
+            ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), at, ImVec2(right, at.y + line), right, tr.name.c_str(), nullptr, nullptr);
         }
 
         // Aux Sends
         ImGui::SetNextItemWidth(strip_w - 18.0f);
-        knob(tr.id, "Reverb Send", tr.send_reverb, [](float& v) { return melovio::ui::sliderFloat("##Rv", &v, 0.0f, 1.0f, "Rev %.2f"); });
+        knob(tr.id, "Reverb Send", tr.send_reverb, [](float& v) { return melovio::ui::sliderFloat("##Rv", &v, 0.0f, 1.0f, "Reverb %.2f"); });
         ImGui::SetNextItemWidth(strip_w - 18.0f);
-        knob(tr.id, "Delay Send", tr.send_delay, [](float& v) { return melovio::ui::sliderFloat("##Dl", &v, 0.0f, 1.0f, "Dly %.2f"); });
+        knob(tr.id, "Delay Send", tr.send_delay, [](float& v) { return melovio::ui::sliderFloat("##Dl", &v, 0.0f, 1.0f, "Delay %.2f"); });
 
         // Pan knob + M/S buttons
         knob(tr.id, "Pan", tr.pan, [this](float& v) { return drawPanKnob("##Pan", &v); });
@@ -134,23 +144,23 @@ void MixerView::renderMixer() {
         ImGui::BeginGroup();
         {
             const bool pushed_m = tr.mute;
-            if (pushed_m) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.25f, 0.22f, 1.0f));
+            if (pushed_m) ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.75f, 0.25f, 0.22f, 1.0f));
             if (ImGui::SmallButton("M")) change(tr.id, "Mute", [](MixState& m) { m.mute = !m.mute; });
             if (pushed_m) ImGui::PopStyleColor();
         }
         ImGui::SameLine();
         {
             const bool pushed_s = tr.solo;
-            if (pushed_s) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.64f, 0.18f, 1.0f));
+            if (pushed_s) ImGui::PushStyleColor(ImGuiCol_Button, skin4(0.80f, 0.64f, 0.18f, 1.0f));
             if (ImGui::SmallButton("S")) change(tr.id, "Solo", [](MixState& m) { m.solo = !m.solo; });
             if (pushed_s) ImGui::PopStyleColor();
         }
-        ImGui::TextDisabled("FX %zu%s%s%s", tr.fx_chain.size(), tr.vocoder.enabled ? " V" : "", tr.sidechain.enabled ? " S" : "", tr.in_front ? " F" : "");
+        ImGui::TextDisabled("%zu FX%s%s%s", tr.fx_chain.size(), tr.vocoder.enabled ? " V" : "", tr.sidechain.enabled ? " S" : "", tr.in_front ? " F" : "");
         hint("Effects, then V = vocoder, S = sidechain, F = in front");
         ImGui::EndGroup();
 
         // Vertical Fader + Peak Meter
-        const float fader_h = std::max(44.0f, strip_h - 142.0f);
+        const float fader_h = std::max(44.0f, ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing());
         knob(tr.id, "Volume", tr.gain, [&](float& v) { return melovio::ui::vSliderFloat("##Fader", ImVec2(28.0f, fader_h), &v, 0.0f, 1.5f, ""); });
         ImGui::SameLine();
         const float pk = (ti < melovio::engine::EngineTelemetry::kMaxMeterTracks)
@@ -159,9 +169,9 @@ void MixerView::renderMixer() {
         const ImVec2 mp0 = ImGui::GetCursorScreenPos();
         const ImVec2 mp1(mp0.x + 14.0f, mp0.y + fader_h);
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(mp0, mp1, IM_COL32(22, 24, 30, 255));
+        dl->AddRectFilled(mp0, mp1, skin32(22, 24, 30, 255));
         dl->AddRectFilled(ImVec2(mp0.x, mp1.y - pk * fader_h), mp1,
-                          pk > 0.9f ? IM_COL32(235, 72, 72, 255) : IM_COL32(58, 205, 165, 255));
+                          pk > 0.9f ? skin32(235, 72, 72, 255) : skin32(58, 205, 165, 255));
         ImGui::Dummy(ImVec2(14.0f, fader_h));
 
         const float db = (tr.gain > 1e-4f) ? (20.0f * std::log10(tr.gain)) : -96.0f;
@@ -178,26 +188,26 @@ void MixerView::renderMixer() {
 
     // ---- Pinned Master Bus Strip (always visible on the right) ----
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                          inspecting_master_ ? ImVec4(0.20f, 0.24f, 0.34f, 1.0f)
-                                             : ImVec4(0.14f, 0.16f, 0.22f, 1.0f));
+                          inspecting_master_ ? skin4(0.20f, 0.24f, 0.34f, 1.0f)
+                                             : skin4(0.14f, 0.16f, 0.22f, 1.0f));
     ImGui::BeginChild("##MasterStrip", ImVec2(master_w, total_h), true, ImGuiWindowFlags_NoScrollbar);
-    if (ImGui::Selectable("MASTER", inspecting_master_, 0, ImVec2(master_w - 16.0f, 18.0f))) {
+    if (ImGui::Selectable("Master", inspecting_master_, 0, ImVec2(0.0f, ImGui::GetTextLineHeight() + 2.0f))) {
         inspecting_master_ = true;
     }
-    ImGui::TextDisabled("FX: %zu", project_.master_fx_chain.size());
-    const float fader_h = std::max(54.0f, total_h - 92.0f);
+    ImGui::TextDisabled("%zu FX", project_.master_fx_chain.size());
+    const float fader_h = std::max(54.0f, ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing());
     knob(0u, "Master Volume", project_.master_gain, [&](float& v) { return melovio::ui::vSliderFloat("##MasterFader", ImVec2(32.0f, fader_h), &v, 0.0f, 1.5f, ""); });
     ImGui::SameLine();
     const float ml = linToMeter(tel.master_peak_l.load(std::memory_order_relaxed));
     const float mr = linToMeter(tel.master_peak_r.load(std::memory_order_relaxed));
     const ImVec2 mp0 = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(mp0, ImVec2(mp0.x + 12.0f, mp0.y + fader_h), IM_COL32(22, 24, 30, 255));
+    dl->AddRectFilled(mp0, ImVec2(mp0.x + 12.0f, mp0.y + fader_h), skin32(22, 24, 30, 255));
     dl->AddRectFilled(ImVec2(mp0.x, mp0.y + fader_h * (1.0f - ml)),
-                      ImVec2(mp0.x + 12.0f, mp0.y + fader_h), IM_COL32(72, 224, 180, 255));
-    dl->AddRectFilled(ImVec2(mp0.x + 16.0f, mp0.y), ImVec2(mp0.x + 28.0f, mp0.y + fader_h), IM_COL32(22, 24, 30, 255));
+                      ImVec2(mp0.x + 12.0f, mp0.y + fader_h), skin32(72, 224, 180, 255));
+    dl->AddRectFilled(ImVec2(mp0.x + 16.0f, mp0.y), ImVec2(mp0.x + 28.0f, mp0.y + fader_h), skin32(22, 24, 30, 255));
     dl->AddRectFilled(ImVec2(mp0.x + 16.0f, mp0.y + fader_h * (1.0f - mr)),
-                      ImVec2(mp0.x + 28.0f, mp0.y + fader_h), IM_COL32(72, 224, 180, 255));
+                      ImVec2(mp0.x + 28.0f, mp0.y + fader_h), skin32(72, 224, 180, 255));
     ImGui::Dummy(ImVec2(28.0f, fader_h));
 
     const float mdb = (project_.master_gain > 1e-4f) ? (20.0f * std::log10(project_.master_gain)) : -96.0f;
@@ -234,7 +244,8 @@ void MixerView::renderFxRack() {
         ImGui::EndPopup();
     }
     ImGui::Separator();
-    if (chain.empty()) ImGui::TextDisabled("No effects yet. Click a channel to choose what they belong to.");
+    if (chain.empty()) emptyState(ImGui::GetCursorScreenPos(), ImVec2(ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x, ImGui::GetCursorScreenPos().y + ImGui::GetContentRegionAvail().y), "No effects yet",
+                                  "Add one with the button above. Click a channel in the mixer to choose what the effects belong to.");
 
     int remove = -1, down = -1;
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.52f);

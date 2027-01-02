@@ -1,4 +1,5 @@
 #include "CodeEditor.hpp"
+#include "../app/Skin.hpp"
 
 #include "../app/Theme.hpp"
 
@@ -13,24 +14,23 @@ namespace melovio::ui {
 
 namespace {
 
-ImU32 colorForToken(TokenKind kind, CodeLanguage lang) noexcept {
+ImU32 colorForToken(TokenKind kind) noexcept {
+    using melovio::theme::Token;
+    const auto of = [](Token t) { return ImGui::ColorConvertFloat4ToU32(melovio::app::themeColor(t)); };
     switch (kind) {
-        case TokenKind::Comment:   return IM_COL32(106, 120, 146, 255);
-        case TokenKind::String:    return IM_COL32(158, 214, 146, 255);
-        case TokenKind::Color:     return IM_COL32(255, 168, 212, 255);
-        case TokenKind::Number:    return IM_COL32(246, 192, 118, 255);
-        case TokenKind::Keyword:   return IM_COL32(198, 138, 248, 255);
-        case TokenKind::Control:   return IM_COL32(244, 124, 162, 255);
-        case TokenKind::Builtin:   return (lang == CodeLanguage::WauvioScore)
-                                          ? IM_COL32(106, 224, 212, 255)
-                                          : IM_COL32(102, 206, 244, 255);
-        case TokenKind::Function:  return IM_COL32(114, 218, 228, 255);
-        case TokenKind::NoteChord: return IM_COL32(255, 220, 130, 255);
-        case TokenKind::DrumHit:   return IM_COL32(128, 232, 182, 255);
-        case TokenKind::Param:     return IM_COL32(236, 174, 140, 255);
-        case TokenKind::Operator:  return IM_COL32(168, 182, 204, 255);
-        case TokenKind::Default:
-        default:                   return IM_COL32(226, 232, 244, 255);
+        case TokenKind::Comment:   return of(Token::CodeComment);
+        case TokenKind::String:    return of(Token::CodeString);
+        case TokenKind::Color:     return of(Token::CodeColor);
+        case TokenKind::Number:    return of(Token::CodeNumber);
+        case TokenKind::Keyword:   return of(Token::CodeKeyword);
+        case TokenKind::Control:   return of(Token::CodeControl);
+        case TokenKind::Builtin:   return of(Token::CodeBuiltin);
+        case TokenKind::Function:  return of(Token::CodeFunction);
+        case TokenKind::NoteChord: return of(Token::CodeNote);
+        case TokenKind::DrumHit:   return of(Token::CodeDrum);
+        case TokenKind::Param:     return of(Token::CodeParam);
+        case TokenKind::Operator:  return of(Token::CodeOperator);
+        default:                   return of(Token::CodeText);
     }
 }
 
@@ -256,7 +256,13 @@ bool CodeEditor::render(const char* id,
     pending_auto_close_ = '\0';
     pending_step_over_ = false;
 
+    if (reload_) {
+        if (ImGuiInputTextState* state = ImGui::GetInputTextState(input_id)) state->ReloadUserBufAndKeepSelection();
+        reload_ = false;
+    }
     if (is_active && !read_only) {
+        if (undo_outside_ && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, true)) undo_request_ = io.KeyShift ? 1 : -1;
+        if (undo_outside_ && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, true)) undo_request_ = 1;
         if (ImGui::Shortcut(ImGuiKey_Tab | ImGuiMod_Shift, ImGuiInputFlags_Repeat, input_id)) {
             pending_unindent_ = true;
         }
@@ -273,6 +279,8 @@ bool CodeEditor::render(const char* id,
             pending_smart_enter_ = true;
         }
     }
+
+    if (is_active && ImGui::IsKeyPressed(ImGuiKey_F12, false) && !io.KeyCtrl) definition_pos_ = cursor_pos_;
 
     if (is_active && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
         popup_forced_ = true;
@@ -296,9 +304,9 @@ bool CodeEditor::render(const char* id,
 
     // Reserve gutter background
     ImDrawList* parent_dl = ImGui::GetWindowDrawList();
-    parent_dl->AddRectFilled(at, ImVec2(at.x + gutter_w, at.y + ed_h), IM_COL32(16, 18, 24, 255));
+    parent_dl->AddRectFilled(at, ImVec2(at.x + gutter_w, at.y + ed_h), skin32(16, 18, 24, 255));
     parent_dl->AddLine(ImVec2(at.x + gutter_w - 1.0f, at.y), ImVec2(at.x + gutter_w - 1.0f, at.y + ed_h),
-                       IM_COL32(42, 48, 62, 255), 1.0f);
+                       skin32(42, 48, 62, 255), 1.0f);
 
     if (request_refocus_) {
         ImGui::SetKeyboardFocusHere();
@@ -307,15 +315,16 @@ bool CodeEditor::render(const char* id,
 
     // Position InputTextMultiline to the right of the gutter with transparent foreground text
     ImGui::SetCursorScreenPos(ImVec2(at.x + gutter_w, at.y));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.055f, 0.062f, 0.082f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, ImVec4(0.24f, 0.48f, 0.72f, 0.45f));
+    ImGui::PushStyleColor(ImGuiCol_Text, skin4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, melovio::app::themeColor(melovio::theme::Token::CodeBackground));
+    ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, melovio::app::themeColor(melovio::theme::Token::Selection));
 
     ImGuiInputTextFlags flags =
         ImGuiInputTextFlags_CallbackResize |
         ImGuiInputTextFlags_CallbackAlways |
         ImGuiInputTextFlags_CallbackCompletion |
-        ImGuiInputTextFlags_CallbackCharFilter;
+        ImGuiInputTextFlags_CallbackCharFilter |
+        (undo_outside_ ? ImGuiInputTextFlags_NoUndoRedo : ImGuiInputTextFlags_None);
     if (read_only) flags |= ImGuiInputTextFlags_ReadOnly;
 
     bool changed = ImGui::InputTextMultiline(
@@ -331,6 +340,10 @@ bool CodeEditor::render(const char* id,
     std::snprintf(inner_name, sizeof(inner_name), "%s/%s_%08X", self_win->Name, id, input_id);
     ImGuiWindow* inner_win = ImGui::FindWindowByName(inner_name);
     const float scroll_x = inner_win ? inner_win->Scroll.x : 0.0f;
+    if (go_to_line_ > 0 && inner_win) {
+        ImGui::SetScrollY(inner_win, std::max(0.0f, static_cast<float>(go_to_line_ - 1) * line_h - ed_h * 0.4f));
+        go_to_line_ = 0;
+    }
     const float scroll_y = inner_win ? inner_win->Scroll.y : 0.0f;
 
     computeLineCol(text, cursor_pos_, cursor_line_, cursor_col_);
@@ -370,6 +383,8 @@ bool CodeEditor::render(const char* id,
 
     ImDrawList* text_dl = inner_win ? inner_win->DrawList : parent_dl;
     bool in_block_comment = false;
+    bool pick_color = false;
+    const bool over_text = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseHoveringRect(clip_min, clip_max, false);
     int line_idx = 0;
     std::size_t pos = 0u;
     const std::size_t n = text.size();
@@ -411,20 +426,20 @@ bool CodeEditor::render(const char* id,
             const bool is_cur = (is_active && line_idx == cur_line_0);
             if (is_err) {
                 parent_dl->AddRectFilled(ImVec2(at.x, y), ImVec2(at.x + gutter_w - 2.0f, y + line_h),
-                                         IM_COL32(204, 58, 62, 180), 2.0f);
+                                         skin32(204, 58, 62, 180), 2.0f);
                 text_dl->AddRectFilled(ImVec2(clip_min.x, y), ImVec2(clip_max.x, y + line_h),
-                                       IM_COL32(200, 54, 60, 28));
+                                       skin32(200, 54, 60, 28));
             } else if (is_cur) {
                 text_dl->AddRectFilled(ImVec2(clip_min.x, y), ImVec2(clip_max.x, y + line_h),
-                                       IM_COL32(130, 165, 220, 22));
+                                       skin32(130, 165, 220, 22));
             }
             char num[16];
             std::snprintf(num, sizeof(num), "%d", line_idx + 1);
             const float nw = ImGui::CalcTextSize(num).x;
             parent_dl->AddText(font, font_size, ImVec2(at.x + gutter_w - 8.0f - nw, y),
-                               is_err ? IM_COL32(255, 240, 240, 255)
-                               : is_cur ? IM_COL32(210, 222, 242, 255)
-                                        : IM_COL32(106, 118, 140, 255),
+                               is_err ? skin32(255, 240, 240, 255)
+                               : is_cur ? skin32(210, 222, 242, 255)
+                                        : skin32(106, 118, 140, 255),
                                num);
 
             // Clipped syntax-highlighted line text drawn onto inner_win->DrawList
@@ -436,13 +451,56 @@ bool CodeEditor::render(const char* id,
                                                               line.data(), line.data() + s).x;
                 text_dl->AddText(font, font_size, ImVec2(x, y), col, line.data() + s, line.data() + s + clamped_len);
             };
-            const ImU32 def_col = colorForToken(TokenKind::Default, lang_);
+            const ImU32 def_col = colorForToken(TokenKind::Default);
             for (const auto& tok : tokens) {
                 if (tok.start > cursor) drawSlice(cursor, tok.start - cursor, def_col);
-                drawSlice(tok.start, tok.len, colorForToken(tok.kind, lang_));
+                drawSlice(tok.start, tok.len, colorForToken(tok.kind));
                 cursor = tok.start + tok.len;
             }
             if (cursor < line.size()) drawSlice(cursor, line.size() - cursor, def_col);
+
+            bool swatch = false;
+            for (const auto& tok : tokens) {
+                const std::string_view word = line.substr(tok.start, tok.len);
+                const float x0 = text_x0 + font->CalcTextSizeA(font_size, 1e6f, 0.0f, line.data(), word.data()).x;
+                const float x1 = x0 + font->CalcTextSizeA(font_size, 1e6f, 0.0f, word.data(), word.data() + word.size()).x;
+                const bool over = over_text && io.MousePos.x >= x0 && io.MousePos.x < x1 && io.MousePos.y >= y && io.MousePos.y < y + line_h;
+
+                // Colors are underlined with themselves, and the first of a line is beside its number. Ctrl+click changes them.
+                float rgba[4];
+                if (tok.kind == TokenKind::Color && parseHexColor(word, rgba)) {
+                    const ImU32 c = ImGui::ColorConvertFloat4ToU32(ImVec4(rgba[0], rgba[1], rgba[2], rgba[3]));
+                    text_dl->AddRectFilled(ImVec2(x0, y + line_h - 2.0f), ImVec2(x1, y + line_h), c);
+                    const ImVec2 s0(at.x + 3.0f, y + line_h * 0.25f), s1(at.x + 3.0f + line_h * 0.5f, y + line_h * 0.75f);
+                    if (!swatch) {
+                        parent_dl->AddRectFilled(s0, s1, c, 2.0f);
+                        parent_dl->AddRect(s0, s1, skin32(255, 255, 255, 70), 2.0f);
+                    }
+                    const bool over_swatch = !swatch && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseHoveringRect(s0, s1, false);
+                    swatch = true;
+                    if (over_swatch || (over && io.KeyCtrl)) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    if (!read_only && (over_swatch || (over && io.KeyCtrl)) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        color_begin_ = pos + tok.start;
+                        color_end_ = color_begin_ + tok.len;
+                        pick_color = true;
+                    }
+                    continue;
+                }
+
+                // Ctrl+click or F12 on a name goes to where it is declared, on a file opens it.
+                const bool name = !word.empty() && code_model_detail::isIdentStart(word.front()) &&
+                                  tok.kind != TokenKind::Keyword && tok.kind != TokenKind::Control && tok.kind != TokenKind::Comment;
+                const bool file = tok.kind == TokenKind::String && word.size() > 4u && word.find('.') != std::string_view::npos;
+                if (!name && !file) continue;
+                const std::size_t wanted = static_cast<std::size_t>(std::max(0, definition_pos_));
+                bool go = definition_pos_ >= 0 && wanted >= pos + tok.start && wanted <= pos + tok.start + tok.len;
+                if (over && io.KeyCtrl) {
+                    text_dl->AddLine(ImVec2(x0, y + line_h - 1.0f), ImVec2(x1, y + line_h - 1.0f), colorForToken(tok.kind), 1.0f);
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    go |= ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+                }
+                if (go) { definition_request_ = word; definition_pos_ = -1; }
+            }
         }
 
         if (nl == std::string::npos) break;
@@ -450,17 +508,42 @@ bool CodeEditor::render(const char* id,
         ++line_idx;
     }
 
+    definition_pos_ = -1;
+
     // Crisp blinking vertical caret inside editor text area
     if (is_active && have_caret && !read_only) {
         const double blink = std::fmod(ImGui::GetTime(), 1.0);
         if (blink < 0.6) {
             text_dl->AddLine(ImVec2(caret_screen.x, caret_screen.y),
                              ImVec2(caret_screen.x, caret_screen.y + line_h),
-                             IM_COL32(236, 244, 255, 255), 1.5f);
+                             skin32(236, 244, 255, 255), 1.5f);
         }
     }
     text_dl->PopClipRect();
     parent_dl->PopClipRect();
+
+    const std::string picker = std::string("##ColorPicker") + id;
+    if (pick_color) ImGui::OpenPopup(picker.c_str());
+    if (ImGui::BeginPopup(picker.c_str())) {
+        float rgba[4];
+        if (color_end_ <= text.size() && parseHexColor(std::string_view(text).substr(color_begin_, color_end_ - color_begin_), rgba)) {
+            const bool alpha = color_end_ - color_begin_ == 9u;
+            if (ImGui::ColorPicker4("##picker", rgba, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_NoSmallPreview |
+                                                      (alpha ? ImGuiColorEditFlags_AlphaBar : ImGuiColorEditFlags_NoAlpha))) {
+                const auto byte = [](float v) { return static_cast<unsigned>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+                char hex[16];
+                if (alpha) std::snprintf(hex, sizeof(hex), "#%02X%02X%02X%02X", byte(rgba[0]), byte(rgba[1]), byte(rgba[2]), byte(rgba[3]));
+                else std::snprintf(hex, sizeof(hex), "#%02X%02X%02X", byte(rgba[0]), byte(rgba[1]), byte(rgba[2]));
+                text.replace(color_begin_, color_end_ - color_begin_, hex);
+                color_end_ = color_begin_ + std::strlen(hex);
+                reload_ = true;
+                changed = true;
+            }
+        } else {
+            ImGui::CloseCurrentPopup();     // the text has changed since
+        }
+        ImGui::EndPopup();
+    }
 
     // Floating Autocomplete / IntelliSense popup
     if (popup_open_ && !items_.empty()) {
@@ -469,8 +552,8 @@ bool CodeEditor::render(const char* id,
             std::min(caret_screen.y + line_h + 2.0f, ImGui::GetMainViewport()->Pos.y + ImGui::GetMainViewport()->Size.y - 200.0f));
         ImGui::SetNextWindowPos(popup_pos, ImGuiCond_Always);
         ImGui::SetNextWindowSizeConstraints(ImVec2(240.0f, 0.0f), ImVec2(440.0f, 220.0f));
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.085f, 0.098f, 0.135f, 0.98f));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.28f, 0.56f, 0.72f, 0.9f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, skin4(0.085f, 0.098f, 0.135f, 0.98f));
+        ImGui::PushStyleColor(ImGuiCol_Border, skin4(0.28f, 0.56f, 0.72f, 0.9f));
         constexpr ImGuiWindowFlags pflags =
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |

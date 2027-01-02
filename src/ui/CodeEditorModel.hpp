@@ -13,7 +13,7 @@
 
 namespace melovio::ui {
 
-enum class CodeLanguage { WauvioScore, Masl, Mssl, MsObj3D, MsScene3D };
+enum class CodeLanguage { WauvioScore, Masl, Mssl, MsObj3D, MsScene3D, Theme };
 
 inline bool isMaslFamilyLanguage(CodeLanguage lang) noexcept {
     return lang != CodeLanguage::WauvioScore;
@@ -30,6 +30,7 @@ inline CodeLanguage detectCodeLanguageFromPath(const std::string& path) {
     if (ext == ".mssl") return CodeLanguage::Mssl;
     if (ext == ".msobj") return CodeLanguage::MsObj3D;
     if (ext == ".msscene") return CodeLanguage::MsScene3D;
+    if (ext == ".mstyle") return CodeLanguage::Theme;
     if (ext == ".wscore") return CodeLanguage::WauvioScore;
     return CodeLanguage::Masl;
 }
@@ -255,9 +256,9 @@ inline const std::unordered_set<std::string_view>& msslBuiltins() {
 // ---- 3D SDF Object (.msobj) dictionaries ----
 inline const std::unordered_set<std::string_view>& msobjKeywords() {
     static const std::unordered_set<std::string_view> s = {
-        "object", "material", "group", "let", "var", "fn", "import", "palette",
+        "object", "material",
         "union", "smooth_union", "subtract", "smooth_subtract", "intersect", "smooth_intersect",
-        "translate", "rotate", "scale", "repeat", "mirror", "twist", "bend", "displace"
+        "translate", "rotate", "scale", "repeat", "mirror", "twist", "bend", "displace", "extrude", "revolve"
     };
     return s;
 }
@@ -265,16 +266,19 @@ inline const std::unordered_set<std::string_view>& msobjKeywords() {
 inline const std::unordered_set<std::string_view>& msobjFunctions() {
     static const std::unordered_set<std::string_view> s = {
         "box", "rounded_box", "sphere", "cylinder", "torus", "cone", "capsule", "plane",
-        "ellipsoid", "octahedron", "extrude", "revolve", "sin", "cos", "clamp", "mix", "smoothstep",
-        "vec3", "rgb", "rgba", "with_alpha", "ease", "spring", "noise", "fbm"
+        "ellipsoid", "octahedron", "hex_prism", "tri_prism", "capped_cone", "round_cone", "link",
+        "circle", "rect", "polygon", "star",
+        "sin", "cos", "tan", "abs", "sqrt", "pow", "min", "max", "clamp", "mix", "smoothstep",
+        "fract", "floor", "ceil", "mod", "exp", "sign", "hash", "noise"
     };
     return s;
 }
 
 inline const std::unordered_set<std::string_view>& msobjBuiltins() {
     static const std::unordered_set<std::string_view> s = {
-        "time", "global_time", "song_beat", "song_bar", "audio_level", "bass", "mid", "high", "beat",
-        "true", "false", "pi", "pbr", "toon", "emissive", "glass", "matte", "metal"
+        "time", "global_time", "audio", "bass", "mid", "high", "beat", "pi", "id",
+        "color", "style", "glow", "roughness", "metallic", "mat",
+        "pbr", "toon", "emissive", "glass", "matte", "metal"
     };
     return s;
 }
@@ -282,26 +286,44 @@ inline const std::unordered_set<std::string_view>& msobjBuiltins() {
 // ---- 3D SDF Scene (.msscene) dictionaries ----
 inline const std::unordered_set<std::string_view>& mssceneKeywords() {
     static const std::unordered_set<std::string_view> s = {
-        "scene", "camera3d", "light", "sky", "fog", "place", "group", "scene3d",
-        "let", "var", "fn", "import", "palette", "post", "env"
+        "scene", "import", "object", "camera3d", "light", "sky", "fog", "place", "group", "material"
     };
     return s;
 }
 
 inline const std::unordered_set<std::string_view>& mssceneFunctions() {
     static const std::unordered_set<std::string_view> s = {
-        "look_at", "orbit", "dolly", "directional", "point", "spot", "ambient",
-        "vec3", "rgb", "rgba", "with_alpha", "ease", "spring", "keyframes", "tween",
-        "sin", "cos", "clamp", "mix", "pulse", "since_last"
+        "sin", "cos", "tan", "abs", "sqrt", "pow", "min", "max", "clamp", "mix", "smoothstep",
+        "fract", "floor", "ceil", "mod", "exp", "sign", "hash", "noise"
     };
     return s;
 }
 
 inline const std::unordered_set<std::string_view>& mssceneBuiltins() {
     static const std::unordered_set<std::string_view> s = {
-        "time", "global_time", "duration", "width", "height", "song_beat", "song_bar",
-        "audio_level", "bass", "mid", "high", "beat", "true", "false", "pi",
-        "shadows", "ao", "bloom", "persp", "ortho"
+        "time", "global_time", "audio", "bass", "mid", "high", "beat", "pi",
+        "kind", "directional", "point", "dir", "pos", "target", "fov", "rot", "scale", "color", "intensity",
+        "top", "bottom", "tonemap", "aces", "density"
+    };
+    return s;
+}
+
+// ---- Theme (.mstyle) dictionaries; the names of the colors come from the theme editor ----
+inline const std::unordered_set<std::string_view>& themeKeywords() {
+    static const std::unordered_set<std::string_view> s = {"theme", "palette", "colors", "shape", "fonts", "images"};
+    return s;
+}
+inline const std::unordered_set<std::string_view>& themeFunctions() {
+    static const std::unordered_set<std::string_view> s = {
+        "mix", "lighten", "darken", "saturate", "desaturate", "turn", "alpha", "contrast", "rgb", "hsl"
+    };
+    return s;
+}
+inline const std::unordered_set<std::string_view>& themeBuiltins() {
+    static const std::unordered_set<std::string_view> s = {
+        "author", "version", "about", "rounding", "field_rounding", "tab_rounding", "border", "field_border", "scrollbar",
+        "padding", "spacing", "window_opacity", "ui", "code", "fallback", "background", "logo", "shader", "fit", "opacity",
+        "cover", "contain", "stretch", "tile", "center"
     };
     return s;
 }
@@ -397,15 +419,18 @@ inline std::vector<TokenSpan> tokenizeLine(CodeLanguage lang, std::string_view l
                 const bool is_kw = inSet(w, maslKeywords()) ||
                     (lang == CodeLanguage::Mssl && inSet(w, msslKeywords())) ||
                     (lang == CodeLanguage::MsObj3D && inSet(w, msobjKeywords())) ||
-                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneKeywords()));
+                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneKeywords())) ||
+                    (lang == CodeLanguage::Theme && inSet(w, themeKeywords()));
                 const bool is_fn = inSet(w, maslFunctions()) ||
                     (lang == CodeLanguage::Mssl && inSet(w, msslFunctions())) ||
                     (lang == CodeLanguage::MsObj3D && inSet(w, msobjFunctions())) ||
-                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneFunctions()));
+                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneFunctions())) ||
+                    (lang == CodeLanguage::Theme && inSet(w, themeFunctions()));
                 const bool is_bi = inSet(w, maslBuiltins()) ||
                     (lang == CodeLanguage::Mssl && inSet(w, msslBuiltins())) ||
                     (lang == CodeLanguage::MsObj3D && inSet(w, msobjBuiltins())) ||
-                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneBuiltins()));
+                    (lang == CodeLanguage::MsScene3D && inSet(w, mssceneBuiltins())) ||
+                    (lang == CodeLanguage::Theme && inSet(w, themeBuiltins()));
                 if (is_kw) push(start, i - start, TokenKind::Keyword);
                 else if (inSet(w, maslControls())) push(start, i - start, TokenKind::Control);
                 else if (is_fn || is_call) push(start, i - start, TokenKind::Function);
@@ -581,6 +606,55 @@ inline std::vector<std::string> extractDeclaredSymbols(CodeLanguage lang, std::s
     return out;
 }
 
+/// The line, from 1, that declares `name`, or 0. Names of shots, objects and scenes may be in quotes.
+inline int findDeclarationLine(CodeLanguage lang, std::string_view text, std::string_view name) {
+    using namespace code_model_detail;
+    if (name.empty()) return 0;
+    static const std::unordered_set<std::string_view> kMasl = {
+        "let", "var", "rig", "fn", "font", "shot", "param", "color", "tex", "texture", "shader",
+        "object", "material", "scene", "light", "camera3d", "theme", "for"};
+    static const std::unordered_set<std::string_view> kScore = {"pattern", "section", "groove", "track", "drums", "vocal"};
+    const auto& words = lang == CodeLanguage::WauvioScore ? kScore : kMasl;
+    bool comment = false, entries = false;
+    int line_no = 0, depth = 0;
+    for (std::size_t pos = 0u; pos <= text.size();) {
+        const std::size_t end = std::min(text.find('\n', pos), text.size());
+        const std::string_view line = text.substr(pos, end - pos);
+        pos = end + 1u;
+        ++line_no;
+        std::string_view before;                // the word before this one
+        for (const auto& tok : tokenizeLine(lang, line, comment)) {
+            std::string_view word = line.substr(tok.start, tok.len);
+            if (tok.kind == TokenKind::Comment) continue;
+            if (word == "{" || word == "}") { depth += word == "{" ? 1 : -1; if (depth <= 0) entries = false; }
+            if (word.size() > 1u && word.front() == '"') word = word.substr(1u, word.size() - 2u);
+            if (word == name && words.count(before)) return line_no;
+            if (word == name && entries) {      // "mint: #48E8D2" in a palette or a list of assets
+                const auto after = line.find_first_not_of(" \t", tok.start + tok.len);
+                if (after != std::string_view::npos && line[after] == ':') return line_no;
+            }
+            if (word == "palette" || word == "assets") { entries = true; depth = 0; }
+            if (!word.empty() && (isIdentStart(word.front()))) before = word;
+            else if (word.find_first_not_of(" \t") != std::string_view::npos) before = {};
+        }
+    }
+    return 0;
+}
+
+/// "#RGB", "#RRGGBB" or "#RRGGBBAA" as 0 to 1. False if it is none of them.
+inline bool parseHexColor(std::string_view s, float (&rgba)[4]) noexcept {
+    if (s.empty() || s[0] != '#' || (s.size() != 4u && s.size() != 7u && s.size() != 9u)) return false;
+    const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    rgba[3] = 1.0f;
+    const bool brief = s.size() == 4u;
+    for (std::size_t i = 0u; i < (brief ? 3u : (s.size() - 1u) / 2u); ++i) {
+        const int a = digit(s[brief ? i + 1u : i * 2u + 1u]), b = brief ? a : digit(s[i * 2u + 2u]);
+        if (a < 0 || b < 0) return false;
+        rgba[i] = static_cast<float>(a * 16 + b) / 255.0f;
+    }
+    return true;
+}
+
 /// Computes the identifier/token prefix right before `cursor_pos` (including leading `@` or `!` for Score).
 inline std::size_t completionPrefixStart(CodeLanguage lang, std::string_view text, std::size_t cursor_pos) noexcept {
     using namespace code_model_detail;
@@ -666,9 +740,14 @@ inline std::vector<CompletionItem> collectCompletions(CodeLanguage lang,
             for (std::string_view kw : mssceneKeywords()) add(std::string(kw), std::string(kw), "kw", "3D SDF scene keyword");
             for (std::string_view fn : mssceneFunctions()) add(std::string(fn), std::string(fn), "fn", "3D SDF camera / light helper");
             for (std::string_view bi : mssceneBuiltins()) add(std::string(bi), std::string(bi), "var", "3D SDF scene builtin");
+        } else if (lang == CodeLanguage::Theme) {
+            candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [](const auto& c) { return c.kind == "ctrl"; }), candidates.end());
+            for (std::string_view kw : themeKeywords()) add(std::string(kw), std::string(kw), "kw", "Part of a theme");
+            for (std::string_view fn : themeFunctions()) add(std::string(fn), std::string(fn) + "(", "fn", "Makes a color");
+            for (std::string_view bi : themeBuiltins()) add(std::string(bi), std::string(bi), "var", "Setting");
         } else {
             for (std::string_view kw : maslKeywords()) add(std::string(kw), std::string(kw), "kw", "MASL declaration keyword");
-            static constexpr std::array<std::pair<const char*, const char*>, 15> kSnippets = {{
+            static constexpr std::array<std::pair<const char*, const char*>, 16> kSnippets = {{
                 {"rect", "rect(x, y, w, h, fill: )"},
                 {"rounded_rect", "rounded_rect(x, y, w, h, r: 12, fill: )"},
                 {"gradient_rect", "gradient_rect(0, 0, width, height, stops: (#000 @ 0.0, #222 @ 1.0), angle: 90)"},
@@ -680,6 +759,7 @@ inline std::vector<CompletionItem> collectCompletions(CodeLanguage lang,
                 {"shader", "shader(\"fx.mssl\", p0: 0.5, p1: global_time)"},
                 {"spring", "spring(time, 3.0, 0.5)"},
                 {"ease", "ease(clamp(time, 0.0, 1.0), quint_out)"},
+                {"bezier", "bezier((x0, y0), (cx, cy), (x1, y1), ...) draws; ease bezier(x1, y1, x2, y2) eases"},
                 {"pulse", "pulse(global_time, kicks, 0.14)"},
                 {"since_last", "since_last(global_time, kicks)"},
                 {"load_csv", "load_csv(\"data.csv\", col: \"t\")"},
