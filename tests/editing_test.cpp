@@ -205,6 +205,86 @@ shot "a" (2.0s) {
 }
 )MASL";
 
+static int movesByPhysics() {
+    const SceneClock clock{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (const auto& e : sceneEmitters()) {
+        std::string text = emptyScene("one");
+        const int i = addSceneEmitter(text, e, {1.0f, 0.0f, 0.0f});
+        CHECK(i >= 0 && readScene(text)[static_cast<std::size_t>(i)].field("pos") && compiles3D(text));
+        const int twin = duplicateSceneItem(text, i, {1.0f, 0.0f, 0.0f});
+        CHECK(twin > i && readScene(text)[static_cast<std::size_t>(twin)].name == std::string(e.id) + "_2" && compiles3D(text));
+    }
+    std::string text = emptyScene("s");
+    const auto items = [&] { return readScene(text); };
+    const auto at = [&](int i) { return items()[static_cast<std::size_t>(i)]; };
+    const auto count = [&](std::string_view kind) { const auto all = items(); return std::count_if(all.begin(), all.end(), [&](const SceneItem& i) { return i.kind == kind; }); };
+
+    // Effects are collected in one post { }, and are changed like shapes.
+    addSceneShape(text, sceneShapes()[1], {});
+    CHECK(addSceneEffect(text, "bloom(threshold: 0.7)") >= 0);
+    const int dark = addSceneEffect(text, "vignette(0.5)");
+    CHECK(dark >= 0 && count("post") == 1 && at(dark).kind == "effect" && at(dark).name == "vignette" && at(dark).field("strength") && compiles3D(text));
+    CHECK(removeSceneItem(text, dark) && !has(text, "vignette") && compiles3D(text));
+    std::string brief = "scene \"s\" { sphere(r: 1)  post { bloom(0.5) } }";
+    CHECK(addSceneEffect(brief, "grain(0.1)") >= 0 && compiles3D(brief));
+
+    // A spinning cube of double size falls: it stands still, and the scene gets a ground.
+    text = emptyScene("s");
+    const int first = addSceneShape(text, sceneShapes()[0], {0.0f, 2.0f, 0.0f});
+    growSceneItem(text, at(first), {2.0f, 2.0f, 2.0f});
+    setSceneMotion(text, first, SceneMotion::Spin, clock);
+    CHECK(makeSceneBody(text, first, {}, clock));
+    const auto placeOf = [&](const char* name) { const auto all = items(); for (std::size_t i = 0u; i < all.size(); ++i) if (all[i].kind == "place" && all[i].name == name) return static_cast<int>(i); return -1; };
+    CHECK(has(text, "body: box") && has(text, "size: (2.0, 2.0, 2.0)") && !has(text, "time *") && count("physics") == 1 && compiles3D(text));
+    addSceneShape(text, sceneShapes()[1], {2.0f, 3.0f, 0.0f});
+    CHECK(makeSceneBody(text, placeOf("ball_1"), {}, clock) && has(text, "body: ball, r: 0.5") && count("physics") == 1 && compiles3D(text));
+    // Made larger, its body grows with it.
+    std::string larger = text;
+    growSceneItem(larger, at(placeOf("cube_1")), {1.5f, 1.0f, 1.0f});
+    CHECK(has(larger, "scale: (3.0, 2.0, 2.0)") && has(larger, "size: (3.0, 2.0, 2.0)") && compiles3D(larger));
+    larger = text;
+    growSceneItem(larger, at(placeOf("ball_1")), {2.0f, 2.0f, 2.0f});
+    CHECK(has(larger, "body: ball, r: 1") && compiles3D(larger));
+    const int spring = addSceneSpring(text, placeOf("cube_1"));
+    CHECK(spring >= 0 && at(spring).kind == "spring" && at(spring).name == "cube_1" && at(spring).field("to") && compiles3D(text));
+    CHECK(addSceneKick(text, placeOf("cube_1")) >= 0 && has(text, "kick cube_1 {") && compiles3D(text));
+    // A copy has an id of its own.
+    CHECK(duplicateSceneItem(text, placeOf("cube_1"), {3.0f, 0.0f, 0.0f}) >= 0 && compiles3D(text));
+    text.insert(text.rfind('}'), "  emitter dust { on: cube_1, rate: 20 }\n  spring cube_1 ball_1 { length: 1 }\n");
+    CHECK(!compiles3D("scene { emitter dust { on: nobody } }") && count("spring") == 2);
+    freeSceneBody(text, placeOf("cube_1"));
+    CHECK(count("spring") == 0 && count("kick") == 0 && !at(placeOf("cube_1")).field("body") && !at(placeOf("cube_1")).field("size") && has(text, "emitter dust { pos: (0.0, 2.0, 0.0)") && compiles3D(text));
+    CHECK(removeSceneItem(text, placeOf("ball_1")) && compiles3D(text));
+
+    // What can't fall stays as it is.
+    text = emptyScene("s");
+    const int floor = addSceneShape(text, *std::find_if(sceneShapes().begin(), sceneShapes().end(), [](const SceneShape& s) { return std::string_view(s.id) == "floor"; }), {});
+    const std::string before = text;
+    CHECK(!makeSceneBody(text, floor, {}, clock) && text == before);
+    text = "object a { sphere(r: 1) }\nscene {\n  place a { pos: (id.x, 1, 0) }\n}\n";
+    const std::string odd = text;
+    CHECK(!makeSceneBody(text, 3, {}, clock) && text == odd);
+    return 0;
+}
+
+static int remembersScripts() {
+    MaslIndex index;
+    std::string s = kDrawing;
+    for (int round = 0; round < 2; ++round) {
+        const auto& x = index.of(s);
+        CHECK(x.source() == s);
+        for (int l = -1; l < 20; ++l) {
+            const auto a = index.unit(l), b = maslUnitAt(s, l);
+            const auto c = index.call(l), d = parseMaslCallAtLine(s, l);
+            CHECK(a.valid == b.valid && a.begin == b.begin && a.end == b.end && a.last_line == b.last_line && a.name == b.name && a.alone == b.alone);
+            CHECK(c.valid == d.valid && c.fn_name == d.fn_name && c.args.size() == d.args.size() && c.rparen_pos == d.rparen_pos);
+        }
+        CHECK(index.shots().size() == parseMaslShots(s).size() && index.groups().size() == findMaslGroups(s).size());
+        s.insert(s.find("  layer front"), "  layer more {\n    group { circle(1, 1, r: 2) }\n  }\n");
+    }
+    return 0;
+}
+
 static int arrangesDrawings() {
     std::string s = kDrawing;
     CHECK(compiles2D(s));
@@ -340,6 +420,8 @@ int main() {
 #ifdef MELOVIO_HAS_MASL
     RUN(picksPlaces);
 #endif
+    RUN(movesByPhysics);
+    RUN(remembersScripts);
     RUN(arrangesDrawings);
     RUN(groupsDrawings);
     RUN(writesSceneParts);

@@ -1,0 +1,2 @@
+palette { warm: #FFB347, hot: #FF4D2E }
+emitter embers(rate: 40, life: (0.8, 1.6), at: -2s, speed: (20, 60), spread: 25, gravity: -20, size: (3, 8), shape: glow, color: warm, color_end: hot)

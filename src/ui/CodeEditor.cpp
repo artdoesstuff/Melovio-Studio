@@ -402,7 +402,8 @@ bool CodeEditor::render(const char* id,
     for (;;) {
         const std::size_t nl = text.find('\n', pos);
         const std::size_t line_end = (nl == std::string::npos) ? n : nl;
-        const std::string_view line(text.data() + pos, line_end - pos);
+        // A picture inside of a script is one line of a million characters. Its start is enough to see what it is.
+        const std::string_view line(text.data() + pos, std::min<std::size_t>(line_end - pos, 4096u));
         const float y = text_y0 + static_cast<float>(line_idx) * line_h;
         const bool visible = (y + line_h >= at.y) && (y <= at.y + ed_h);
 

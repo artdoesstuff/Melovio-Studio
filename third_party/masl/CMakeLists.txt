@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(melovio VERSION 1.0.0 LANGUAGES C CXX)
+project(melovio VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,8 +35,11 @@ add_library(melovio STATIC
     src/audio/masl_vorbis_backend.cpp
     src/compiler/compiler.cpp
     src/compiler/mssl.cpp
+    src/compiler/pack.cpp
     src/compiler/sdf3d.cpp
     src/font/masl_font.cpp
+    src/sim/physics.cpp
+    src/sim/scene.cpp
     src/vm/vm.cpp
     src/backends/gl/masl_gl.cpp
 )

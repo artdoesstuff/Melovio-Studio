@@ -48,6 +48,8 @@ private:
     bool     font_is_sdf_           = false;
     uint32_t fallback_tex_          = 0;
     uint32_t asset_textures_[MAX_ASSETS]{};
+    struct PictureFrom { std::string path; int64_t time = 0; uint64_t size = 0; bool ok = false; };
+    PictureFrom picture_from_[MAX_ASSETS];      // the file that each of them shows, to read it again only when it changes
 
     uint32_t sdf_prog_   = 0;
     uint32_t blend_prog_ = 0;
@@ -55,6 +57,9 @@ private:
     uint32_t trans_prog_ = 0;
     uint32_t blur_prog_  = 0;
     uint32_t shade_prog_ = 0;
+    uint32_t depth_prog_ = 0;
+    uint32_t picture_prog_ = 0;
+    uint32_t scene_ubo_[2]{};   // MaslLive and MaslMoving of 3D scenes
 
     struct SdfUniforms {
         int uCommands = -1, uFontAtlas = -1, uFontIsSdf = -1, uPathSegs = -1, uAuxBuf = -1, uBlitTex = -1;
@@ -92,6 +97,9 @@ private:
     uint32_t bloom_a_fbo_ = 0, bloom_a_tex_ = 0;
     uint32_t bloom_b_fbo_ = 0, bloom_b_tex_ = 0;
     uint32_t trail_fbo_   = 0, trail_tex_   = 0;
+    // A 3D scene with effects of its own: made when the first one is drawn
+    uint32_t space_fbo_     = 0, space_tex_     = 0, space_depth_tex_ = 0;
+    uint32_t space_out_fbo_ = 0, space_out_tex_ = 0;
     uint32_t pbo_[2]{};
     uint32_t pbo_write_idx_ = 0;
 
@@ -113,7 +121,10 @@ private:
 
     CustomShaderSlot* get_custom_shader(const FramePacket& pkt, uint32_t idx, bool is_draw);
     void draw_shader_rect(const FramePacket& pkt, const DrawCmd& cmd, const float cam_xform[6],
-                          int has_clip, bool is_clip_pass);
+                          int has_clip, bool is_clip_pass, uint32_t target_fbo);
+    void need_space_targets();
+    // The passes that read how far away things are, for the scene that was drawn last
+    void apply_depth_pass(const PostPass& pass, uint32_t& dst_fbo, uint32_t& dst_tex);
     // Runs the passes tagged for one layer (or, with layer_tag 0, for the whole shot)
     void apply_post_passes(const FramePacket& pkt, const ShotSlice& shot, uint32_t layer_tag,
                            uint32_t& dst_fbo, uint32_t& dst_tex);

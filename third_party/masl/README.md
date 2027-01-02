@@ -12,6 +12,8 @@ Write human-readable `.masl` scripts with beat/bar timing, reusable rigs, proced
 - **Music & Data Sync:** `bpm` tempo clock with `b`/`beats`/`bars` time literals, real-time audio envelopes (`audio_level`, `bass`, `mid`, `high`, `beat` via miniaudio), `load_csv()`, `load_srt()`, and $O(\log N)$ `pulse()` / `since_last()` event-timing helpers.
 - **GPU SDF Vector & Pattern Pipeline:** Anti-aliased `rect`, `rounded_rect`, `gradient_rect`, `radial_gradient`, `circle`, `line`, `star`, `poly`, `arc`, procedural `path {}` Beziers with `trim:`/`dash:`, native `particles()`, and single-draw-call pattern shaders (`sunburst`, `stripes`, `halftone`, `grid_pattern`, `scanlines`, `rings_pattern`).
 - **Element Placement:** `rotate:` (degrees), `scale:` and `opacity:` on every drawing call except `shader_rect` and `scene3d` (`mist` takes no `scale:`), around the element's own middle.
+- **Particles & Physics:** Deterministic emitters, `.msprt` particle packs, and simple rigid-body physics (balls, boxes, springs, kicks), in 2D and in 3D scenes.
+- **3D Scenes:** Signed-distance objects (`.msobj`) and scenes (`.msscene`) with lights, fog, particles, physics, depth of field and post effects, drawn with `scene3d()`.
 - **Typography & Vertical CJK:** Multi-slot named SDF fonts (up to 8 slots), vertical `tategaki` layout with automatic punctuation substitution, `valign: middle`, vertical gradient fills (`fill_end:`), single-pass SDF strokes, double outlines (`outer_stroke:`), 3D `extrude:`, and drop shadows.
 - **Compositing & 2.5D:** Layers with blend modes (`normal`, `multiply`, `screen`, `overlay`, `mask`, `cutout`, `add`), Gaussian blur, static layer caching (`cache: true`), 3D perspective projection (`persp_x`, `persp_y`, `fov`), `skew()`, `clip` / `clip(invert: true)` stencil masks, and shot transitions (`crossfade`, `dip`, `wipe`, `slide`).
 - **Post-Processing & Custom GLSL:** Built-in `bloom`, `vignette`, `grain`, `contrast`, `zoom_blur`, `glitch`, `grade`, `halftone_post`, persistent feedback `trail`, Voronoi glass-shard / barrel `refract`, and custom GLSL 330 fragment shaders via `post { shader("fx.frag", ...) }`. Effects apply to the whole shot, or to one layer when `post {}` is inside that `layer {}`.
@@ -46,6 +48,39 @@ shot "opener" (4bars) {
 ```
 
 ---
+
+## What's New in 1.1.0
+
+- **Particles.** `emitter()` makes bursts and streams with lifetime, gravity, drag, a floor to bounce on, and color and size over time. Patterns (`emitter name(...)`) can be used again with `like:`.
+- **Particle packs.** A `.msprt` file holds patterns and their pictures in one file, to `import` and to share. `masl_export --pack` makes one.
+- **Physics.** `physics { }` has balls, boxes, floors, walls, springs and kicks. The result is the same whether you play, jump around or export.
+- **All of that in 3D, too.** `.msscene` has `emitter`, `physics`, `spring`, `kick`, and a `post { }` with the effects of the picture plus `dof` and `depth_glow`.
+- **Fast editing.** A 3,000-line script compiles in about 6 ms instead of 120, and with `masl_set_live_values()` a 3D scene takes new numbers without building its shader again.
+- Times can be written with a space: `1 beat`, `4 bars`.
+- Scripts from before look the same.
+
+```masl
+canvas 1920x1080 @ 60fps
+bpm 120
+import "sparks.msprt"
+
+shot "drop" (4 bars) {
+    physics(gravity: 1400, floor: 1000, left: 0, right: width) {
+        let crate = box(960, 200, 160, 160, angle: 20)
+        kick(crate, at: 1 bar, every: 1 bar, vy: -900, spin: 200)
+    }
+    group {
+        translate(body_x(crate), body_y(crate))
+        rotate(body_rot(crate))
+        rect(-80, -80, 160, 160, fill: #F2B84B)
+    }
+    emitter(body_x(crate), body_y(crate), like: embers)
+    emitter(960, 1000, burst: 60, every: 1 beat, life: (0.4, 1), speed: (200, 800), spread: 70, gravity: 900,
+            shape: confetti, size: (6, 12), color: hsl(particle * 47, 0.85, 0.6))
+}
+```
+
+`examples/particles_physics.masl` shows all of it.
 
 ## What's New in 0.7.0
 
@@ -112,7 +147,7 @@ Controls: `Space` (play/pause), `Left`/`Right` (scrub), `R` (reload), `H` (toggl
 ### Headless Exporter & Validator (`masl_export`)
 ```bash
 # Export to 60fps MP4 (auto-muxes declared audio track)
-./build/masl_export scene.masl --out output.mp4 --fps 60
+./build/masl_export scene.masl --mp4 output.mp4 --fps 60
 
 # Validate compilation and check safe margins across the timeline
 ./build/masl_export --check --safe-margin 45 scene.masl
@@ -120,8 +155,11 @@ Controls: `Space` (play/pause), `Left`/`Right` (scrub), `R` (reload), `H` (toggl
 # Render a visual contact sheet
 ./build/masl_export --contact-sheet preview.png scene.masl
 
+# Make a particle pack, with its pictures inside, out of a script that holds only patterns
+./build/masl_export my_sparks.masl --pack my_sparks.msprt
+
 # Override top-level `var` declarations
-./build/masl_export scene.masl --var title="Episode 01" --out ep01.mp4
+./build/masl_export scene.masl --var title="Episode 01" --mp4 ep01.mp4
 ```
 
 ---
@@ -156,6 +194,7 @@ masl_destroy(eng);
 ├── src/
 │   ├── compiler/           # Lexer, parser & bytecode compiler
 │   ├── vm/                 # Stack VM, opcodes & CPU layer cache
+│   ├── sim/                # Particles, physics & the moving parts of 3D scenes
 │   ├── ir/                 # FramePacket, DrawCmd & PostPass IR
 │   ├── backends/gl/        # OpenGL 3.3 SDF & post-processing renderer
 │   ├── font/               # 4x-supersampled EDT SDF font atlas builder

@@ -874,7 +874,137 @@ shot "ext" (1.0s) {
         assert(!masl_compile(eng, twice, std::strlen(twice)) && std::strstr(masl_get_error(eng), "twice"));
     }
 
+    // 44. Particles and physics: the same picture whether the clock jumps there or runs there
+    {
+        const char* src = R"(canvas 640x360 @ 60fps
+            bpm 120
+            emitter dust(rate: 100, life: (0.5, 1), speed: (10, 50), spread: 180, color: #FFCC44)
+            shot "s" (8s) {
+                physics(gravity: 900, floor: 320, left: 0, right: 640) {
+                    let a = box(300, 300, 40, 40)
+                    let b = box(310, 200, 40, 40, angle: 20)
+                    for i in 0..5 { ball(100 + i * 20, 50, 10, vx: 100) }
+                    let p = ball(560, 120, 14)
+                    spring(p, x: 560, y: 40, length: 60)
+                    kick(a, at: 2b, every: 3s, vx: 200, vy: -500, spin: 200)
+                }
+                for i in 0..body_count() { circle(body_x(i), body_y(i), r: 4 + abs(body_rot(i)) * 0.001, fill: #FFFFFF) }
+                emitter(body_x(b), body_y(b), like: dust)
+                emitter(100, 300, burst: 30, every: 1b, life: 1, speed: 200, gravity: 500, floor: 320, shape: confetti)
+            })";
+        if (!masl_compile(eng, src, std::strlen(src))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        const auto shown = [](masl_engine_t* e, float t) {
+            const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(e, t));
+            if (!pkt) std::fprintf(stderr, "EVAL ERR: %s\n", masl_get_error(e));
+            assert(pkt && pkt->command_count > 8u);
+            return std::string(reinterpret_cast<const char*>(pkt->commands), pkt->command_count * sizeof(masl::DrawCmd));
+        };
+        masl_engine_t* other = masl_create(4 * 1024 * 1024);
+        assert(masl_compile(other, src, std::strlen(src)));
+        const std::string jumped = shown(other, 5.5f);
+        std::string       played;
+        for (int i = 0; i <= 330; ++i) played = shown(eng, float(i) / 60.0f);
+        assert(played == jumped);
+        const std::string early = shown(other, 1.25f);
+        shown(other, 7.9f);
+        assert(shown(other, 1.25f) == early && shown(eng, 1.25f) == early);
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 7.5f));
+        for (uint32_t i = 0; i < 8u; ++i) {        // nothing fell out of the room
+            const float* at = pkt->commands[i].geom;
+            assert(at[0] > 0.0f && at[0] < 640.0f && at[1] < 320.0f);
+        }
+        masl_destroy(other);
+
+        // A tower that nothing touches stands still
+        const char* tower = R"(canvas 640x1080 @ 60fps
+            shot "s" (8s) {
+                physics(gravity: 1400, floor: 1040, bounce: 0.1, friction: 0.6) { for i in 0..10 { box(300, 1005 - i * 70, 110, 70) } }
+                for i in 0..10 { circle(body_x(i), body_y(i), r: 4, fill: #FFFFFF) }
+            })";
+        assert(masl_compile(eng, tower, std::strlen(tower)));
+        pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 7.5f));
+        assert(pkt && pkt->command_count == 10u);
+        for (uint32_t i = 0; i < 10u; ++i) assert(std::fabs(pkt->commands[i].geom[0] - 300.0f) < 10.0f && std::fabs(pkt->commands[i].geom[1] - (1005.0f - 70.0f * float(i))) < 10.0f);
+
+        // Each particle knows its number, and an emitter can have begun before the shot
+        const char* numbers = R"(canvas 640x360 @ 60fps
+            shot "s" (4s) { emitter(particle * 10, 50, burst: 5, life: 1, speed: 0, size: 5)  emitter(5, 300, at: -1s, rate: 10, life: 1, speed: 0, size: 5) })";
+        if (!masl_compile(eng, numbers, std::strlen(numbers))) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(eng)); assert(false); }
+        pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 0.05f));
+        assert(pkt && pkt->command_count == 15u);
+        for (uint32_t i = 0; i < 5u; ++i) assert(pkt->commands[i].geom[0] == 10.0f * float(i));
+
+        // A particle that was left behind does not follow
+        const char* trail = R"(canvas 640x360 @ 60fps
+            shot "s" (4s) { emitter(time * 100, 50, rate: 10, life: 1, speed: 0, size: 5) })";
+        assert(masl_compile(eng, trail, std::strlen(trail)));
+        pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 2.05f));
+        assert(pkt && pkt->command_count == 10u);
+        for (uint32_t i = 0; i < 10u; ++i) assert(std::fabs(pkt->commands[i].geom[0] - (110.0f + 10.0f * float(i))) < 0.1f);
+
+        for (const char* wrong : {
+            R"(shot "s" (1s) { physics() { ball(time, 0, 5) } })", R"(shot "s" (1s) { physics() { rect(0, 0, 5, 5) } })",
+            R"(shot "s" (1s) { physics() { ball(1, 2) } })", R"(shot "s" (1s) { circle(particle, 0, r: 4) })", R"(shot "s" (1s) { emitter(1, 2, rate: particle) })", R"(shot "s" (1s) { emitter(1, 2, rat: 4) })",
+            R"(shot "s" (1s) { emitter(1, 2, like: nothing) })", R"(shot "s" (1s) { emitter(1) })", R"(shot "s" (1s) { emitter(1, 2, rate: 1, rate: 2) })" }) {
+            assert(!masl_compile(eng, wrong, std::strlen(wrong)));
+        }
+        const char* own = R"(rig emitter(x) { circle(x, 0, r: 5, fill: #FFFFFF) } shot "s" (1s) { emitter(1) })";     // older scripts can have one
+        assert(masl_compile(eng, own, std::strlen(own)));
+    }
+
+    // 45. 3D scenes: numbers change without a new shader, and bodies, particles and effects reach the renderer
+    {
+        std::string scene = R"(object cube { box(size: (1, 1, 1)) }
+            emitter dust { rate: 50, life: 1, color: #FFAA00 }
+            scene {
+                camera3d main { pos: (0, 2, 7), target: (0, 1, 0), fov: 45 }
+                physics { gravity: 9.8, floor: 0 }
+                place cube { body: box, id: a, size: 1, pos: (0, 3, 0) }
+                place cube { pos: (2, 0.5, 0), rot: (0, 30, 0) }
+                kick a { at: 2b, vel: (0, 5, 0) }
+                emitter { like: dust, on: a }
+                post { dof(focus: 7), bloom(threshold: 0.5), depth_glow(strength: 1) }
+            })";
+        const auto compiled = [&](masl_engine_t* e) {
+            if (!masl_compile_sdf3d_preview(e, scene.data(), scene.size(), true, "", nullptr, nullptr, 0)) { std::fprintf(stderr, "COMPILE ERR: %s\n", masl_get_error(e)); assert(false); }
+            return std::string(masl_get_transpiled_glsl(e));
+        };
+        masl_set_live_values(eng, true);
+        const std::string before = compiled(eng);
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 1.5f));
+        assert(pkt && pkt->shader_live && pkt->shader_live_count[0] > 10u && pkt->commands[0].fill_color > 0u);
+        const masl::AuxVec4* more = pkt->aux_vec4 + pkt->commands[0].stroke_color + 6;
+        assert(more[0].x == 6.0f && more[0].y >= 4.0f + 2.0f * 40.0f);
+        const float height = more[7].y;
+        assert(height > 0.45f && height < 3.0f);
+        scene.replace(scene.find("(2, 0.5, 0)"), 11, "(-2, 1, 3)");
+        scene.replace(scene.find("(0, 30, 0)"), 10, "(5, -40, 0)");
+        assert(compiled(eng) == before);
+        masl_set_live_values(eng, false);
+        const std::string fixed = compiled(eng);
+        assert(fixed.find("uLive") == std::string::npos && before.find("uLive") != std::string::npos);
+    }
+
+    // 46. Particle packs hold what they need, and nothing else
+    {
+        const char* pack = R"(palette { gold: #FFD166 } emitter fairy(rate: 60, life: 1, color: gold, shape: glow) rig puff(x, y) { emitter(x, y, burst: 9, life: 2) })";
+        const char* made = masl_make_pack(eng, pack, std::strlen(pack), "");
+        assert(made && std::strcmp(made, pack) == 0);
+        assert(masl_compile_with_path(eng, pack, std::strlen(pack), "fairy.msprt"));       // alone, it shows what is in it
+        const auto* pkt = static_cast<const masl::FramePacket*>(masl_eval_frame(eng, 1.5f));
+        assert(pkt && pkt->command_count > 60u);
+        for (const char* wrong : {
+            R"(shot "s" (1s) { })", R"(let a = load_csv("a.csv"))", R"(assets { a: "../a.png" })", R"(assets { a: "/a.png" })", R"(import "b.masl")",
+            R"(rig r(x) { shader_rect(0, 0, 1, 1, "a.frag") })", R"(rig r(x) { scene3d(0, 0, 1, 1, "a.msscene") })", R"(font "a.ttf")", R"(audio "a.wav")",
+            R"(assets { a: "data:image/png;base64,AAAA" })" }) {
+            assert(!masl_compile_with_path(eng, wrong, std::strlen(wrong), "wrong.msprt"));
+            assert(!masl_make_pack(eng, wrong, std::strlen(wrong), ""));
+        }
+        std::string deep = "rig r(x) { let a = " + std::string(100000, '(');
+        assert(!masl_compile_with_path(eng, deep.data(), deep.size(), "deep.msprt") && std::strstr(masl_get_error(eng), "deep"));
+    }
+
     masl_destroy(eng);
-    std::printf("[masl_vm_tests] All 43 VM/compiler regression tests passed.\n");
+    std::printf("[masl_vm_tests] All 46 VM/compiler regression tests passed.\n");
     return 0;
 }

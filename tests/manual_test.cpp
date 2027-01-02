@@ -199,6 +199,20 @@ static Problems checkMasl(const Block& b) {
     return drawn == 0u ? "nothing is drawn" : "";
 }
 
+/// A pack is checked by using it: each of its emitters is shown.
+static Problems checkPack(const Block& b) {
+    const auto path = kDir / "checked.msprt";
+    std::ofstream(path, std::ios::binary) << b.code;
+    Engine eng;
+    std::string text = "canvas 640x360 @ 60fps\nbpm 120\nimport \"checked.msprt\"\nshot \"s\" (4s) {\n";
+    for (std::size_t at = b.code.find("emitter "); at != std::string::npos; at = b.code.find("emitter ", at + 1u)) text += "emitter(320, 180, like: " + b.code.substr(at + 8u, b.code.find('(', at) - at - 8u) + ")\n";
+    text += "}\n";
+    const auto script = (kDir / "example.masl").string();
+    if (!masl_make_pack(eng.e, b.code.data(), b.code.size(), path.string().c_str()) || !masl_compile_with_path(eng.e, text.data(), text.size(), script.c_str())) return masl_get_error(eng.e);
+    if (!masl_eval_frame(eng.e, 0.6f)) return std::string("frame: ") + masl_get_error(eng.e);
+    return masl_get_draw_cmd_count(eng.e) < 20u ? "too few particles" : "";
+}
+
 static void keepGlsl(masl_engine_t* e) {
     static int n = 0;
     if (const char* dir = std::getenv("MELOVIO_GLSL_DIR")) std::ofstream(fs::path(dir) / ("manual" + std::to_string(n++) + ".frag")) << masl_get_transpiled_glsl(e);
@@ -224,11 +238,12 @@ static int examples() {
     fs::create_directories(kDir);
     for (const auto& p : manual::pages()) for (const auto& s : p.sections) for (const auto& b : s.blocks) {     // for the scripts that use them
         if (b.lang == "msscene" && !fs::exists(kDir / "scene.msscene")) std::ofstream(kDir / "scene.msscene", std::ios::binary) << b.code;
+        if (b.lang == "msprt") std::ofstream(kDir / "embers.msprt", std::ios::binary) << b.code;
     }
     std::map<std::string, std::function<Problems(const Block&)>> checks{
         {"wscore", checkScore}, {"mstyle", checkTheme}, {"wsfx", checkWsfx}, {"winst", checkWinst}, {"wgp", checkWgp}, {"wcp", checkWcp}, {"wscene", checkWscene},
 #ifdef MELOVIO_HAS_MASL
-        {"masl", checkMasl}, {"mssl", checkMssl}, {"msobj", check3D}, {"msscene", check3D},
+        {"masl", checkMasl}, {"mssl", checkMssl}, {"msobj", check3D}, {"msscene", check3D}, {"msprt", checkPack},
 #endif
     };
     int bad = 0, good = 0;

@@ -65,6 +65,10 @@ public:
 
     /// Opens a new empty module tab in the editor.
     void newModuleTab();
+    void newPackTab();
+    /// The script of a tab as a particle pack, with its pictures inside. Says what is wrong if it can't be one.
+    bool packText(const MaslScriptTab& tab, std::string& out);
+    void savePackOf(std::uint64_t uid);
 
     /// Opens a new template tab for a MASL-family format (.mssl, .msobj, .msscene).
     void newTemplateTab(CodeLanguage lang);
@@ -261,6 +265,7 @@ private:
     masl_engine_t* masl_engine_ = nullptr;
     masl_engine_t* mssl_preview_engine_ = nullptr;
     masl_gl_renderer_t* masl_gl_ = nullptr;
+    const masl_engine_t* synced_engine_ = nullptr;     ///< whose pictures masl_gl_ has
     std::uint32_t gl_w_ = 0u;
     std::uint32_t gl_h_ = 0u;
 
@@ -285,6 +290,7 @@ private:
     int sdf3d_selected_tab_ = -1;
     int sdf3d_tab_ = -1;                 ///< the file that the 3D view shows; -1 = the example
     double sdf3d_compiled_at_ = 0.0;
+    bool sdf3d_new_shader_ = false;      ///< the last change was more than a number
     int cam3d_scale_ = 2;                ///< which of the sizes that the 3D view is drawn in
     std::uint64_t selected_block_uid_ = 0u;
     int selected_block_ = -1;
@@ -321,6 +327,7 @@ private:
     float shot_time_ = 0.0f;
     float gizmo_page_[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     std::vector<ViewportPickItem> frame_pick_items_;
+    melovio::state::MaslIndex index_;                   ///< of the script that is on the stage
     GizmoHandle active_gizmo_ = GizmoHandle::None;
     ImVec2 gizmo_drag_start_canvas_{0.0f, 0.0f};
     float gizmo_start_bbox_[4] = {0.0f, 0.0f, 0.0f, 0.0f};

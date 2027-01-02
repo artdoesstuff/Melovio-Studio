@@ -74,8 +74,8 @@ private:
 
     /// What is between braces, up to and with the "}".
     std::size_t body(std::size_t k, int parent, int depth) {
-        static constexpr std::array<std::string_view, 3> kBoxes = {"scene", "object", "group"};
-        static constexpr std::array<std::string_view, 6> kLeaves = {"place", "light", "camera3d", "sky", "fog", "material"};
+        static constexpr std::array<std::string_view, 4> kBoxes = {"scene", "object", "group", "post"};
+        static constexpr std::array<std::string_view, 10> kLeaves = {"place", "light", "camera3d", "sky", "fog", "material", "emitter", "physics", "spring", "kick"};
         while (k < code_.size()) {
             if (code_[k] == '}') return k + 1u;
             if (code_[k] == '{') {
@@ -100,6 +100,7 @@ private:
                 const int me = add(word.c_str(), begin, parent);
                 k = end;
                 at(me).name = name(k);
+                if (word == "spring" && !at(me).name.empty()) if (const std::string other = name(k); !other.empty()) at(me).name += " " + other;
                 at(me).end = k;
                 const std::size_t brace = skip(k);
                 if (brace >= code_.size() || code_[brace] != '{') continue;
@@ -114,7 +115,7 @@ private:
                 continue;
             }
             if (after != '(' && after != '{') { k = end; continue; }
-            const int me = add("shape", begin, parent);
+            const int me = add(parent >= 0 && at(parent).kind == "post" ? "effect" : "shape", begin, parent);
             at(me).name = word;
             k = next;
             if (after == '(') { k = arguments(me, next + 1u); at(me).end = k; k = skip(k); }
@@ -135,7 +136,10 @@ private:
                 {"plane", {"y"}}, {"octahedron", {"r"}}, {"hex_prism", {"r", "h"}}, {"tri_prism", {"r", "h"}}, {"capped_cone", {"r1", "r2", "h"}},
                 {"round_cone", {"r1", "r2", "h"}}, {"link", {"length", "major", "minor"}}, {"circle", {"r"}}, {"rect", {"w", "h"}},
                 {"polygon", {"r", "sides"}}, {"star", {"r", "points", "inner"}}, {"extrude", {"h"}}, {"revolve", {"offset"}},
-                {"twist", {"k"}}, {"bend", {"k"}}, {"displace", {"amp", "freq"}}, {"noise", {"amp", "freq"}}};
+                {"twist", {"k"}},
+                {"grain", {"amount"}}, {"posterize", {"levels"}}, {"threshold", {"threshold", "softness"}}, {"blur", {"radius"}}, {"letterbox", {"aspect"}},
+                {"bloom", {"threshold", "intensity", "radius"}}, {"vignette", {"strength", "power"}}, {"contrast", {"amount"}}, {"zoom_blur", {"strength"}},
+                {"glitch", {"amount", "seed", "bands"}}, {"dof", {"focus", "range", "blur"}}, {"depth_glow", {"strength", "near", "far"}}, {"bend", {"k"}}, {"displace", {"amp", "freq"}}, {"noise", {"amp", "freq"}}};
             for (const auto& [shape, names] : kOrder) if (shape == items_[static_cast<std::size_t>(item)].name && i < names.size()) return names[i];
             return i < 3u ? std::string(1u, "xyz"[i]) : std::to_string(i + 1u);
         };
@@ -507,7 +511,20 @@ void changeVector(std::string& text, const SceneItem& item, std::string_view fie
 void shiftSceneVector(std::string& text, const SceneItem& item, std::string_view field, const Vec3& by, float otherwise) {
     changeVector(text, item, field, {otherwise, otherwise, otherwise}, by, false);
 }
-void growSceneItem(std::string& text, const SceneItem& item, const Vec3& by) { changeVector(text, item, "scale", {1.0f, 1.0f, 1.0f}, by, true); }
+void growSceneItem(std::string& text, const SceneItem& item, const Vec3& by) {
+    const bool body = item.field("body") != nullptr;
+    const std::size_t begin = item.begin;
+    changeVector(text, item, "scale", {1.0f, 1.0f, 1.0f}, by, true);
+    if (!body) return;
+    // What falls has a size of its own, which has to match what is seen.
+    for (const auto& now : readScene(text)) {
+        if (now.begin != begin) continue;
+        const float most = std::max({std::abs(by[0]), std::abs(by[1]), std::abs(by[2])});
+        if (now.field("size")) changeVector(text, now, "size", {1.0f, 1.0f, 1.0f}, by, true);
+        else if (now.field("r")) changeVector(text, now, "r", {0.5f, 0.5f, 0.5f}, {most, most, most}, true);
+        return;
+    }
+}
 
 const std::vector<SceneShape>& sceneShapes() {
     static const std::vector<SceneShape> kShapes = {
@@ -590,16 +607,164 @@ int sceneObjectOf(const std::vector<SceneItem>& items, int place) {
     return -1;
 }
 
+const std::vector<SceneEmitter>& sceneEmitters() {
+    static const std::vector<SceneEmitter> kEmitters = {
+        {"sparks", "Sparks", "Fly up, fall and bounce", "rate: 80, life: (0.5, 1.2), speed: (1.5, 3.5), spread: 35, gravity: 6, floor: 0, bounce: 0.4, size: (0.02, 0.05), color: #FFD37A, color_end: #FF3B1F", {0.0f, 0.1f, 0.0f}},
+        {"fire", "Fire", "Burns in its place", "area: (0.25, 0, 0.25), rate: 70, life: (0.5, 1), speed: (0.5, 1.1), spread: 14, gravity: -0.6, size: (0.12, 0.24), size_end: 0.02, color: #FFB347, color_end: #E5301F", {0.0f, 0.1f, 0.0f}},
+        {"smoke", "Smoke", "Rises and spreads", "rate: 14, life: (2, 3.5), speed: (0.3, 0.6), spread: 16, gravity: -0.15, size: 0.2, size_end: 0.7, shape: glow, blend: normal, color: #8A93A850", {0.0f, 0.2f, 0.0f}},
+        {"snow", "Snow", "Falls everywhere", "area: (5, 0, 5), rate: 90, life: (5, 7), speed: (0.5, 0.8), dir: (0, -1, 0), spread: 12, wind: (0.15, 0, 0), floor: 0, bounce: 0, size: (0.02, 0.045), shape: disc, blend: normal, color: #FFFFFF", {0.0f, 4.0f, 0.0f}},
+        {"fireflies", "Fireflies", "Float through the air", "area: (2.5, 0.8, 2.5), rate: 10, life: (2.5, 4), speed: (0.1, 0.3), spread: 180, size: (0.03, 0.06), color: #C8FF6B", {0.0f, 1.0f, 0.0f}},
+        {"burst", "Burst on the beat", "Bursts four times a bar", "burst: 50, every: 1 beat, life: (0.4, 0.9), speed: (1.5, 3), spread: 180, drag: 2, size: (0.03, 0.07), color: #7FE7FF, color_end: #9678FF", {0.0f, 1.0f, 0.0f}},
+    };
+    return kEmitters;
+}
+
+int addSceneEmitter(std::string& text, const SceneEmitter& emitter, const Vec3& at) {
+    const std::string name = freeName(readScene(text), emitter.id);
+    const std::size_t begin = appendToScene(text, {"emitter " + name + " { pos: " + vectorText({at[0] + emitter.rest[0], at[1] + emitter.rest[1], at[2] + emitter.rest[2]}) + ", " + emitter.settings + " }"});
+    return begin == npos ? -1 : itemFrom(text, begin, "emitter");
+}
+
+int addSceneEffect(std::string& text, const std::string& effect) {
+    const auto items = readScene(text);
+    const auto post = std::find_if(items.begin(), items.end(), [](const SceneItem& i) { return i.kind == "post" && i.open != npos; });
+    std::size_t begin = 0u;
+    if (post == items.end()) begin = appendToScene(text, {"post {", "  " + effect, "}"});
+    else {
+        if (post->end == 0u || text[post->end - 1u] != '}') return -1;
+        const std::size_t brace = post->end - 1u, line = lineStart(text, brace);
+        const bool own_line = line > post->open && std::all_of(text.begin() + static_cast<std::ptrdiff_t>(line), text.begin() + static_cast<std::ptrdiff_t>(brace), blank);
+        begin = own_line ? line : brace;
+        text.insert(begin, own_line ? indentAt(text, post->begin) + "  " + effect + "\n" : " " + effect + " ");
+    }
+    return begin == npos ? -1 : itemFrom(text, begin, "effect");
+}
+
+namespace {
+std::string bodyId(std::string& text, int place) {
+    const auto items = readScene(text);
+    const auto& it = items[static_cast<std::size_t>(place)];
+    if (const auto* id = it.field("id")) return id->text;
+    std::string name;
+    for (int n = 1; name.empty(); ++n) {
+        const std::string wanted = withoutNumber(it.name) + "_" + std::to_string(n);
+        if (std::none_of(items.begin(), items.end(), [&](const SceneItem& i) { const auto* f = i.field("id"); return f && f->text == wanted; })) name = wanted;
+    }
+    setSceneField(text, it, "id", name);
+    return name;
+}
+std::string unquoted(std::string s) { s.erase(std::remove(s.begin(), s.end(), '"'), s.end()); return s; }
+} // namespace
+
+bool makeSceneBody(std::string& text, int place, const std::string& shape, const SceneClock& clock) {
+    auto items = readScene(text);
+    if (place < 0 || static_cast<std::size_t>(place) >= items.size() || items[static_cast<std::size_t>(place)].kind != "place") return false;
+    for (int i = items[static_cast<std::size_t>(place)].parent; i >= 0; i = items[static_cast<std::size_t>(i)].parent) if (items[static_cast<std::size_t>(i)].kind == "group") return false;
+    const auto it = [&] { return readScene(text)[static_cast<std::size_t>(place)]; };
+    if (const auto* body = it().field("body")) {
+        if (!shape.empty()) patchSource(text, body->begin, body->end, shape);
+        return true;
+    }
+
+    // How large it is: what its object is made of, if that is a single shape, times its own size.
+    Vec3 size{1.0f, 1.0f, 1.0f};
+    std::string looks = "box";
+    if (const int object = sceneObjectOf(items, place); object >= 0) {
+        int shapes = 0;
+        for (std::size_t i = static_cast<std::size_t>(object) + 1u; i < items.size() && items[i].begin < items[static_cast<std::size_t>(object)].end; ++i) {
+            if (items[i].kind != "shape") continue;
+            if (items[i].name == "plane") return false;             // it has no end
+            if (++shapes > 1) continue;
+            const float r = sceneVector(text, items[i], "r", {0.5f, 0.5f, 0.5f}, clock)[0];
+            if (items[i].name == "sphere" || items[i].name == "octahedron") { looks = "ball"; size = {r * 2.0f, r * 2.0f, r * 2.0f}; }
+            else if (items[i].name == "box" || items[i].name == "rounded_box" || items[i].name == "ellipsoid") size = sceneVector(text, items[i], "size", size, clock);
+            else if (items[i].name == "cylinder" || items[i].name == "cone") size = {r * 2.0f, sceneVector(text, items[i], "h", {1.0f, 1.0f, 1.0f}, clock)[0], r * 2.0f};
+        }
+        if (shapes != 1) { looks = "box"; size = {1.0f, 1.0f, 1.0f}; }
+    }
+    const std::string before = text;
+    setSceneMotion(text, place, SceneMotion::Still, clock);
+    const Vec3 scale = sceneVector(text, it(), "scale", {1.0f, 1.0f, 1.0f}, clock);
+    for (std::size_t c = 0u; c < 3u; ++c) size[c] = std::max(0.02f, std::fabs(size[c] * scale[c]));
+    for (const char* field : {"pos", "rot"})        // still computed with something that only the shader knows
+        if (const auto now = it(); const auto* f = now.field(field)) for (const auto& p : f->parts) if (!p.number) { text = before; return false; }
+    if (!it().field("pos")) setSceneField(text, it(), "pos", vectorText({0.0f, size[1] * 0.5f, 0.0f}));
+    const std::string kind = shape.empty() ? looks : shape;
+    setSceneField(text, it(), "body", kind);
+    if (!it().field("size") && !it().field("r")) {
+        if (kind == "ball") setSceneField(text, it(), "r", sourceNumber(std::max({size[0], size[1], size[2]}) * 0.5f));
+        else setSceneField(text, it(), "size", vectorText(size));
+    }
+    if (!it().field("bounce")) setSceneField(text, it(), "bounce", "0.4");
+
+    items = readScene(text);
+    if (std::any_of(items.begin(), items.end(), [](const SceneItem& i) { return i.kind == "physics"; })) return true;
+    const auto scene = std::find_if(items.begin(), items.end(), [](const SceneItem& i) { return i.kind == "scene" && i.open != npos; });
+    if (scene == items.end()) { text = before; return false; }
+    text.insert(scene->open, "\n" + indentAt(text, scene->begin) + "  physics { gravity: 9.8, floor: 0.0, friction: 0.5 }");
+    return true;
+}
+
+void freeSceneBody(std::string& text, int place) {
+    const auto items = readScene(text);
+    if (place < 0 || static_cast<std::size_t>(place) >= items.size()) return;
+    const SceneItem it = items[static_cast<std::size_t>(place)];
+    const auto* body = it.field("body");
+    if (!body) return;
+    const std::string id = it.field("id") ? unquoted(it.field("id")->text) : std::string{};
+    const auto names = [&](const SceneItem& i) {
+        if (id.empty() || (i.kind != "spring" && i.kind != "kick")) return false;
+        const auto gap = i.name.find(' ');
+        return i.name.substr(0u, gap) == id || (gap != npos && i.name.substr(gap + 1u) == id);
+    };
+    // From behind, so that the places in front stay right.
+    for (auto i = items.rbegin(); i != items.rend(); ++i) {
+        if (i->begin > it.begin && names(*i)) { const auto [from, to] = wholeLines(text, i->begin, i->end); text.erase(from, to - from); }
+        if (const auto* on = i->kind == "emitter" ? i->field("on") : nullptr; on && !id.empty() && i->begin > it.begin && unquoted(on->text) == id) {
+            const std::size_t word = text.rfind("on", on->begin);       // it goes on where the body was
+            const Vec3 at = sceneVector(text, it, "pos", {}, {});
+            text.replace(word, on->end - word, i->field("pos") ? "glow: 1" : "pos: " + vectorText(at));
+        }
+    }
+    std::vector<SourceField> gone;
+    for (const auto& f : it.fields) for (const char* name : {"body", "id", "size", "r", "fixed", "vel", "spin", "mass", "bounce", "friction", "drag"}) if (f.name == name) { gone.push_back(f); break; }
+    std::sort(gone.begin(), gone.end(), [](const SourceField& a, const SourceField& b) { return a.begin > b.begin; });
+    for (const auto& f : gone) {
+        const std::size_t from = text.rfind(f.name, text.rfind(':', f.begin));
+        std::size_t to = f.end;
+        while (to < text.size() && (text[to] == ' ' || text[to] == '\t')) ++to;
+        if (to < text.size() && (text[to] == ',' || text[to] == ';')) { ++to; while (to < text.size() && (text[to] == ' ' || text[to] == '\t')) ++to; }
+        text.erase(from, to - from);
+    }
+}
+
+int addSceneSpring(std::string& text, int place) {
+    const auto items = readScene(text);
+    if (place < 0 || static_cast<std::size_t>(place) >= items.size() || !items[static_cast<std::size_t>(place)].field("body")) return -1;
+    const Vec3 at = sceneVector(text, items[static_cast<std::size_t>(place)], "pos", {}, {});
+    const std::string id = bodyId(text, place);
+    const std::size_t begin = appendToScene(text, {"spring " + id + " { to: " + vectorText({at[0], at[1] + 2.0f, at[2]}) + ", length: 1.5, freq: 1.5, damping: 0.15 }"});
+    return begin == npos ? -1 : itemFrom(text, begin, "spring");
+}
+
+int addSceneKick(std::string& text, int place) {
+    const auto items = readScene(text);
+    if (place < 0 || static_cast<std::size_t>(place) >= items.size() || !items[static_cast<std::size_t>(place)].field("body")) return -1;
+    const std::string id = bodyId(text, place);
+    const std::size_t begin = appendToScene(text, {"kick " + id + " { at: 1 bar, every: 1 bar, vel: (0.0, 5.0, 0.0), spin: (0.0, 90.0, 120.0) }"});
+    return begin == npos ? -1 : itemFrom(text, begin, "kick");
+}
+
 int duplicateSceneItem(std::string& text, int index, const Vec3& by) {
     const auto items = readScene(text);
     if (index < 0 || static_cast<std::size_t>(index) >= items.size()) return -1;
     const SceneItem item = items[static_cast<std::size_t>(index)];
     const bool place = item.kind == "place";
-    if (!place && item.kind != "light") return -1;
+    if (!place && item.kind != "light" && item.kind != "emitter") return -1;
     std::string name = item.name;
     const int object = sceneObjectOf(items, index);
     const bool own = object >= 0 && madeHere(item.name) && placesOf(items, item.name) == 1u;
-    if (!place || own) name = freeName(items, withoutNumber(item.name.empty() ? "light" : item.name));
+    if (!place || own) name = freeName(items, withoutNumber(item.name.empty() ? item.kind : item.name));
 
     const auto renamed = [&](const SceneItem& it, const std::string& quote) {
         std::string copy = text.substr(it.begin, it.end - it.begin);
@@ -621,6 +786,12 @@ int duplicateSceneItem(std::string& text, int index, const Vec3& by) {
     }
     const int copied = itemFrom(text, after, item.kind);
     if (copied >= 0) {
+        // Two bodies can't have the same id.
+        if (const auto twin = readScene(text)[static_cast<std::size_t>(copied)]; const auto* id = twin.field("id")) {
+            std::string free = unquoted(id->text);
+            for (int n = 2; std::any_of(items.begin(), items.end(), [&](const SceneItem& i) { const auto* f = i.field("id"); return f && unquoted(f->text) == free; }); ++n) free = withoutNumber(unquoted(id->text)) + "_" + std::to_string(n);
+            patchSource(text, id->begin, id->end, free);
+        }
         const auto now = readScene(text);
         if (place || now[static_cast<std::size_t>(copied)].field("pos")) shiftSceneVector(text, now[static_cast<std::size_t>(copied)], "pos", by);
     }
@@ -630,6 +801,7 @@ int duplicateSceneItem(std::string& text, int index, const Vec3& by) {
 bool removeSceneItem(std::string& text, int index) {
     auto items = readScene(text);
     if (index < 0 || static_cast<std::size_t>(index) >= items.size()) return false;
+    if (items[static_cast<std::size_t>(index)].kind == "place" && items[static_cast<std::size_t>(index)].field("body")) { freeSceneBody(text, index); items = readScene(text); }
     const SceneItem item = items[static_cast<std::size_t>(index)];
     const auto erase = [&](const SceneItem& it) {
         const auto [from, to] = wholeLines(text, it.begin, it.end);
@@ -697,6 +869,9 @@ void setSceneMotion(std::string& text, int index, SceneMotion motion, const Scen
 std::vector<std::string> sceneWords(const SourceBlock& block, const SourceField& field) {
     if (field.kind != SourceField::Kind::Word) return {};
     if (block.kind == "material" && field.name == "style") return {"pbr", "toon", "emissive", "glass", "matte", "metal"};
+    if (block.kind == "place" && field.name == "body") return {"ball", "box"};
+    if (block.kind == "emitter" && field.name == "shape") return {"glow", "disc"};
+    if (block.kind == "emitter" && field.name == "blend") return {"add", "normal"};
     if (block.kind == "light" && field.name == "kind") return {"directional", "point"};
     if (block.kind == "sky" && field.name == "tonemap") return {"none", "aces"};
     return {};

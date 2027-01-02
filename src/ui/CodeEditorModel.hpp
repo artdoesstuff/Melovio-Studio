@@ -115,7 +115,9 @@ inline const std::unordered_set<std::string_view>& maslBuiltins() {
         "true", "false", "transparent", "nonzero", "evenodd", "round", "butt", "square",
         "normal", "multiply", "screen", "overlay", "mask", "cutout", "add", "additive",
         "none", "left", "center", "right", "top", "middle", "bottom",
-        "circle", "diamond", "confetti", "petal", "tree_rim", "hill_rim",
+        "circle", "diamond", "confetti", "petal", "tree_rim", "hill_rim", "glow", "spark",
+        "rate", "burst", "every", "until", "life", "seed", "speed", "spread", "gravity", "wind", "drag",
+        "bounce", "friction", "sway", "spin", "size_end", "color_end", "like", "particle",
         "linear", "sine_in", "sine_out", "sine_inout", "sine_in_out",
         "quad_in", "quad_out", "quad_inout", "quad_in_out",
         "cubic_in", "cubic_out", "cubic_inout", "cubic_in_out",
@@ -132,7 +134,8 @@ inline const std::unordered_set<std::string_view>& maslFunctions() {
         "clear", "fill", "translate", "rotate", "scale", "skew",
         "rect", "rounded_rect", "gradient_rect", "radial_gradient",
         "circle", "line", "star", "poly", "polygon", "arc", "bezier",
-        "text", "blit", "particles", "shader_rect", "mist",
+        "text", "blit", "particles", "emitter", "shader_rect", "scene3d", "mist",
+        "physics", "ball", "box", "kick", "body_x", "body_y", "body_rot", "body_count",
         "move_to", "line_to", "quad_to", "cubic_to", "close", "trace",
         "sunburst", "stripes", "halftone", "grid_pattern", "scanlines", "rings_pattern",
         // Post-processing
@@ -286,7 +289,8 @@ inline const std::unordered_set<std::string_view>& msobjBuiltins() {
 // ---- 3D SDF Scene (.msscene) dictionaries ----
 inline const std::unordered_set<std::string_view>& mssceneKeywords() {
     static const std::unordered_set<std::string_view> s = {
-        "scene", "import", "object", "camera3d", "light", "sky", "fog", "place", "group", "material"
+        "scene", "import", "object", "camera3d", "light", "sky", "fog", "place", "group", "material",
+        "emitter", "physics", "spring", "kick", "post"
     };
     return s;
 }
@@ -294,7 +298,9 @@ inline const std::unordered_set<std::string_view>& mssceneKeywords() {
 inline const std::unordered_set<std::string_view>& mssceneFunctions() {
     static const std::unordered_set<std::string_view> s = {
         "sin", "cos", "tan", "abs", "sqrt", "pow", "min", "max", "clamp", "mix", "smoothstep",
-        "fract", "floor", "ceil", "mod", "exp", "sign", "hash", "noise"
+        "fract", "floor", "ceil", "mod", "exp", "sign", "hash", "noise",
+        "bloom", "vignette", "grain", "contrast", "zoom_blur", "glitch", "grade", "halftone_post", "refract",
+        "posterize", "threshold", "chromatic_shift", "blur", "letterbox", "dof", "depth_glow"
     };
     return s;
 }
@@ -303,7 +309,10 @@ inline const std::unordered_set<std::string_view>& mssceneBuiltins() {
     static const std::unordered_set<std::string_view> s = {
         "time", "global_time", "audio", "bass", "mid", "high", "beat", "pi",
         "kind", "directional", "point", "dir", "pos", "target", "fov", "rot", "scale", "color", "intensity",
-        "top", "bottom", "tonemap", "aces", "density"
+        "top", "bottom", "tonemap", "aces", "density",
+        "body", "ball", "box", "id", "size", "fixed", "vel", "spin", "mass", "bounce", "friction", "drag", "gravity", "floor", "ceiling", "walls",
+        "to", "length", "freq", "damping", "at", "every", "until", "on", "like", "area", "wind", "rate", "burst", "life", "speed", "spread",
+        "size_end", "color_end", "glow", "seed", "shape", "disc", "blend", "add", "normal", "focus", "range", "near", "far", "strength", "radius"
     };
     return s;
 }
@@ -590,7 +599,7 @@ inline std::vector<std::string> extractDeclaredSymbols(CodeLanguage lang, std::s
                 if (brace_depth <= 0 && line.find('}') != std::string_view::npos)
                     in_palette_or_assets = false;
             }
-            if (first == "let" || first == "var" || first == "rig" || first == "fn" || first == "font" ||
+            if (first == "let" || first == "var" || first == "rig" || first == "emitter" || first == "fn" || first == "font" ||
                 first == "param" || first == "color" || first == "tex" || first == "shader" ||
                 first == "object" || first == "material" || first == "scene" || first == "light" || first == "camera3d") {
                 const std::string_view sym = readIdentAt(idx);
@@ -611,7 +620,7 @@ inline int findDeclarationLine(CodeLanguage lang, std::string_view text, std::st
     using namespace code_model_detail;
     if (name.empty()) return 0;
     static const std::unordered_set<std::string_view> kMasl = {
-        "let", "var", "rig", "fn", "font", "shot", "param", "color", "tex", "texture", "shader",
+        "let", "var", "rig", "emitter", "fn", "font", "shot", "param", "color", "tex", "texture", "shader",
         "object", "material", "scene", "light", "camera3d", "theme", "for"};
     static const std::unordered_set<std::string_view> kScore = {"pattern", "section", "groove", "track", "drums", "vocal"};
     const auto& words = lang == CodeLanguage::WauvioScore ? kScore : kMasl;
@@ -747,7 +756,7 @@ inline std::vector<CompletionItem> collectCompletions(CodeLanguage lang,
             for (std::string_view bi : themeBuiltins()) add(std::string(bi), std::string(bi), "var", "Setting");
         } else {
             for (std::string_view kw : maslKeywords()) add(std::string(kw), std::string(kw), "kw", "MASL declaration keyword");
-            static constexpr std::array<std::pair<const char*, const char*>, 16> kSnippets = {{
+            static constexpr std::array<std::pair<const char*, const char*>, 23> kSnippets = {{
                 {"rect", "rect(x, y, w, h, fill: )"},
                 {"rounded_rect", "rounded_rect(x, y, w, h, r: 12, fill: )"},
                 {"gradient_rect", "gradient_rect(0, 0, width, height, stops: (#000 @ 0.0, #222 @ 1.0), angle: 90)"},
@@ -757,7 +766,14 @@ inline std::vector<CompletionItem> collectCompletions(CodeLanguage lang,
                 {"text", "text(\"\", width * 0.5, height * 0.5, size: 64, align: center, valign: middle, color: )"},
                 {"shader_rect", "shader_rect(0, 0, width, height, \"bg.mssl\", p0: 0, p1: global_time)"},
                 {"shader", "shader(\"fx.mssl\", p0: 0.5, p1: global_time)"},
-                {"spring", "spring(time, 3.0, 0.5)"},
+                {"spring", "spring(time, 3.0, 0.5); in physics: spring(a, b, length: 100, freq: 2, damping: 0.1)"},
+                {"emitter", "emitter(x, y, rate: 60, life: (0.5, 1), speed: (100, 200), spread: 30, gravity: 400, size: 5, color: )"},
+                {"physics", "physics(gravity: 1200, floor: height) { let a = ball(x, y, 30) }"},
+                {"ball", "ball(x, y, r, vx: 0, vy: 0, bounce: 0.5), inside of physics"},
+                {"box", "box(x, y, w, h, angle: 0), inside of physics; x and y are its middle"},
+                {"kick", "kick(a, at: 1 bar, every: 1 bar, vy: -800), inside of physics"},
+                {"body_x", "body_x(a), where a body of physics is now"},
+                {"scene3d", "scene3d(0, 0, width, height, \"stage.msscene\")"},
                 {"ease", "ease(clamp(time, 0.0, 1.0), quint_out)"},
                 {"bezier", "bezier((x0, y0), (cx, cy), (x1, y1), ...) draws; ease bezier(x1, y1, x2, y2) eases"},
                 {"pulse", "pulse(global_time, kicks, 0.14)"},

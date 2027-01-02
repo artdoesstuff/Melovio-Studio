@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MASL v0.7.0 — Language & Engine Documentation</title>
+  <title>MASL v1.1.0 — Language & Engine Documentation</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -60,7 +60,7 @@
         <div class="flex items-center gap-2.5 truncate">
           <span class="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-gradient-to-br from-accent to-purple-600 font-extrabold text-sm text-white shadow-lg shadow-accent/20">M</span>
           <span class="font-extrabold tracking-tight text-lg text-white">MASL</span>
-          <span class="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-accent/15 text-accentSoft border border-accent/30">v0.7.0</span>
+          <span class="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-accent/15 text-accentSoft border border-accent/30">v1.1.0</span>
         </div>
       </div>
 
@@ -98,6 +98,7 @@
         <a href="#audio-data" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Audio, CSV & SRT</a>
         <a href="#math" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Math & Easing Lab</a>
         <a href="#postfx" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Post-FX & GLSL</a>
+        <a href="#particles" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Particles & Physics</a>
         <a href="#shader-rect" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">Drawing Shaders</a>
         <a href="#c-api" class="nav-link block px-3 py-2 rounded-r-md text-slate-300 hover:text-white hover:bg-surface">C API & Embedding</a>
       </nav>
@@ -113,7 +114,7 @@
             <span class="w-2 h-2 rounded-full bg-accent"></span>
             Motion Animation Scripting Language · C++17 Bytecode VM + OpenGL 3.3 SDF Engine
           </div>
-          <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-3">MASL v0.7.0 Documentation</h1>
+          <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-3">MASL v1.1.0 Documentation</h1>
           <p class="text-slate-300 max-w-3xl leading-relaxed">
             MASL is a deterministic motion-graphics scripting language designed for music videos, kinetic typography, and procedural 2D/2.5D animation. Scripts render through an OpenGL 3.3 SDF pipeline with crisp CJK font atlases, 3D layer perspective, inverted stencil clips, beat-synced audio/CSV/SRT hooks, and custom GLSL post-processing.
           </p>
@@ -126,6 +127,12 @@
         </div>
 
         <div class="rounded-xl border border-accent/40 bg-surface p-5 space-y-3 text-sm text-slate-300">
+          <h3 class="font-semibold text-white">What's new in 1.1.0</h3>
+          <ul class="list-disc pl-5 space-y-1.5">
+            <li><strong class="text-white">Particles and physics</strong> in the picture and in 3D scenes, and particle packs (<code class="text-cyan">.msprt</code>) to share. See <a href="#particles" class="text-accentSoft underline">Particles & Physics</a>.</li>
+            <li><strong class="text-white">Effects in 3D scenes</strong>, with depth of field and a glow that depends on the distance.</li>
+            <li>Long scripts compile about 20 times faster, and a 3D scene can take new numbers without building its shader again.</li>
+          </ul>
           <h3 class="font-semibold text-white">What's new in 0.7.0</h3>
           <ul class="list-disc pl-5 space-y-1.5">
             <li><strong class="text-white">Em-based text size.</strong> <code class="text-cyan">size:</code> is now the font's em size, as in CSS and Pillow. Noto Sans JP used to draw at about 69% of the requested size.</li>
@@ -160,7 +167,7 @@ ctest --test-dir build --output-on-failure</code></pre>
             <pre class="text-xs overflow-x-auto text-slate-200 bg-bg p-3.5 rounded-lg border border-border"><code>./build/masl_player scene.masl
 ./build/masl_export --check --safe-margin 45 scene.masl
 ./build/masl_export --contact-sheet grid.png scene.masl
-./build/masl_export scene.masl --out out.mp4 --fps 60</code></pre>
+./build/masl_export scene.masl --mp4 out.mp4 --fps 60</code></pre>
           </div>
         </div>
         <div class="overflow-x-auto rounded-xl border border-border">
@@ -169,7 +176,7 @@ ctest --test-dir build --output-on-failure</code></pre>
               <tr><th class="px-4 py-3">CLI Flag / Shortcut</th><th class="px-4 py-3">Tool</th><th class="px-4 py-3">Description</th></tr>
             </thead>
             <tbody class="divide-y divide-border bg-surface text-slate-300">
-              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--out file.mp4</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Render timeline to MP4 (auto-muxes declared <code class="text-gold">audio</code> track via FFmpeg).</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--mp4 file.mp4</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Render timeline to MP4 (auto-muxes declared <code class="text-gold">audio</code> track via FFmpeg).</td></tr>
               <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--fps N / --width W / --height H</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Override canvas resolution or export framerate.</td></tr>
               <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--check --safe-margin 45</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Validate compilation, runtime evaluation, and verify glyphs stay inside safe margins.</td></tr>
               <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">--contact-sheet grid.png</td><td class="px-4 py-2 font-mono">masl_export</td><td class="px-4 py-2">Render a multi-frame visual contact sheet across the timeline.</td></tr>
@@ -497,6 +504,75 @@ ctest --test-dir build --output-on-failure</code></pre>
         </div>
       </section>
 
+      <!-- Particles & Physics -->
+      <section id="particles" class="doc-section scroll-mt-20 space-y-4">
+        <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Particles & Physics</h2>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Particles</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code>emitter(960, 540, burst: 48, every: 1 beat, life: (0.4, 0.9), speed: (300, 1000), spread: 180, drag: 3,
+        size: (4, 9), shape: spark, color: #FFF1B8, color_end: #FF6B9D)</code></pre>
+        </div>
+        <div class="overflow-x-auto rounded-xl border border-border">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-panel text-slate-300 uppercase tracking-wider">
+              <tr><th class="px-4 py-3">Options of emitter(x, y, …)</th><th class="px-4 py-3">What they do</th></tr>
+            </thead>
+            <tbody class="divide-y divide-border bg-surface text-slate-300">
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">rate: · burst: · every: · at: · until:</td><td class="px-4 py-2">How many per second, how many at once and how often, and when it begins and ends. A negative <code class="text-cyan">at:</code> fills the air before the shot.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">life: · speed: · size: · spin:</td><td class="px-4 py-2">A number, or a pair such as <code class="text-cyan">(0.5, 1)</code>: each particle gets a value between them.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">w: · h: · angle: · spread:</td><td class="px-4 py-2">The area where they start, and their direction. -90 is up, a spread of 180 is all around.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">gravity: · wind: · drag: · sway: · floor: · bounce:</td><td class="px-4 py-2">How they fly.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">shape: · image: · size_end: · color: · color_end:</td><td class="px-4 py-2">Shapes are circle, square, confetti, spark and glow. An image comes from <code class="text-cyan">assets { }</code>.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">particle</td><td class="px-4 py-2">The number of each particle, for example <code class="text-cyan">color: hsl(particle * 47, 0.8, 0.6)</code>.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">like:</td><td class="px-4 py-2">Takes over a pattern: <code class="text-cyan">emitter dust(rate: 60, …)</code> outside of a shot, then <code class="text-cyan">emitter(x, y, like: dust)</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="text-sm text-slate-300">A <code class="text-cyan">.msprt</code> file is a particle pack: patterns, rigs, functions, colors and pictures in one file, used with <code class="text-cyan">import "sparks.msprt"</code>. <code class="text-cyan">masl_export my.masl --pack my.msprt</code> puts the pictures into it. Everything of a particle but the time when it is shown is read for the moment when it was born, so an emitter that moves leaves a trail.</p>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">Physics</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code>physics(gravity: 1400, floor: 1000, left: 0, right: width) {
+    let crate = box(960, 200, 160, 160, angle: 20)
+    let bob = ball(500, 400, 40, bounce: 0.7)
+    spring(bob, x: 500, y: 150, length: 250, freq: 1.4, damping: 0.08)
+    kick(crate, at: 1 bar, every: 1 bar, vy: -900)
+}
+circle(body_x(bob), body_y(bob), r: 40, fill: #9678FF)</code></pre>
+        </div>
+        <div class="overflow-x-auto rounded-xl border border-border">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-panel text-slate-300 uppercase tracking-wider">
+              <tr><th class="px-4 py-3">In physics { }</th><th class="px-4 py-3">What it is</th></tr>
+            </thead>
+            <tbody class="divide-y divide-border bg-surface text-slate-300">
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">ball(x, y, r) · box(x, y, w, h)</td><td class="px-4 py-2">A body. Also vx, vy, spin, mass, bounce, friction, drag, and fixed: 1 for what never moves. A box also has angle.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">spring(a, b) · spring(a, x:, y:)</td><td class="px-4 py-2">Holds two bodies, or a body and a point, length apart. freq: 0 is a stiff rod.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">kick(a, at:, every:, vx:, vy:, spin:)</td><td class="px-4 py-2">Adds to the speed of a body at a moment.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">body_x(a) · body_y(a) · body_rot(a) · body_count()</td><td class="px-4 py-2">Where a body is now, to draw it there, and how many there are.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="rounded-xl border border-border bg-surface p-5">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-mono text-slate-400">In a .msscene</span>
+            <button type="button" class="copy-btn text-xs px-2.5 py-1 rounded bg-panel hover:bg-border text-slate-300">Copy</button>
+          </div>
+          <pre class="text-xs overflow-x-auto bg-bg p-4 rounded-lg border border-border leading-relaxed"><code>scene {
+    physics { gravity: 9.8, floor: 0 }
+    place crate { pos: (0, 2, 0), body: box, size: (1, 1, 1), id: top }
+    kick top { at: 1 bar, every: 1 bar, vel: (0, 4, 0) }
+    emitter smoke { on: top, rate: 40, life: (1, 2), speed: 0.3, size: 0.1, size_end: 0.4, blend: normal, color: #888888 }
+    post { dof(range: 0.5, blur: 8)  depth_glow(strength: 0.5, near: 4, far: 14)  bloom(threshold: 0.7) }
+}</code></pre>
+        </div>
+      </section>
+
       <!-- Drawing Shaders -->
       <section id="shader-rect" class="doc-section scroll-mt-20 space-y-4">
         <h2 class="text-2xl font-bold text-white border-b border-border pb-2">Drawing Shaders (<code class="text-cyan">shader_rect</code>)</h2>
@@ -581,6 +657,8 @@ masl_gl_t* gl = <span class="fn">masl_gl_create</span>(<span class="num">1920</s
               <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_create / masl_destroy</td><td class="px-4 py-2">Create or destroy a MASL engine instance.</td></tr>
               <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_set_var / masl_set_audio / masl_clear_audio</td><td class="px-4 py-2">Bind CLI variables or override audio file and offset before compiling.</td></tr>
               <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_compile / masl_compile_file / masl_get_error</td><td class="px-4 py-2">Compile MASL source from memory or disk and inspect error diagnostics.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_set_live_values</td><td class="px-4 py-2">For editors: numbers of 3D scenes are sent to the shader instead of written into it, so changing them costs no new shader.</td></tr>
+              <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_make_pack</td><td class="px-4 py-2">Makes the text of a particle pack, with its pictures inside.</td></tr>
               <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_eval_frame / masl_get_duration / masl_get_width / masl_get_height / masl_get_fps</td><td class="px-4 py-2">Evaluate a frame at <code class="text-gold">time_sec</code> and query scene metadata.</td></tr>
               <tr class="searchable"><td class="px-4 py-2 font-mono text-cyan">masl_gl_create / masl_gl_resize / masl_gl_sync_assets / masl_gl_render / masl_gl_blit_to_screen / masl_gl_readback_rgba</td><td class="px-4 py-2">OpenGL 3.3 renderer lifecycle, asset upload, rendering, and RGBA frame readback.</td></tr>
             </tbody>

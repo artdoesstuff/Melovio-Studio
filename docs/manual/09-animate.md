@@ -12,10 +12,11 @@ An animation is made of small text files that work together. You don't have to w
 | `.msvsm` | A node graph, which writes a shader or a 3D object | The node graph |
 | `.msobj` | One 3D object | The node graph or the script. Scenes can also hold their own |
 | `.msscene` | A 3D scene with objects, lights and a camera | The 3D view |
+| `.msprt` | A particle pack: sparks, snow and the like, to use again and to share | The script |
 
 One `.masl` file is the **entry**. It is what the stage shows and what becomes the video. It can use all the others.
 
-Each has its own page: [MASL](40-masl.md), [shaders](44-mssl.md), [3D objects](45-msobj.md) and [3D scenes](46-msscene.md). To copy something ready, look at the [recipes](43-masl-recipes.md).
+Each has its own page: [MASL](40-masl.md), [shaders](44-mssl.md), [3D objects](45-msobj.md), [3D scenes](46-msscene.md), and [particles and physics](48-particles.md). To copy something ready, look at the [recipes](43-masl-recipes.md).
 
 ## Layouts
 The buttons **Stage**, **Code**, **Nodes** and **3D** put the windows that you need in front. View > Animate Layout does the same.
@@ -51,6 +52,7 @@ A value that is computed, such as `sin(time) * 40`, keeps its formula when you d
 - **Picture...** for a `.png`, `.jpg`, `.bmp` or `.tga` file. You can also drop the file on the window.
 - **Words of the song** shows what a voice track sings, line by line, while it is sung. Do it again after you change the words.
 - **Effects** for the whole picture.
+- **Particles** such as snow or a burst on the beat, and **Physics** such as falling balls.
 
 **Presets** in the **Files & Presets** window can be clicked, or dragged to where you want them. **Shader Layer** and **3D Scene** use the file of that kind that is open, or start a new one.
 
@@ -128,6 +130,10 @@ Press **Add** and choose something: shapes such as a cube, a ball or a ring, rea
 | Look at the selected object | `F`, or a double-click on it |
 
 The **Inspector** lists what is in the scene. Select something there to change its colors, style and measures. **Spin**, **Float** and **Bass** let an object turn, float, or grow with the bass of the music, and **Stop** keeps it as it is at that moment.
+
+**Falls** makes an object fall, bounce and push others that fall. Where it stands is where it starts. Then there are more buttons: **On a spring** hangs it from a point above it, **Jumps** gives it a push with every bar, and **Stands still** takes the physics away again. Press Play to see it.
+
+**Add > Particles** puts fire, smoke, snow and more into the scene, and you can drag them like a lamp. **Add > Effects** has glow, depth of field and others for the whole picture.
 
 An object from a file of its own comes with **Add > Object from a file (.msobj)...**. Shapes that stand in the scene without an object can only be changed in the script.
 

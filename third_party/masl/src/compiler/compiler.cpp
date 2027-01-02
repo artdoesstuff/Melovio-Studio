@@ -1,5 +1,7 @@
 #include "compiler.hpp"
+#include "post_ops.hpp"
 #include "mssl.hpp"
+#include "pack.hpp"
 #include "sdf3d.hpp"
 #include "../audio/masl_audio.hpp"
 #include "../ir/masl_ir.hpp"
@@ -22,6 +24,51 @@ namespace masl {
 
 static thread_local const OpenFiles* t_open_files = nullptr;
 void set_open_files(const OpenFiles* files) noexcept { t_open_files = files; }
+
+std::string wrap_draw_shader(const std::string& src) {
+    std::string head = "#version 330 core\n";
+    std::string body = src;
+    int         line = 1;
+    const size_t vpos = src.find("#version");
+    if (vpos != std::string::npos) {
+        size_t eol = src.find('\n', vpos);
+        if (eol == std::string::npos) eol = src.size() - 1;
+        head = src.substr(vpos, eol - vpos + 1);
+        body = src.substr(eol + 1);
+        line = 1 + int(std::count(src.begin(), src.begin() + std::ptrdiff_t(eol) + 1, '\n'));
+    }
+    return head + "#define main masl_user_main\n#line " + std::to_string(line) + "\n" + body + R"GLSL(
+#undef main
+uniform sampler2D uMaslClipTex;
+uniform int       uMaslHasClip;
+uniform int       uMaslIsClipPass;
+uniform vec2      uMaslTarget;
+void main() {
+    masl_user_main();
+    if (uMaslIsClipPass != 0) {
+        oColor = vec4(1.0, 1.0, 1.0, oColor.a);
+    } else if (uMaslHasClip != 0) {
+        float m = texture(uMaslClipTex, gl_FragCoord.xy / max(uMaslTarget, vec2(1.0))).r;
+        oColor.a *= (uMaslHasClip == 2) ? (1.0 - m) : m;
+    }
+    if (oColor.a <= 0.001) discard;
+}
+)GLSL";
+}
+
+uint16_t add_scene_shader(CompiledProgram& prog, Sdf3DCompileResult&& scene) {
+    if (prog.custom_shaders.size() >= 65535u) throw std::runtime_error("Custom shader pool overflow (max 65535)");
+    const auto index = static_cast<uint16_t>(prog.custom_shaders.size());
+    prog.custom_shaders.push_back(wrap_draw_shader(scene.glsl));
+    if (!scene.extras.empty()) {
+        prog.shader_scenes.resize(size_t(index) + 1u);
+        prog.shader_scenes[index] = std::make_shared<const SceneExtras>(std::move(scene.extras));
+    }
+    return index;
+}
+
+static thread_local bool t_live_values = false;
+void set_live_values(bool on) noexcept { t_live_values = on; }
 
 static bool read_asset_source(const std::filesystem::path& path, std::string& out) {
     const auto open = [&](const std::filesystem::path& name) {
@@ -152,6 +199,18 @@ public:
                     unsigned char uc = static_cast<unsigned char>(src_[idx]);
                     return std::isalnum(uc) || uc == '_';
                 };
+
+                // "1 beat" is the same as "1beat", as long as the word isn't the start of something else.
+                for (size_t word = pos_; word < src_.size() && src_[pos_] == ' ';) {
+                    while (word < src_.size() && src_[word] == ' ') ++word;
+                    size_t end = word;
+                    while (is_ident_tail(end)) ++end;
+                    const auto unit = src_.substr(word, end - word);
+                    while (end < src_.size() && src_[end] == ' ') ++end;
+                    const bool other = end < src_.size() && (src_[end] == '(' || src_[end] == '=' || src_[end] == ':');
+                    if (!other && (unit == "beat" || unit == "beats" || unit == "bar" || unit == "bars")) pos_ = word;
+                    break;
+                }
 
                 uint8_t tunit = 0;
                 if (pos_ + 1 < src_.size() && src_[pos_] == 'm' && src_[pos_ + 1] == 's' &&
@@ -492,7 +551,9 @@ public:
 
     void parse_program() {
         float timeline_cursor = 0.0f;
+        in_pack_ = is_msprt_path(current_file_.string());
         parse_top_level(timeline_cursor);
+        if (in_pack_) show_pack(timeline_cursor);
 
         if (audio_override_) {
             if (audio_override_->has_path) {
@@ -556,6 +617,12 @@ private:
     uint32_t                 barrier_depth_ = 0;
     bool                     in_fn_         = false;
     bool                     in_path_       = false;
+    bool                     in_physics_    = false;
+    bool                     each_particle_ = false;    // what is read now is read for each particle
+    uint32_t                 emitters_      = 0;
+    bool                     in_pack_       = false;    // reading a .msprt
+    size_t                   pack_pictures_ = 0;
+    int                      deep_          = 0;        // of blocks and parentheses
     std::unordered_map<std::string, uint16_t> str_arrays_;
     std::unordered_map<std::string, uint8_t>  font_slots_;
 
@@ -569,8 +636,39 @@ private:
     uint8_t next_local_ = 0;
     uint8_t max_local_  = 0;
 
+    /// A pack alone has nothing to show, so that it can be looked at it gets a shot with everything in it.
+    void show_pack(float& timeline_cursor) {
+        in_pack_ = false;
+        std::vector<std::pair<std::string, std::string>> shown;
+        for (const auto& [name, pattern] : patterns_) shown.emplace_back(name, "emitter(x, y, like: " + name + ")");
+        for (const RigDef& r : prog_.rigs) if (!r.is_fn && r.param_count == 2) shown.emplace_back(r.name, r.name + "(x, y)");
+        std::sort(shown.begin(), shown.end());
+        const size_t across = shown.size() < 2u ? 1u : shown.size() < 5u ? 2u : shown.size() < 10u ? 3u : 5u;
+        const size_t down   = std::max<size_t>((shown.size() + across - 1u) / across, 1u);
+        prog_.width  = 1280;
+        prog_.height = 720;
+        std::string text = "shot \"pack\" (12.0) { fill(#14161C) ";
+        for (size_t i = 0; i < shown.size(); ++i) {
+            const std::string x = std::to_string((i % across * 2u + 1u) * 1280u / (across * 2u)), y = std::to_string((i / across * 2u + 1u) * 720u / (down * 2u));
+            text += "if 1 > 0 { let x = " + x + " let y = " + y + " " + shown[i].second + " text(\"" + shown[i].first + "\", " + x + ", " +
+                    std::to_string((i / across + 1u) * 720u / down - 36u) + ", size: 20, align: center, color: #A0A8B8) } ";
+        }
+        toks_ = Lexer(text + "}").tokenize();
+        idx_  = 0;
+        parse_top_level(timeline_cursor);
+    }
+
+    /// What someone else's pack must not do.
+    void not_in_pack(const char* what) {
+        if (in_pack_) error(std::string("A particle pack (.msprt) can't use ") + what + ". It holds emitters, rigs, colors and pictures");
+    }
+
     void parse_top_level(float& timeline_cursor) {
         while (!check(TokKind::End)) {
+            if (in_pack_ && !check(TokKind::KwPalette) && !check(TokKind::KwAssets) && !check(TokKind::KwVar) && !check(TokKind::KwLet) &&
+                !check(TokKind::KwRig) && !check(TokKind::KwFn) && !check(TokKind::Ident)) {
+                not_in_pack(peek().text.empty() ? "this" : peek().text.c_str());
+            }
             if (match(TokKind::KwCanvas))       parse_canvas();
             else if (match(TokKind::KwBpm))     parse_bpm();
             else if (match(TokKind::KwPalette)) parse_palette();
@@ -583,7 +681,8 @@ private:
             else if (match(TokKind::KwRig))     parse_rig(false);
             else if (match(TokKind::KwFn))      parse_rig(true);
             else if (match(TokKind::KwShot))    parse_shot(timeline_cursor);
-            else error("Expected top-level declaration (canvas, palette, assets, import, audio, font, var, let, rig, or shot)");
+            else if (check(TokKind::Ident) && peek().text == "emitter") parse_emitter_pattern();
+            else error("Expected top-level declaration (canvas, palette, assets, import, audio, font, var, let, rig, emitter, or shot)");
         }
     }
 
@@ -639,32 +738,31 @@ private:
         }
     };
 
+    // Where a constant already is. Long scripts have thousands of them.
+    std::unordered_map<float, uint16_t>       f32_at_;
+    std::unordered_map<uint32_t, uint16_t>    u32_at_;
+    std::unordered_map<std::string, uint16_t> str_at_;
+
     uint16_t add_f32(float v) {
-        for (uint16_t i = 0; i < prog_.f32_pool.size(); ++i) {
-            if (prog_.f32_pool[i] == v) return i;
-        }
+        if (const auto it = f32_at_.find(v); it != f32_at_.end()) return it->second;
         if (prog_.f32_pool.size() >= 65535u) error("Float constant pool overflow (max 65535)");
         prog_.f32_pool.push_back(v);
-        return static_cast<uint16_t>(prog_.f32_pool.size() - 1);
+        return f32_at_[v] = static_cast<uint16_t>(prog_.f32_pool.size() - 1);
     }
 
     uint16_t add_u32(uint32_t v) {
-        for (uint16_t i = 0; i < prog_.u32_pool.size(); ++i) {
-            if (prog_.u32_pool[i] == v) return i;
-        }
+        if (const auto it = u32_at_.find(v); it != u32_at_.end()) return it->second;
         if (prog_.u32_pool.size() >= 65535u) error("Color/U32 constant pool overflow (max 65535)");
         prog_.u32_pool.push_back(v);
-        return static_cast<uint16_t>(prog_.u32_pool.size() - 1);
+        return u32_at_[v] = static_cast<uint16_t>(prog_.u32_pool.size() - 1);
     }
 
     uint16_t add_str(std::string_view sv) {
         std::string s(sv);
-        for (uint16_t i = 0; i < prog_.str_pool.size(); ++i) {
-            if (prog_.str_pool[i] == s) return i;
-        }
+        if (const auto it = str_at_.find(s); it != str_at_.end()) return it->second;
         if (prog_.str_pool.size() >= 65535u) error("String constant pool overflow (max 65535)");
-        prog_.str_pool.push_back(std::move(s));
-        return static_cast<uint16_t>(prog_.str_pool.size() - 1);
+        prog_.str_pool.push_back(s);
+        return str_at_[std::move(s)] = static_cast<uint16_t>(prog_.str_pool.size() - 1);
     }
 
     void emit_op(OpCode op) { prog_.code.push_back(static_cast<uint8_t>(op)); }
@@ -711,9 +809,18 @@ private:
 
     fs::path resolve_script_rel_path(std::string_view rel_sv) {
         fs::path rel_path(rel_sv);
+        if (in_pack_) {
+            const bool up = std::any_of(rel_path.begin(), rel_path.end(), [](const fs::path& p) { return p == ".."; });
+            if (rel_path.is_absolute() || rel_path.has_root_name() || rel_path.has_root_directory() || up) error("A particle pack can only use pictures in its own folder");
+        }
         fs::path resolved = rel_path.is_absolute() ? rel_path : (current_dir_ / rel_path);
         std::error_code ec;
         fs::path canonical = fs::weakly_canonical(resolved, ec);
+        if (in_pack_) {         // a link could still lead out of it
+            const fs::path home = fs::weakly_canonical(current_dir_, ec);
+            const fs::path rest = canonical.lexically_relative(home);
+            if (ec || rest.empty() || *rest.begin() == "..") error("A particle pack can only use pictures in its own folder");
+        }
         return ec ? resolved.lexically_normal() : canonical;
     }
 
@@ -757,6 +864,7 @@ private:
     }
 
     uint16_t parse_array_initializer() {
+        if (check(TokKind::Ident)) not_in_pack("data files");
         std::vector<float> vals;
         if (match(TokKind::LBracket)) {
             if (!check(TokKind::RBracket)) {
@@ -1020,6 +1128,7 @@ private:
         expect(TokKind::Eq, "Expected '=' in let binding");
         std::string key = name.text;
 
+        if (check(TokKind::Ident) && peek().text.rfind("load_", 0) == 0) not_in_pack("data files");
         if (check(TokKind::Ident) && peek().text == "load_srt") {
             parse_srt_loader(key);
             return;
@@ -1072,16 +1181,11 @@ private:
             return;
         }
 
+        const bool      is_pack = is_msprt_path(canonical.string());
         std::error_code ec;
-        if (!fs::is_regular_file(canonical, ec)) {
-            error("Imported file not found: " + canonical.string());
-        }
-
-        std::ifstream f(canonical);
-        if (!f) error("Failed to open imported file: " + canonical.string());
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        std::string imp_src = ss.str();
+        if (const auto size = fs::file_size(canonical, ec); is_pack && !ec && size > PackLimits::kFile) error("This particle pack is too large: " + path_tok.text);
+        std::string imp_src;
+        if (!read_asset_source(canonical, imp_src)) error("Imported file not found: " + canonical.string());
 
         track_external_file(canonical);
         imported_once_.insert(key);
@@ -1101,7 +1205,9 @@ private:
         current_dir_ = canonical.has_parent_path() ? canonical.parent_path() : saved_dir;
 
         try {
+            in_pack_ = is_pack;
             parse_top_level(timeline_cursor);
+            in_pack_ = false;
         } catch (...) {
             toks_ = std::move(saved_toks);
             idx_ = saved_idx;
@@ -1241,17 +1347,33 @@ private:
             std::string key = name.text;
             if (check(TokKind::String)) {
                 const Token& path_tok = advance();
-                fs::path canonical = resolve_script_rel_path(path_tok.text);
+                const bool  inside = is_picture_data(path_tok.text);
+                std::string file   = inside ? path_tok.text : resolve_script_rel_path(path_tok.text).string();
                 uint32_t slot = static_cast<uint32_t>(prog_.assets.size() + 1);
                 int aw = 0, ah = 0, acomp = 0;
                 uint32_t uw = 0, uh = 0;
-                if (stbi_info(canonical.string().c_str(), &aw, &ah, &acomp) && aw > 0 && ah > 0) {
+                bool known = false;
+                if (inside) {
+                    std::vector<uint8_t> bytes;
+                    if (!picture_bytes(file, bytes)) error("The picture '" + key + "' that is written here is broken. It has to be data:image/png;base64,... or jpeg");
+                    known = stbi_info_from_memory(bytes.data(), int(bytes.size()), &aw, &ah, &acomp) != 0;
+                    if (!known) error("The picture '" + key + "' that is written here is broken");
+                } else {
+                    known = stbi_info(file.c_str(), &aw, &ah, &acomp) != 0;
+                }
+                if (in_pack_) {
+                    if (++pack_pictures_ > PackLimits::kPictures) error("A script can use at most " + std::to_string(PackLimits::kPictures) + " pictures of particle packs");
+                    if (known && (aw > PackLimits::kSide || ah > PackLimits::kSide)) {
+                        error("The picture '" + key + "' is too large: a particle pack can have pictures of up to " + std::to_string(PackLimits::kSide) + " pixels a side");
+                    }
+                }
+                if (known && aw > 0 && ah > 0) {
                     uw = static_cast<uint32_t>(aw);
                     uh = static_cast<uint32_t>(ah);
                 }
                 assets_[key] = slot;
                 asset_dims_[key] = {uw, uh};
-                prog_.assets.push_back({key, slot, canonical.string(), uw, uh});
+                prog_.assets.push_back({key, slot, std::move(file), uw, uh});
             } else if (check(TokKind::Number)) {
                 const Token& slot_tok = advance();
                 uint32_t slot = static_cast<uint32_t>(slot_tok.num_val);
@@ -1366,6 +1488,7 @@ private:
         locals_.clear();
         next_local_ = 0;
         max_local_  = 0;
+        emitters_   = 0;
 
         uint32_t entry = static_cast<uint32_t>(prog_.code.size());
         parse_block();
@@ -1432,7 +1555,14 @@ private:
         expect(TokKind::RBrace, "Expected '}'");
     }
 
+    struct DepthGuard {
+        Compiler& c;
+        explicit DepthGuard(Compiler& comp) : c(comp) { if (++c.deep_ > 120) { c.deep_ = 0; c.error("Nested too deeply"); } }
+        ~DepthGuard() { --c.deep_; }
+    };
+
     void parse_statement() {
+        const DepthGuard guard(*this);
         if (match(TokKind::KwReturn)) {
             if (!in_fn_) error("'return' is only allowed inside 'fn'");
             parse_expr();
@@ -1443,6 +1573,10 @@ private:
                        check(TokKind::KwClip)   || check(TokKind::KwPost) ||
                        check(TokKind::KwCaption)|| check(TokKind::KwPath))) {
             error("Scene/draw blocks are not allowed inside value-returning 'fn'");
+        }
+        if (in_physics_ && (check(TokKind::KwCamera) || check(TokKind::KwLayer) || check(TokKind::KwClip) || check(TokKind::KwPost) ||
+                            check(TokKind::KwCaption) || check(TokKind::KwPath) || check(TokKind::KwGroup))) {
+            error("Only ball(), box(), spring() and kick() can stand in physics { }, and let, if and loops");
         }
         if (match(TokKind::KwCamera))       parse_camera();
         else if (match(TokKind::KwLayer))   parse_layer();
@@ -1868,84 +2002,14 @@ private:
     }
 
     int map_post_named_arg(PostOpType op_type, const std::string& key_name) {
-        switch (op_type) {
-            case PostOpType::Grain:
-                if (key_name == "amount") return 0;
-                if (key_name == "seed")   return 1;
-                break;
-            case PostOpType::Posterize:
-                if (key_name == "levels") return 0;
-                break;
-            case PostOpType::Threshold:
-                if (key_name == "threshold" || key_name == "cutoff") return 0;
-                if (key_name == "softness") return 1;
-                break;
-            case PostOpType::ChromaticShift:
-                if (key_name == "x") return 0;
-                if (key_name == "y") return 1;
-                break;
-            case PostOpType::BoxBlur:
-                if (key_name == "radius") return 0;
-                break;
-            case PostOpType::Letterbox:
-                if (key_name == "aspect") return 0;
-                break;
-            case PostOpType::Bloom:
-                if (key_name == "threshold") return 0;
-                if (key_name == "intensity") return 1;
-                if (key_name == "radius")    return 2;
-                break;
-            case PostOpType::Vignette:
-                if (key_name == "strength") return 0;
-                if (key_name == "exponent" || key_name == "power") return 1;
-                break;
-            case PostOpType::Contrast:
-                if (key_name == "amount") return 0;
-                break;
-            case PostOpType::ZoomBlur:
-                if (key_name == "strength" || key_name == "amount") return 0;
-                if (key_name == "cx" || key_name == "x") return 1;
-                if (key_name == "cy" || key_name == "y") return 2;
-                break;
-            case PostOpType::Glitch:
-                if (key_name == "amount") return 0;
-                if (key_name == "seed") return 1;
-                if (key_name == "slices" || key_name == "bands") return 2;
-                break;
-            case PostOpType::ColorGrade:
-                if (key_name == "sat" || key_name == "saturation") return 0;
-                if (key_name == "hue") return 1;
-                if (key_name == "contrast") return 2;
-                if (key_name == "lift" || key_name == "brightness") return 3;
-                break;
-            case PostOpType::HalftonePost:
-                if (key_name == "cell" || key_name == "size") return 0;
-                if (key_name == "strength" || key_name == "amount") return 1;
-                break;
-            case PostOpType::Trail:
-                if (key_name == "decay" || key_name == "amount") return 0;
-                if (key_name == "zoom") return 1;
-                if (key_name == "dx" || key_name == "x") return 2;
-                if (key_name == "dy" || key_name == "y") return 3;
-                break;
-            case PostOpType::Refract:
-                if (key_name == "strength" || key_name == "amount") return 0;
-                if (key_name == "scale" || key_name == "cells") return 1;
-                if (key_name == "seed") return 2;
-                if (key_name == "mode") return 3;
-                break;
-            case PostOpType::CustomShader:
-                if (key_name == "p0") return 0;
-                if (key_name == "p1") return 1;
-                if (key_name == "p2") return 2;
-                if (key_name == "p3") return 3;
-                break;
-        }
-        error("Unknown post option '" + key_name + "'");
+        const int i = post_param_named(op_type, key_name);
+        if (i < 0) error("Unknown post option '" + key_name + "'");
+        return i;
     }
 
     // Loads a GLSL or MSSL (.mssl) file once per use kind; repeated uses share a program.
     uint16_t add_custom_shader(const std::string& spath, bool is_draw) {
+        not_in_pack("shader files");
         fs::path full_p = current_file_.empty() ? fs::path(spath) : (current_file_.parent_path() / spath);
         const std::string key = (is_draw ? "draw:" : "post:") + full_p.lexically_normal().string();
         auto it = shader_ids_.find(key);
@@ -1972,38 +2036,6 @@ private:
         prog_.custom_shaders.push_back(is_draw ? wrap_draw_shader(raw_src) : raw_src);
         shader_ids_[key] = sidx;
         return sidx;
-    }
-
-    // Renames the script's main() so clip {} masking can run after it.
-    static std::string wrap_draw_shader(const std::string& src) {
-        std::string head = "#version 330 core\n";
-        std::string body = src;
-        int         line = 1;
-        const size_t vpos = src.find("#version");
-        if (vpos != std::string::npos) {
-            size_t eol = src.find('\n', vpos);
-            if (eol == std::string::npos) eol = src.size() - 1;
-            head = src.substr(vpos, eol - vpos + 1);
-            body = src.substr(eol + 1);
-            line = 1 + int(std::count(src.begin(), src.begin() + std::ptrdiff_t(eol) + 1, '\n'));
-        }
-        return head + "#define main masl_user_main\n#line " + std::to_string(line) + "\n" + body + R"GLSL(
-#undef main
-uniform sampler2D uMaslClipTex;
-uniform int       uMaslHasClip;
-uniform int       uMaslIsClipPass;
-uniform vec2      uMaslTarget;
-void main() {
-    masl_user_main();
-    if (uMaslIsClipPass != 0) {
-        oColor = vec4(1.0, 1.0, 1.0, oColor.a);
-    } else if (uMaslHasClip != 0) {
-        float m = texture(uMaslClipTex, gl_FragCoord.xy / max(uMaslTarget, vec2(1.0))).r;
-        oColor.a *= (uMaslHasClip == 2) ? (1.0 - m) : m;
-    }
-    if (oColor.a <= 0.001) discard;
-}
-)GLSL";
     }
 
     // shader_rect(x, y, w, h, "bg.frag|bg.mssl", tex0..tex3: asset, p0..p15: number, c0..c7: color, or named MSSL args)
@@ -2107,6 +2139,7 @@ void main() {
 
     // scene3d(x, y, w, h, "stage.msscene|obj.msobj", grid: 0|1, shading: 0|1|2, p0..p15: expr)
     void parse_scene3d() {
+        not_in_pack("3D scenes");
         TempScope temp_scope(*this);
         uint8_t slots[4 + 4 + 16 + 8];
         for (uint8_t& s : slots) s = alloc_temp_local();
@@ -2134,21 +2167,19 @@ void main() {
             if (!read_asset_source(full_p, raw)) error("Cannot open 3D SDF file: " + full_p.string());
             track_external_file(full_p);
             const bool is_scene = is_msscene_path(spath);
-            const Sdf3DCompileResult sr = compile_sdf3d(raw, is_scene, full_p.parent_path().string(),
+            Sdf3DCompileResult sr = compile_sdf3d(raw, is_scene, full_p.parent_path().string(),
                 [dir = full_p.parent_path()](const std::string& rel, std::string& text, std::string& resolved) {
                     const fs::path p = dir / rel;
                     resolved = p.lexically_normal().string();
                     return read_asset_source(p, text);
-                });
+                }, t_live_values);
             if (!sr.ok) {
                 error("3D SDF error in " + spath + ": " + sr.error);
             }
             for (const auto& imp : sr.imported_files) {
                 track_external_file(fs::path(imp));
             }
-            if (prog_.custom_shaders.size() >= 65535u) error("Custom shader pool overflow (max 65535)");
-            sidx = static_cast<uint16_t>(prog_.custom_shaders.size());
-            prog_.custom_shaders.push_back(wrap_draw_shader(sr.glsl));
+            sidx = add_scene_shader(prog_, std::move(sr));
             shader_ids_[key] = sidx;
         }
 
@@ -2184,21 +2215,10 @@ void main() {
             expect(TokKind::LParen, "Expected '('");
 
             PostOpType op_type = PostOpType::Grain;
-            if (fn.text == "grain")                op_type = PostOpType::Grain;
-            else if (fn.text == "posterize")       op_type = PostOpType::Posterize;
-            else if (fn.text == "threshold")       op_type = PostOpType::Threshold;
-            else if (fn.text == "chromatic_shift") op_type = PostOpType::ChromaticShift;
-            else if (fn.text == "blur")            op_type = PostOpType::BoxBlur;
-            else if (fn.text == "letterbox")       op_type = PostOpType::Letterbox;
-            else if (fn.text == "bloom")           op_type = PostOpType::Bloom;
-            else if (fn.text == "vignette")        op_type = PostOpType::Vignette;
-            else if (fn.text == "contrast")        op_type = PostOpType::Contrast;
-            else if (fn.text == "zoom_blur")       op_type = PostOpType::ZoomBlur;
-            else if (fn.text == "glitch")          op_type = PostOpType::Glitch;
-            else if (fn.text == "grade")           op_type = PostOpType::ColorGrade;
-            else if (fn.text == "halftone_post")   op_type = PostOpType::HalftonePost;
-            else if (fn.text == "trail")           op_type = PostOpType::Trail;
-            else if (fn.text == "refract")         op_type = PostOpType::Refract;
+            if (post_op_named(fn.text, op_type)) {
+                if (op_type == PostOpType::DepthOfField || op_type == PostOpType::DepthGlow)
+                    error(fn.text + "() needs the depth of a 3D scene: write it into the post { } of the .msscene file");
+            }
             else if (fn.text == "shader") {
                 std::string spath = expect_string_or_var("Expected GLSL/MSSL shader path");
                 const uint16_t sidx = add_custom_shader(spath, false);
@@ -2313,18 +2333,19 @@ void main() {
     }
 
     void parse_if() {
-        parse_expr();
-        size_t else_jmp = emit_jump(OpCode::JMP_IF_FALSE);
-        parse_block();
-        if (match(TokKind::KwElse)) {
-            size_t end_jmp = emit_jump(OpCode::JMP);
+        std::vector<size_t> to_end;
+        for (;;) {
+            parse_expr();
+            const size_t else_jmp = emit_jump(OpCode::JMP_IF_FALSE);
+            parse_block();
+            if (!match(TokKind::KwElse)) { patch_jump(else_jmp); break; }
+            to_end.push_back(emit_jump(OpCode::JMP));
             patch_jump(else_jmp);
-            if (match(TokKind::KwIf)) parse_if();
-            else parse_block();
-            patch_jump(end_jmp);
-        } else {
-            patch_jump(else_jmp);
+            if (match(TokKind::KwIf)) continue;
+            parse_block();
+            break;
         }
+        for (const size_t at : to_end) patch_jump(at);
     }
 
     void parse_break() {
@@ -2421,7 +2442,7 @@ void main() {
     Placement take_placement(const std::string& call) {
         Placement out;
         if (call == "shader_rect" || call == "scene3d") return out;
-        const size_t start = idx_;
+        size_t start = idx_;
         int depth = 0;
         for (size_t i = idx_; i + 2 < toks_.size(); ++i) {
             const TokKind k = toks_[i].kind;
@@ -2440,9 +2461,11 @@ void main() {
             parse_expr();
             *slot = alloc_temp_local();
             emit_op(OpCode::STORE_LOCAL); emit_u8(static_cast<uint8_t>(*slot));
-            toks_.erase(toks_.begin() + static_cast<std::ptrdiff_t>(i), toks_.begin() + static_cast<std::ptrdiff_t>(idx_));
+            // What stands before it moves up. Moving what follows would mean the whole rest of the script.
+            std::move_backward(toks_.begin() + static_cast<std::ptrdiff_t>(start), toks_.begin() + static_cast<std::ptrdiff_t>(i), toks_.begin() + static_cast<std::ptrdiff_t>(idx_));
+            start += idx_ - i;
             out.any = true;
-            --i;
+            i = idx_ - 1;
         }
         idx_ = start;
         return out;
@@ -2450,6 +2473,7 @@ void main() {
 
     void parse_ident_statement() {
         const Token& id = advance();
+        if (id.text == "physics" && (check(TokKind::LParen) || check(TokKind::LBrace)) && !is_rig(id.text)) { parse_physics(); return; }
         if (match(TokKind::Eq)) {
             if (is_builtin_var(id.text)) {
                 error("Cannot assign read-only built-in variable: " + id.text);
@@ -2464,6 +2488,17 @@ void main() {
         expect(TokKind::LParen, "Expected '(' or '=' after identifier");
 
         if (in_fn_) error("Draw/rig statements are not allowed inside value-returning 'fn'");
+        if (in_physics_ && id.text != "trace") {
+            const bool body = id.text == "ball" || id.text == "box";
+            if (body) {     // its number is not asked for
+                TempScope unused(*this);
+                parse_physics_call(id.text);
+                emit_op(OpCode::STORE_LOCAL); emit_u8(alloc_temp_local());
+                return;
+            }
+            if (parse_physics_call(id.text)) return;
+            error("Only ball(), box(), spring() and kick() can stand in physics { }, not " + id.text + "()");
+        }
         if (id.text == "trace") {
             std::string lbl = expect_string_or_var("Expected label string in trace()");
             expect(TokKind::Comma, "Expected ',' in trace(label, expr)");
@@ -2471,6 +2506,12 @@ void main() {
             expect(TokKind::RParen, "Expected ')'");
             emit_op(OpCode::TRACE);
             emit_u16(add_str(lbl));
+            return;
+        }
+        if (id.text == "emitter" && !is_rig(id.text)) {
+            emit_op(OpCode::SET_SOURCE_LINE);
+            emit_u16(static_cast<uint16_t>(std::clamp(id.line, 0, 65535)));
+            parse_emitter();
             return;
         }
         if (id.text == "fill" || id.text == "clear" || id.text == "background") {
@@ -2607,6 +2648,367 @@ void main() {
             emit_u16(static_cast<uint16_t>(rig_idx));
             emit_u8(argc);
         }
+    }
+
+    bool is_rig(const std::string& name) const {
+        return std::any_of(prog_.rigs.begin(), prog_.rigs.end(), [&](const RigDef& r) { return r.name == name; });
+    }
+
+    /// The arguments of a call, found before any of them is read, for calls that need them in another order.
+    struct CallArg {
+        std::string key;        // empty: without a name
+        size_t      from = 0, to = 0;
+        bool        used = false;
+        std::shared_ptr<std::vector<Token>> words;      // what from and to count in, if it is not what is being read
+    };
+    struct CallArgs {
+        std::vector<CallArg> all;
+        size_t               end = 0;   // the closing parenthesis
+    };
+    /// emitter name(...) outside of shots and rigs, for `like:`.
+    std::unordered_map<std::string, std::vector<CallArg>> patterns_;
+
+    /// Reads an argument where it was written, which can be another file.
+    struct ReadingArg {
+        Compiler&      c;
+        const CallArg& a;
+        ReadingArg(Compiler& comp, const CallArg& arg) : c(comp), a(arg) {
+            if (a.words) std::swap(c.toks_, *a.words);
+            c.idx_ = a.from;
+        }
+        ~ReadingArg() { if (a.words) { std::swap(c.toks_, *a.words); c.idx_ = 0; } }
+        ReadingArg(const ReadingArg&) = delete;
+        ReadingArg& operator=(const ReadingArg&) = delete;
+    };
+
+    CallArgs look_at_args() {
+        CallArgs out;
+        int    depth = 0;
+        size_t from  = idx_;
+        const auto close = [&](size_t to) {
+            if (to == from) { idx_ = to; error("Expected a value here"); }
+            CallArg a{"", from, to, false, nullptr};
+            if (from + 1 < to && toks_[from].kind == TokKind::Ident && toks_[from + 1].kind == TokKind::Colon) {
+                a.key = toks_[from].text;
+                a.from += 2;
+            }
+            out.all.push_back(std::move(a));
+            from = to + 1;
+        };
+        for (size_t i = idx_;; ++i) {
+            const TokKind k = toks_[i].kind;
+            if (k == TokKind::End) { idx_ = i; error("Expected ')'"); }
+            if (depth == 0 && (k == TokKind::RParen || k == TokKind::Comma)) {
+                if (k == TokKind::Comma || i > from || !out.all.empty()) close(i);
+                if (k == TokKind::RParen) { out.end = i; break; }
+                continue;
+            }
+            if (k == TokKind::LParen || k == TokKind::LBracket || k == TokKind::LBrace) ++depth;
+            else if (k == TokKind::RParen || k == TokKind::RBracket || k == TokKind::RBrace) --depth;
+        }
+        return out;
+    }
+
+    CallArg* find_arg(CallArgs& args, std::initializer_list<const char*> names) {
+        CallArg* found = nullptr;
+        for (CallArg& a : args.all) {
+            if (a.key.empty() || std::none_of(names.begin(), names.end(), [&](const char* n) { return a.key == n; })) continue;
+            if (found) { idx_ = a.from; error("'" + a.key + "' is given twice"); }
+            found = &a;
+        }
+        if (found) found->used = true;
+        return found;
+    }
+
+    void push_arg(const CallArg& a) {
+        const ReadingArg reading(*this, a);
+        if (a.from == a.to) error("Expected a value for '" + a.key + "'");
+        parse_expr();
+        if (idx_ != a.to) error("Expected ',' or ')'");
+    }
+    void push_arg_or(CallArgs& args, std::initializer_list<const char*> names, float otherwise) {
+        if (const CallArg* a = find_arg(args, names)) push_arg(*a);
+        else emit_f32(otherwise);
+    }
+    /// The n-th argument without a name, which has to be there.
+    void push_plain_arg(CallArgs& args, size_t n, const char* what) {
+        for (CallArg& a : args.all) {
+            if (!a.key.empty() || n-- != 0) continue;
+            a.used = true;
+            push_arg(a);
+            return;
+        }
+        idx_ = args.end;
+        error(std::string("Expected ") + what);
+    }
+    /// One value for both, or (lowest, highest).
+    void push_range_or(CallArgs& args, std::initializer_list<const char*> names, float otherwise) {
+        const CallArg* a = find_arg(args, names);
+        if (!a) { emit_f32(otherwise); emit_f32(otherwise); return; }
+        size_t comma = 0;
+        if (const ReadingArg reading(*this, *a); a->from == a->to) error("Expected a value for '" + a->key + "'");
+        else if (toks_[a->from].kind == TokKind::LParen && toks_[a->to - 1].kind == TokKind::RParen) {
+            int depth = 0;
+            for (size_t i = a->from; i + 1 < a->to; ++i) {
+                const TokKind k = toks_[i].kind;
+                if (k == TokKind::LParen || k == TokKind::LBracket) ++depth;
+                else if (k == TokKind::RParen || k == TokKind::RBracket) { if (--depth == 0) { comma = 0; break; } }
+                else if (k == TokKind::Comma && depth == 1 && comma == 0) comma = i;
+            }
+        }
+        if (comma == 0) { push_arg(*a); push_arg(*a); return; }
+        push_arg({a->key, a->from + 1, comma, true, a->words});
+        push_arg({a->key, comma + 1, a->to - 1, true, a->words});
+    }
+    void no_arg_left(const CallArgs& args, const std::string& call) {
+        for (const CallArg& a : args.all) {
+            if (a.used) continue;
+            idx_ = a.from;
+            error(a.key.empty() ? "Too many values without a name in " + call + "()" : "Unknown option of " + call + "(): " + a.key);
+        }
+        idx_ = args.end + 1;
+    }
+
+    /// Adds what `like: name` says, where the call itself says nothing.
+    void add_pattern(CallArgs& args) {
+        CallArg* like = find_arg(args, {"like"});
+        if (!like) return;
+        idx_ = like->from;
+        const std::string name = expect(TokKind::Ident, "Expected the name of an emitter after like:").text;
+        const auto it = patterns_.find(name);
+        if (it == patterns_.end()) { --idx_; error("There is no emitter '" + name + "' above, outside of the shots"); }
+        const auto said = [&](const char* key) { return std::any_of(args.all.begin(), args.all.end(), [&](const CallArg& a) { return a.key == key; }); };
+        const bool looks = said("shape") || said("image");
+        std::vector<CallArg> more;
+        for (const CallArg& a : it->second) {
+            if (said(a.key.c_str()) || (looks && (a.key == "shape" || a.key == "image"))) continue;
+            more.push_back(a);
+        }
+        args.all.insert(args.all.end(), more.begin(), more.end());
+    }
+
+    void parse_emitter_pattern() {
+        advance();
+        const Token name = expect(TokKind::Ident, "Expected a name: emitter sparks(rate: 40, ...)");
+        expect(TokKind::LParen, "Expected '(' after the name of the emitter");
+        const size_t from = idx_;
+        CallArgs args = look_at_args();
+        add_pattern(args);
+        const auto words = std::make_shared<std::vector<Token>>(toks_.begin() + std::ptrdiff_t(from), toks_.begin() + std::ptrdiff_t(args.end));
+        words->push_back(Token{TokKind::End, "", 0.0, 0, toks_[args.end].line});
+        std::vector<CallArg> kept;
+        for (CallArg a : args.all) {
+            if (a.key == "like") continue;
+            if (a.key.empty()) { idx_ = a.from; error("The place of an emitter is given where it is used: emitter(x, y, like: " + name.text + ")"); }
+            a.used = false;
+            if (!a.words) { a.words = words; a.from -= from; a.to -= from; }
+            kept.push_back(std::move(a));
+        }
+        patterns_[name.text] = std::move(kept);
+
+        // Reads it once, to say here and not later what is wrong with it.
+        const size_t code = prog_.code.size(), end = args.end;
+        auto         outer = std::move(toks_);
+        toks_ = Lexer("0, 0, like: " + name.text + ")").tokenize();
+        for (Token& t : toks_) t.line = name.line;
+        idx_  = 0;
+        locals_.clear();
+        next_local_ = max_local_ = 0;
+        try { parse_emitter(); } catch (...) { toks_ = std::move(outer); idx_ = end; throw; }
+        toks_ = std::move(outer);
+        idx_  = end + 1;
+        prog_.code.resize(code);
+    }
+
+    /// emitter(x, y, rate: 40, life: (0.5, 1), ...). When and how many are read for the moment that is shown. Everything else is
+    /// read for the moment when a particle is born, so what flies away from something that moves stays where it was left.
+    void parse_emitter() {
+        TempScope temp_scope(*this);
+        CallArgs args = look_at_args();
+        add_pattern(args);
+
+        const CallArg* opacity = find_arg(args, {"opacity"});
+        const CallArg* rotate  = find_arg(args, {"rotate"});
+        const CallArg* scale   = find_arg(args, {"scale"});
+        if (rotate || scale) {      // around the place where it is now
+            const uint8_t x = alloc_temp_local(), y = alloc_temp_local();
+            push_plain_arg(args, 0, "x"); emit_op(OpCode::STORE_LOCAL); emit_u8(x);
+            push_plain_arg(args, 1, "y"); emit_op(OpCode::STORE_LOCAL); emit_u8(y);
+            emit_op(OpCode::PUSH_XFORM);
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(x); emit_op(OpCode::LOAD_LOCAL); emit_u8(y); emit_op(OpCode::TRANSLATE);
+            if (rotate) { push_arg(*rotate); emit_op(OpCode::ROTATE); }
+            if (scale)  { push_arg(*scale); push_arg(*scale); emit_op(OpCode::SCALE); }
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(x); emit_op(OpCode::NEG);
+            emit_op(OpCode::LOAD_LOCAL); emit_u8(y); emit_op(OpCode::NEG); emit_op(OpCode::TRANSLATE);
+        }
+
+        push_arg_or(args, {"rate"}, 0.0f);
+        push_arg_or(args, {"burst"}, 0.0f);
+        push_arg_or(args, {"at"}, 0.0f);
+        push_arg_or(args, {"every"}, 0.0f);
+        push_arg_or(args, {"until"}, -1.0f);
+        push_range_or(args, {"life"}, 1.0f);
+        push_arg_or(args, {"seed"}, float(++emitters_));    // two that look alike should not move alike
+        emit_op(OpCode::EMITTER_BEGIN);
+
+        EmitterShape shape = EmitterShape::Circle;
+        const CallArg* image = find_arg(args, {"image"});
+        if (const CallArg* a = find_arg(args, {"shape"})) {
+            const ReadingArg reading(*this, *a);
+            static constexpr const char* kShapes[] = {"circle", "square", "confetti", "spark", "glow"};
+            const std::string name = expect(TokKind::Ident, "Expected circle, square, confetti, spark or glow").text;
+            const auto it = std::find_if(std::begin(kShapes), std::end(kShapes), [&](const char* s) { return name == s; });
+            if (it == std::end(kShapes)) error("Unknown shape of particles: " + name + ". There are circle, square, confetti, spark and glow");
+            if (image) error("Particles have a shape or an image, not both");
+            if (idx_ != a->to) error("Expected ',' or ')'");
+            shape = static_cast<EmitterShape>(it - std::begin(kShapes));
+        }
+        if (image) shape = EmitterShape::Image;
+        uint8_t flags = 0;
+
+        const size_t loop = prog_.code.size();
+        const size_t done = emit_jump(OpCode::EMITTER_NEXT);
+        each_particle_ = true;
+        push_plain_arg(args, 0, "x");
+        push_plain_arg(args, 1, "y");
+        push_arg_or(args, {"w"}, 0.0f);
+        push_arg_or(args, {"h"}, 0.0f);
+        push_arg_or(args, {"angle"}, -90.0f);
+        push_arg_or(args, {"spread"}, 30.0f);
+        push_range_or(args, {"speed"}, 100.0f);
+        push_arg_or(args, {"gravity"}, 0.0f);
+        push_arg_or(args, {"wind"}, 0.0f);
+        push_arg_or(args, {"drag"}, 0.0f);
+        if (const CallArg* a = find_arg(args, {"floor"})) { push_arg(*a); flags |= EMITTER_HAS_FLOOR; } else emit_f32(0.0f);
+        push_arg_or(args, {"bounce"}, 0.3f);
+        push_range_or(args, {"size"}, shape == EmitterShape::Image ? 32.0f : 8.0f);
+        if (const CallArg* a = find_arg(args, {"size_end"})) { push_arg(*a); flags |= EMITTER_HAS_SIZE_END; } else emit_f32(0.0f);
+        push_arg_or(args, {"sway"}, 0.0f);
+        push_range_or(args, {"spin"}, 0.0f);
+        if (const CallArg* a = find_arg(args, {"color"})) push_arg(*a); else emit_u32(0xFFFFFFFFu);
+        if (const CallArg* a = find_arg(args, {"color_end"})) { push_arg(*a); flags |= EMITTER_HAS_COLOR_END; } else emit_u32(0u);
+        if (image) {
+            std::string name;
+            if (const ReadingArg reading(*this, *image); check(TokKind::Ident) && image->from + 1 == image->to) name = peek().text;
+            if (const auto it = assets_.find(name); it != assets_.end()) emit_f32(float(it->second));
+            else push_arg(*image);
+        } else emit_f32(0.0f);
+        emit_op(OpCode::EMITTER_DRAW);
+        emit_u8(static_cast<uint8_t>(shape));
+        emit_u8(flags);
+        each_particle_ = false;
+        emit_back_loop(loop);
+        patch_jump(done);
+
+        if (opacity) {
+            emit_f32(0.0f);
+            emit_f32(1.0f);
+            push_arg(*opacity);
+            emit_op(OpCode::PLACE_ELEMENT);
+        }
+        if (rotate || scale) emit_op(OpCode::POP_XFORM);
+        no_arg_left(args, "emitter");
+    }
+
+    void fixed_in_physics(const char* what) {
+        if (in_physics_) error(std::string("Inside physics { } everything says how things start, so ") + what + " can't be used there. Use kick() for what happens later");
+    }
+
+    /// physics(gravity: 980, floor: 1000) { let a = ball(300, 200, r: 40) ... }. What is in it runs again for each picture like
+    /// everything else, and describes the same things each time. The virtual machine keeps what has come of them.
+    void parse_physics() {
+        if (in_fn_) error("physics { } can't stand in a 'fn'");
+        if (in_physics_) error("physics { } can't stand in another one");
+        uint8_t  flags = 0;
+        CallArgs args;
+        const bool has_args = match(TokKind::LParen);
+        if (has_args) args = look_at_args();
+        in_physics_ = true;
+        push_arg_or(args, {"gravity_x"}, 0.0f);
+        push_arg_or(args, {"gravity"}, 980.0f);
+        const auto side = [&](const char* name, uint8_t flag) {
+            if (const CallArg* a = find_arg(args, {name})) { push_arg(*a); flags |= flag; }
+            else emit_f32(0.0f);
+        };
+        side("floor", PHYSICS_FLOOR);
+        side("ceiling", PHYSICS_CEILING);
+        side("left", PHYSICS_LEFT);
+        side("right", PHYSICS_RIGHT);
+        push_arg_or(args, {"bounce"}, 0.3f);
+        push_arg_or(args, {"friction"}, 0.5f);
+        if (has_args) no_arg_left(args, "physics");
+        emit_op(OpCode::PHYSICS_BEGIN);
+        emit_u8(flags);
+
+        auto loops = std::move(loop_stack_);    // nothing in here can leave a loop around it
+        loop_stack_.clear();
+        // No scope of its own: what is named in here is needed below.
+        expect(TokKind::LBrace, "Expected '{' after physics");
+        while (!check(TokKind::RBrace) && !check(TokKind::End)) parse_statement();
+        expect(TokKind::RBrace, "Expected '}' closing physics");
+        loop_stack_ = std::move(loops);
+        in_physics_ = false;
+        emit_op(OpCode::PHYSICS_END);
+    }
+
+    /// After the opening parenthesis of what can stand in physics { }. ball() and box() leave a number.
+    bool parse_physics_call(const std::string& name) {
+        const bool ball = name == "ball", is_body = ball || name == "box";
+        if (!is_body && name != "spring" && name != "kick") return false;
+        CallArgs args = look_at_args();
+        if (is_body) {
+            push_plain_arg(args, 0, "x");
+            push_plain_arg(args, 1, "y");
+            if (ball) {
+                const CallArg* r = find_arg(args, {"r"});
+                if (r) push_arg(*r); else push_plain_arg(args, 2, "r, its radius");
+                emit_f32(0.0f);
+            } else {
+                const CallArg* w = find_arg(args, {"w"});
+                const CallArg* h = find_arg(args, {"h"});
+                if (w) push_arg(*w); else push_plain_arg(args, 2, "w, its width");
+                if (h) push_arg(*h); else push_plain_arg(args, 3, "h, its height");
+            }
+            push_arg_or(args, {"angle"}, 0.0f);
+            push_arg_or(args, {"vx"}, 0.0f);
+            push_arg_or(args, {"vy"}, 0.0f);
+            push_arg_or(args, {"spin"}, 0.0f);
+            push_arg_or(args, {"mass"}, 0.0f);
+            push_arg_or(args, {"bounce"}, -1.0f);       // below 0: as the block says
+            push_arg_or(args, {"friction"}, -1.0f);
+            push_arg_or(args, {"drag"}, 0.0f);
+            push_arg_or(args, {"fixed"}, 0.0f);
+            emit_op(OpCode::PHYSICS_BODY);
+            emit_u8(ball ? 0u : 1u);
+        } else if (name == "spring") {
+            push_plain_arg(args, 0, "a body");
+            const CallArg* x = find_arg(args, {"x"});
+            const CallArg* y = find_arg(args, {"y"});
+            const bool point = x || y;
+            if (point) {
+                if (!x || !y) { idx_ = args.end; error("A spring to a point needs x: and y:"); }
+                push_arg(*x);
+                push_arg(*y);
+            } else {
+                push_plain_arg(args, 1, "a second body, or x: and y: of a point");
+                emit_f32(0.0f);
+            }
+            push_arg_or(args, {"length"}, -1.0f);
+            push_arg_or(args, {"freq"}, 2.0f);
+            push_arg_or(args, {"damping"}, 0.3f);
+            emit_op(OpCode::PHYSICS_SPRING);
+            emit_u8(point ? 1u : 0u);
+        } else {
+            push_plain_arg(args, 0, "a body");
+            push_arg_or(args, {"at"}, 0.0f);
+            push_arg_or(args, {"every"}, 0.0f);
+            push_arg_or(args, {"vx"}, 0.0f);
+            push_arg_or(args, {"vy"}, 0.0f);
+            push_arg_or(args, {"spin"}, 0.0f);
+            emit_op(OpCode::PHYSICS_KICK);
+        }
+        no_arg_left(args, name);
+        return true;
     }
 
     void parse_polygon() {
@@ -4082,7 +4484,7 @@ void main() {
         parse_expr();
     }
 
-    void parse_expr() { parse_ternary(); }
+    void parse_expr() { const DepthGuard guard(*this); parse_ternary(); }
 
     void parse_ternary() {
         parse_tween();
@@ -4101,6 +4503,7 @@ void main() {
         parse_logic_or();
         if (match(TokKind::Arrow)) {
             parse_logic_or();
+            fixed_in_physics("->");
             expect(TokKind::KwOver, "Expected 'over' after '->'");
             parse_logic_or();
             expect(TokKind::DotDot, "Expected '..' in tween duration");
@@ -4230,6 +4633,7 @@ void main() {
     }
 
     void parse_unary() {
+        const DepthGuard guard(*this);
         if (match(TokKind::Minus)) { parse_unary(); emit_op(OpCode::NEG); return; }
         if (match(TokKind::Bang))  { parse_unary(); emit_op(OpCode::NOT); return; }
         parse_primary();
@@ -4240,6 +4644,7 @@ void main() {
             emit_u32(advance().color_val);
             return;
         }
+        if (check(TokKind::KwKeyframes)) fixed_in_physics("keyframes()");
         if (match(TokKind::KwKeyframes)) {
             expect(TokKind::LParen, "Expected '(' after keyframes");
             std::vector<EaseType> segment_eases;
@@ -4301,6 +4706,15 @@ void main() {
             }
             if (check(TokKind::LParen) && try_parse_color_fn(id.text)) {
                 return;
+            }
+            if (in_physics_ && check(TokKind::LParen) && (id.text == "ball" || id.text == "box")) {
+                advance();
+                parse_physics_call(id.text);
+                return;
+            }
+            if (in_physics_ && is_builtin_var(id.text) && id.text != "width" && id.text != "height" && id.text != "pi" &&
+                id.text != "duration" && id.text != "bpm") {
+                fixed_in_physics(id.text.c_str());
             }
             if (id.text == "len" && match(TokKind::LParen)) {
                 const Token& arr_tok = expect(TokKind::Ident, "Expected array identifier in len()");
@@ -4433,6 +4847,12 @@ void main() {
                         emit_op(OpCode::CALL_RIG);
                         emit_u16(static_cast<uint16_t>(fn_idx));
                         emit_u8(static_cast<uint8_t>(argc));
+                    } else if (argc == 1 && (id.text == "body_x" || id.text == "body_y" || id.text == "body_rot")) {
+                        fixed_in_physics(id.text.c_str());
+                        emit_op(OpCode::BODY_VALUE);
+                        emit_u8(id.text == "body_x" ? 0u : id.text == "body_y" ? 1u : 2u);
+                    } else if (argc == 0 && id.text == "body_count") {
+                        emit_op(OpCode::BODY_COUNT);
                     } else {
                         error("Unknown function or wrong arg count: " + id.text);
                     }
@@ -4510,6 +4930,11 @@ void main() {
             }
             auto svit = string_vars_.find(id.text);
             if (svit != string_vars_.end()) { emit_u32(add_str(svit->second)); return; }
+            if (id.text == "particle") {
+                if (!each_particle_) error("'particle' is the number of a particle, for the color, size and flight in emitter(...)");
+                emit_op(OpCode::EMITTER_NUMBER);
+                return;
+            }
             error("Undefined identifier: " + id.text);
         }
         error("Expected expression");

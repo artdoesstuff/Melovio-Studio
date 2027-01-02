@@ -25,6 +25,8 @@ struct CpuLayerCache {
     static constexpr uint32_t MAX_SLOTS = 16;
     CpuCachedLayer slots[MAX_SLOTS]{};
     uint64_t       seq = 0;
+    SimCache       sims;                ///< physics that ran; kept by clear(), since what has not changed need not run again
+    float          live_audio = -1.0f;  ///< below 0: the levels of the audio file
 
     void clear() noexcept {
         for (auto& s : slots) s = CpuCachedLayer{};

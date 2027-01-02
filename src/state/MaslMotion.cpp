@@ -124,6 +124,9 @@ std::vector<MotionValue> motionValues(const ParsedMaslCall& call) {
             if (fn == "arc") { place("From", 3u); place("To", 4u); }
         }
     }
+    if (fn == "emitter") {
+        for (const auto& [label, key] : {std::pair{"Area, across", "w"}, std::pair{"Area, down", "h"}}) if (call.named(key)) out.push_back({label, key, 0u, 0.0f});
+    }
     if (fn == "text") out.push_back({"Letter size", "size", 0u, 48.0f});
     for (const char* key : {"stroke_width", "width"}) if (call.named(key)) out.push_back({fn == "line" || fn == "bezier" ? "Thickness" : "Outline", key, 0u, 2.0f});
     if (fn != "shader_rect" && fn != "scene3d") {
@@ -143,6 +146,7 @@ std::string elementName(const std::string& function) {
     if (function == "scene3d") return "3D scene";
     if (function == "shader_rect") return "shader";
     if (function == "gradient_rect") return "gradient";
+    if (function == "emitter") return "particles";
     std::string name = function;
     std::replace(name.begin(), name.end(), '_', ' ');
     return name;

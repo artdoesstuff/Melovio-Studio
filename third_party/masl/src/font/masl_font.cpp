@@ -2,6 +2,7 @@
 #include "stb_truetype.h"
 
 #include "masl_font.hpp"
+#include <atomic>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -16,6 +17,14 @@
 namespace fs = std::filesystem;
 
 namespace masl {
+
+namespace {
+/// Every atlas that is made gets a number of its own: one renderer may show the frames of several engines.
+uint64_t next_atlas_version() {
+    static std::atomic<uint64_t> last{1};
+    return ++last;
+}
+} // namespace
 
 namespace {
 
@@ -661,7 +670,7 @@ float FontAtlas::measure_text(std::string_view text, float size, uint8_t font_sl
 }
 
 void build_default_font_atlas(FontAtlas& out_atlas) {
-    const uint64_t next_ver = out_atlas.version + 1;
+    const uint64_t next_ver = next_atlas_version();
     for (const fs::path& candidate : collect_font_candidates(false)) {
         if (try_bake_ttf(candidate, {}, 0, out_atlas)) {
             out_atlas.version = next_ver;
@@ -702,7 +711,7 @@ bool build_font_atlas_for_strings(const std::string& explicit_font_path,
     std::sort(extra_cps.begin(), extra_cps.end());
     extra_cps.erase(std::unique(extra_cps.begin(), extra_cps.end()), extra_cps.end());
 
-    const uint64_t next_ver = out_atlas.version + 1;
+    const uint64_t next_ver = next_atlas_version();
 
     if (!explicit_font_path.empty()) {
         if (try_bake_ttf(fs::path(explicit_font_path), extra_cps, 0, out_atlas)) {

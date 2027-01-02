@@ -107,10 +107,11 @@ void MaslStudioView::renderMaslTimeline(float eval_t, float max_dur, std::uint32
     }
     ImGui::Separator();
 
-    const auto shots = melovio::state::parseMaslShots(entry.text);
-    auto kf_tracks = melovio::state::parseMaslKeyframeTracks(entry.text);
-    for (auto& t : kf_tracks) t.label = melovio::state::trackName(entry.text, t);
-    const auto bezier_calls = melovio::state::parseMaslBezierCalls(entry.text);
+    // Copies, because the script may change below.
+    auto& index = index_.of(entry.text);
+    const auto shots = index.shots();
+    const auto kf_tracks = index.tracks();
+    const auto bezier_calls = index.beziers();
 
     float total_t = std::max(1.0f, max_dur);
     if (!shots.empty()) {

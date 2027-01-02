@@ -43,6 +43,9 @@ Objects are described first, and the scene puts them somewhere. `import "lantern
 | `light name` | `kind` `pos` or `dir`, `color` `intensity`. Up to 8 |
 | `place object` | `pos` `rot` `scale` `color` |
 | `group` | `pos` `rot` `scale`, with more `place` and `group` inside |
+| `emitter name` | Particles |
+| `physics`, `spring`, `kick` | Things that fall |
+| `post` | Effects on the picture |
 
 A `directional` light is like the sun and has a `dir`. A `point` light is like a lamp and has a `pos`. Lights can't move, so their values have to be plain numbers.
 
@@ -74,6 +77,110 @@ scene {
 ```
 
 In the 3D view you can also turn to where it looks good, and choose **Camera > Put the scene's camera here**.
+
+## Particles
+```msscene
+object log { capsule(h: 1, r: 0.12, color: #7A5236) }
+scene {
+    sky { top: #0B0E18, bottom: #1B2338 }
+    camera3d main { pos: (0, 1.2, 4), target: (0, 0.7, 0), fov: 45 }
+    light fire { kind: point, pos: (0, 0.6, 0.4), color: #FF9A4D, intensity: 2 }
+    place log { rot: (0, 0, 90) }
+    emitter flames { pos: (0, 0.1, 0), rate: 90, life: (0.5, 1.1), speed: (0.6, 1.4), spread: 14, gravity: -0.8,
+                     area: (0.5, 0, 0.2), size: (0.12, 0.25), size_end: 0, color: #FFC46B, color_end: #FF3B1F }
+    emitter sparks { pos: (0, 0.3, 0), burst: 25, every: 1 beat, life: (0.5, 1.2), speed: (1.5, 3.5), spread: 35,
+                     gravity: 6, floor: 0, bounce: 0.4, size: (0.01, 0.03), glow: 3, color: #FFD37A }
+}
+```
+
+These work as in the [picture](48-particles.md), with the sizes of the scene: `rate` `burst` `at` `every` `until` `life` `speed` `spread` `gravity` `drag` `floor` `bounce` `size` `size_end` `color` `color_end` `seed`. Here they are different:
+
+| Setting | What it is |
+| --- | --- |
+| `pos` | Where they start. `area` makes it a box of that size |
+| `dir` | The direction. Up if you don't say |
+| `wind` | A pull with a direction, such as `(1, 0, 0)` |
+| `shape` | `glow` is soft, `disc` is a ball with a sharp edge |
+| `blend` | `add` shines, and `normal` covers what is behind it, as smoke does |
+| `glow` | How bright it is. 1 is the color as it is |
+| `on` | The `id` of something that falls. The particles then come from it, and `pos` is counted from its middle |
+| `like` | The name of an emitter that stands above the scene, as a pattern |
+
+Particles go behind things and into the fog. A scene shows up to 32 emitters.
+
+## Things that fall
+Give a `place` a `body`, and it falls. In Studio, **Falls** in the Inspector does this.
+
+```msscene
+object crate { box(size: (0.6, 0.6, 0.6), round: 0.03, color: #F2B84B) }
+object ball { sphere(r: 0.4, color: #FF6B9D) }
+scene {
+    sky { top: #1B2338, bottom: #59647E }
+    camera3d main { pos: (4, 2.5, 6), target: (0, 0.8, 0), fov: 45 }
+    light sun { kind: directional, dir: (-0.5, 0.8, 0.4), intensity: 1.2 }
+    physics { gravity: 9.8, floor: 0, bounce: 0.3, friction: 0.5 }
+    plane(y: 0, color: #3A4050)
+    place crate { pos: (0, 0.3, 0), body: box, size: (0.6, 0.6, 0.6) }
+    place crate { pos: (0, 0.9, 0), body: box, size: (0.6, 0.6, 0.6) }
+    place crate { pos: (0, 1.5, 0), body: box, size: (0.6, 0.6, 0.6), id: top }
+    place ball { pos: (-4, 0.8, 0), body: ball, r: 0.4, vel: (7, 2, 0), mass: 2 }
+    kick top { at: 2 bars, every: 1 bar, vel: (0, 4, 0) }
+}
+```
+
+`physics` has to stand above everything that falls. It takes `gravity`, `floor`, `ceiling`, `walls: (x, z)` (half the size of the room), `bounce` and `friction`.
+
+| In a `place` | What it is |
+| --- | --- |
+| `body` | `ball` or `box`. That is what it bumps with, whatever it looks like |
+| `r`, or `size` | How large the ball or the box is |
+| `id` | A name, for springs, kicks and emitters |
+| `vel` `spin` | Its speed at the start. `spin` is in degrees per second |
+| `mass` `bounce` `friction` `drag` | How heavy it is, and how it bounces, rubs and slows down |
+| `fixed: 1` | Others bump into it, but it never moves |
+
+Its `pos` and `rot` are where it starts, so they have to be plain numbers, and it can't stand in a `group`.
+
+```msscene
+object ball { sphere(r: 0.3, color: #9678FF) }
+scene {
+    camera3d main { pos: (0, 2, 6), target: (0, 1.5, 0), fov: 45 }
+    light sun { kind: directional, dir: (-0.5, 0.8, 0.4), intensity: 1.2 }
+    physics { floor: 0 }
+    place ball { pos: (1, 2, 0), body: ball, r: 0.3, id: one }
+    place ball { pos: (2, 2, 0), body: ball, r: 0.3, id: two }
+    spring one { to: (0, 3, 0), length: 1.2, freq: 1.5, damping: 0.05 }
+    spring one two { length: 0.8 }
+    emitter trail { on: two, rate: 60, life: 0.8, speed: 0.1, spread: 180, size: 0.06, color: #7FE7FF }
+}
+```
+
+## Effects
+```msscene
+object ball { sphere(r: 0.5, color: #38D9C8) }
+scene {
+    sky { top: #10131F, bottom: #3B2A4A }
+    camera3d main { pos: (0, 1, 4), target: (0, 0, -2), fov: 45 }
+    light sun { kind: directional, dir: (-0.5, 0.8, 0.4), intensity: 1.2 }
+    place ball { pos: (-1, 0, 0) }
+    place ball { pos: (1, 0, -5) }
+    post {
+        dof(focus: 4, range: 0.5, blur: 8)
+        depth_glow(strength: 0.5, near: 4, far: 14, color: #9678FF)
+        bloom(threshold: 0.7, intensity: 0.6 + 0.4 * beat, radius: 12)
+        vignette(strength: 0.4)
+    }
+}
+```
+
+All the [effects of the picture](42-masl-motion.md) work here, except `trail` and `shader`. Two are only for 3D, because they know how far away everything is:
+
+| Effect | Settings |
+| --- | --- |
+| `dof` | Depth of field: `focus` is the distance from the camera that is sharp, or leave it out for the camera's `target`. `range` is how much around it stays sharp, and `blur` how soft the rest gets |
+| `depth_glow` | Light in the distance: `strength` `color`, from `near` to `far` |
+
+They are applied from top to bottom.
 
 ## In the animation
 ```masl shot

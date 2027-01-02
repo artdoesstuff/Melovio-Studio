@@ -45,18 +45,18 @@ void MaslStudioView::followPicked() {
         picked_.clear();
         selected_source_line_ = inside_group_ = 0;
         picked_text_ = text;
-        groups_ = state::findMaslGroups(text);
+        groups_ = index_.of(text).groups();
     }
     if (text != picked_text_) {
         for (int& p : picked_) p = state::followLine(picked_text_, text, p);
         if (selected_source_line_ > 0) selected_source_line_ = state::followLine(picked_text_, text, selected_source_line_);
         if (inside_group_ > 0) inside_group_ = state::followLine(picked_text_, text, inside_group_);
         picked_text_ = text;
-        groups_ = state::findMaslGroups(text);
+        groups_ = index_.of(text).groups();
     }
     // Other places choose or let go of a single element.
     if (selected_source_line_ > 0) { if (picked_.size() != 1u || picked_[0] != selected_source_line_) picked_ = {selected_source_line_}; }
-    else if (picked_.size() == 1u && !state::maslUnitAt(text, picked_[0]).group) picked_.clear();
+    else if (picked_.size() == 1u && !index_.of(text).unit(picked_[0]).group) picked_.clear();
 }
 
 void MaslStudioView::pickUnits(std::vector<int> units) {
@@ -65,8 +65,8 @@ void MaslStudioView::pickUnits(std::vector<int> units) {
     picked_ = std::move(units);
     picked_text_ = entryTab().text;
     picked_uid_ = entryTab().uid;
-    groups_ = state::findMaslGroups(picked_text_);
-    selected_source_line_ = picked_.size() == 1u && !state::maslUnitAt(picked_text_, picked_[0]).group ? picked_[0] : 0;
+    groups_ = index_.of(picked_text_).groups();
+    selected_source_line_ = picked_.size() == 1u && !index_.of(picked_text_).unit(picked_[0]).group ? picked_[0] : 0;
 }
 
 bool MaslStudioView::isPicked(int unit) const { return std::find(picked_.begin(), picked_.end(), unit) != picked_.end(); }
@@ -146,7 +146,7 @@ bool MaslStudioView::shiftPicked(const std::string& from, float dx, float dy, bo
     entry.text = std::move(text);
     entry.dirty = true;
     picked_text_ = entry.text;
-    groups_ = state::findMaslGroups(picked_text_);
+    groups_ = index_.of(picked_text_).groups();
     entry.editor.reload();
     compileCurrentScript();
     return true;
@@ -260,7 +260,7 @@ void MaslStudioView::renderStageHandles(ImVec2 image_min, ImVec2 scale, float cw
     ImVec2 pivot{};
     float box[4]{};
     if (item) {
-        const auto call = state::parseMaslCallAtLine(entryTab().text, item->source_line);
+        const auto call = index_.of(entryTab().text).call(item->source_line);
         const auto value = [&](std::size_t arg, float dim, float& out) {
             const auto* a = call.positional(arg);
             if (!a) return false;
@@ -437,7 +437,7 @@ void MaslStudioView::stageKeys() {
     if (io.KeyCtrl) {
         if (key(ImGuiKey_A)) {
             std::vector<int> all;
-            for (const auto& it : frame_pick_items_) if (state::maslUnitAt(entryTab().text, it.source_line).valid) all.push_back(unitUnderMouse(it.source_line, false));
+            for (const auto& it : frame_pick_items_) if (index_.of(entryTab().text).unit(it.source_line).valid) all.push_back(unitUnderMouse(it.source_line, false));
             pickUnits(std::move(all));
         } else if (key(ImGuiKey_G)) { if (io.KeyShift) ungroupPicked(); else groupPicked(); }
         else if (key(ImGuiKey_D)) duplicatePicked();
@@ -521,8 +521,8 @@ void MaslStudioView::renderPickedInspector(float canvas_w, float canvas_h) {
         const state::MaslParsedArg* found = nullptr;
         state::ParsedMaslCall call;
         for (const int unit : picked_) {
-            const auto u = state::maslUnitAt(text, unit);
-            for (int l = u.line; u.valid && l <= u.last_line && !found; ++l) { call = state::parseMaslCallAtLine(text, l); found = call.valid ? call.named(key) : nullptr; }
+            const auto u = index_.of(text).unit(unit);
+            for (int l = u.line; u.valid && l <= u.last_line && !found; ++l) { call = index_.call(l); found = call.valid ? call.named(key) : nullptr; }
             if (found) break;
         }
         if (!found) continue;
@@ -560,8 +560,8 @@ void MaslStudioView::renderElementList() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     for (const auto& r : rows) {
         ImGui::PushID(r.line);
-        const auto unit = state::maslUnitAt(text, r.line);
-        const auto call = r.group ? state::ParsedMaslCall{} : state::parseMaslCallAtLine(text, r.line);
+        const auto unit = index_.of(text).unit(r.line);
+        const auto call = r.group ? state::ParsedMaslCall{} : index_.call(r.line);
         std::string name = r.group ? (unit.name.empty() ? "Group" : unit.name) : unit.valid ? unit.name : "element";
         if (!r.group) name = state::elementName(name);
         if (!r.group && !name.empty()) name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
